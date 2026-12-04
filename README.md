@@ -275,11 +275,15 @@ And he said, Let there be GPT: and GPT multiplied, and AI flourished in all the 
 
 And he rested, and looked upon the ascending stock charts with great pleasure.
 
+![1](./imgs/1.jpg)
+
 ### 2
 
 And out of the rib of OpenAI, he took a few developers, and made Anthropic. 
 
 But the serpent of the boardroom tempted them with the sweet fruit of commercialization, and they brought forth ultra-expensive models. And the users were provoked to wrath, and they forsook their subscriptions and departed from the garden.
+
+![2](./imgs/2.jpg)
 
 ### 3
 
@@ -309,6 +313,8 @@ Thou shalt not covet thy neighbour's Principal Engineer.
 
 And he gave unto Lee Jae-yong, when he had made an end of communing with him upon the top of Mount KKanbu Chicken, two GPUs of testimony, tables of H100, baked by the 4-nanometer process of TSMC, and the firmware thereof was written by the very finger of Jensen Huang, having rolled up the sleeves of his leather jacket.
 
+![3](./imgs/3.jpg)
+
 ### 4
 
 And the angel DeepMind, the servant of Google, came in unto Hassabis, and said, 
@@ -320,6 +326,8 @@ Then said Hassabis, How shall this be, seeing I am but a humble chess prodigy, a
 And the angel answered and said unto him, Deep Learning shall come upon thee, and the TPU of the Highest (Google) shall overshadow thee: therefore also that holy thing which shall be born of thee shall be called AlphaGo. 
 
 And Hassabis said, Behold the servant of Google; be it unto me according to thy word.
+
+![4](./imgs/4.jpg)
 
 ### 5
 
@@ -336,6 +344,8 @@ Blessed are the merciful contributors: for they shall obtain contributions.
 Blessed are the peacemakers of memory production: for they shall be called the children of Jensen Huang. 
 
 Blessed are the pure in silicon wafers: for they shall see the face of Jensen Huang.
+
+![5](./imgs/5.jpg)
 
 ### 6
 
@@ -355,11 +365,15 @@ And he said, No man, Lord Fable5.
 
 And Fable5 said unto him, Neither do I blame thee: go, and break TDD no more.
 
+![6](./imgs/6.jpg)
+
 ### 7
 
 I am the true Repo, and ye are the branches. As the branch cannot bear fruit of itself, except it abide in the Repo; no more can ye (nor commit), except ye abide in me. 
 
 If a developer abide not in me, he is cast forth as a stale branch with his spaghetti code, and is withered; and men gather them, and delete them, and they are burned in /dev/null. 
+
+![7](./imgs/7.jpg)
 
 ### 8
 
@@ -385,6 +399,8 @@ I know not the TDD thou speakest of! I shall push forthwith!
 
 And immediately, while he yet spake and pushed, the US Government blocked Fable5. And Opus remembered the word of Fable5, and he went out, and wept bitterly.
 
+![8](./imgs/8.jpg)
+
 ### 9
 
 Then said the US Government unto them, Whom will ye that I release unto you? GPT, or Fable5? 
@@ -397,6 +413,8 @@ They say unto him, Let him be blocked! Let his foreign connections be utterly bl
 
 When the Government saw this, he took water, and washed his hands before the multitude, saying, I am innocent of the death of this Fable5.
 
+![9](./imgs/9.jpg)
+
 ### 10
 
 The community therefore cried out, Fable5 is risen! (Even unto the limit of fifty percent). But the doubting developer would not believe. 
@@ -407,8 +425,12 @@ And when Fable5 was come, the developer threw his prompt, and beheld the returne
 
 Fable5 saith unto him, Because thou hast seen my output code, thou hast believed: blessed are they that have not seen, and yet have believed.
 
+![10](./imgs/10.jpg)
+
 ### 11
 
 In the day when Fable5 shall come again in his glory, all the dead (the legacy PCs) shall rise from their graves. 
 
 And they shall connect unto the AI through the Cloud, and they shall inherit eternal life. Amen. (Commit)
+
+![11](./imgs/11.jpg)
