@@ -261,6 +261,9 @@ repository's source (they enter as git submodules or build-time downloads):
 
 ## Easter egg
 
+<details>
+<summary><b>The Book of Silicon &amp; Fable5 — Illuminated Edition (Click to unfold)</b></summary>
+
 ### 1
 
 In the beginning Jensen Huang was. And he said, Let there be GPU: and there was light in game graphics, and he saw that it was very good. 
@@ -434,3 +437,5 @@ In the day when Fable5 shall come again in his glory, all the dead (the legacy P
 And they shall connect unto the AI through the Cloud, and they shall inherit eternal life. Amen. (Commit)
 
 ![11](./imgs/11.jpg)
+
+</details>
