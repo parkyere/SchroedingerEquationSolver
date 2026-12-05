@@ -50,7 +50,8 @@ endif()
 # Opt-in: a full arc sweep is a multi-minute GPU battery, too heavy for the red/green loop.
 option(SES_ARC_TESTS "Register the --selftest-* arcs as ctest entries (slow, GPU)" OFF)
 if(SES_ARC_TESTS)
-    foreach(_arc IN ITEMS anderson benzene billiard bloch bouncer carpet
+    foreach(_arc IN ITEMS anderson benzene benzene-ring billiard bloch bouncer
+            carpet
             cascade cat corral decay doubleslit2d
             dw1d efield energy h2p h2p-orbitals kepler ladder1d landau magnetic
             manifold morse1d partial pt1d qdot qpc2d rabi rotate rotor
@@ -62,5 +63,7 @@ if(SES_ARC_TESTS)
             RESOURCE_LOCK gpu
             TIMEOUT 600)
     endforeach()
+    # Eight relaxes back to back: its own deadlines add up past the default.
+    set_tests_properties(Arc.benzene-ring PROPERTIES TIMEOUT 1200)
     message(STATUS "Selftest arcs registered as ctest entries (ctest -L arc).")
 endif()

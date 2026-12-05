@@ -174,6 +174,19 @@ struct MoleculeApi {
     virtual const char* orbital_label(int k) const = 0;
     // Drop a random normalized wavefunction (a superposition, not an eigenstate).
     virtual void seed_random() = 0;
+    // Ladder walk: eigenstate on screen (-1 none), top state requested while
+    // a relax is in flight (-1 idle), one step up / down (false = refused).
+    virtual int shown() const { return -1; }
+    virtual int pending() const { return -1; }
+    virtual bool excite(Rung /*dir*/) { return false; }
+    // State k's relax met its tolerance (false: cached, but flagged).
+    virtual bool converged(int k) const { return prepared(k); }
+    // Arc probes: P(distance to the nearest heaviest nucleus < radius),
+    // |<state on screen|psi>|^2 (stationarity under real time), and the min
+    // over the three axes of |mirror parity| (1 = one symmetry sector).
+    virtual double core_proximity(double /*radius*/) { return 0.0; }
+    virtual double shown_fidelity() { return 0.0; }
+    virtual double mirror_purity() { return 0.0; }
 };
 
 // Ehrenfest rigid rotor (H2+ rotor scene): classical nuclear axis driven by

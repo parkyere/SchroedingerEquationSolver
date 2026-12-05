@@ -40,6 +40,7 @@ inline constexpr ArcSpec kArcSpecs[] = {
     {"dump-frame-switch", nullptr, true},
     {"selftest-anderson", "anderson1d", false},
     {"selftest-benzene", "benzene", false},
+    {"selftest-benzene-ring", "benzene", false},
     {"selftest-billiard", "billiard2d", false},
     {"selftest-bouncer", "bouncer1d", false},
     {"selftest-bloch", "bloch1d", false},
@@ -209,6 +210,132 @@ void poll_until(ShellT* shell, std::uint64_t period_ms,
             on_timeout();
         });
     }
+}
+
+// ---- --selftest-benzene-ring legs ------------------------------------------
+
+constexpr int kBenzeneRing = 6;  // first valence state
+constexpr int kBenzenePair = 7;  // a member of the first ring pair
+
+// A chain that stopped (allocation, capture, a failed command) ends the
+// wait: pending() goes idle short of state k.
+template <typename ShellT, typename Next>
+void benzene_wait_state(ShellT* shell, const char* name, int k,
+                        std::uint64_t timeout_ms, Next next) {
+    poll_until(
+        shell, 2000, timeout_ms,
+        [shell, k] {
+            auto* m = shell->ml();
+            return m->shown() == k || m->pending() < 0;
+        },
+        [shell, name, k, next] {
+            if (shell->ml()->shown() != k) {
+                std::fprintf(stderr,
+                             "%s: chain stopped short of state %d  [FAIL]\n",
+                             name, k + 1);
+                shell->request_exit(1);
+                return;
+            }
+            next();
+        },
+        [shell, name, k] {
+            std::fprintf(stderr, "%s: state %d TIMEOUT  [FAIL]\n", name,
+                         k + 1);
+            shell->request_exit(1);
+        });
+}
+
+template <typename ShellT, typename Next>
+void benzene_hold_real_time(ShellT* shell, const char* name, int k, Next next) {
+    shell->set_real_time();
+    shell->set_time_scale(kTimeScaleMax);
+    const double t0 = shell->director().sim_time();
+    selftest_wait_sim_time(shell, t0 + 2.0, 0, [shell, name, k, next](bool ok_t) {
+        const double f = shell->ml()->shown_fidelity();
+        const bool ok = ok_t && f > 0.999;
+        std::fprintf(stderr,
+                     "%s: |<state %d|psi>|^2 = %.5f after 2 au real time  "
+                     "[%s]\n",
+                     name, k + 1, f, ok ? "PASS" : "FAIL");
+        if (!ok) {
+            shell->request_exit(1);
+            return;
+        }
+        next();
+    });
+}
+
+template <typename ShellT>
+void benzene_walk_down_leg(ShellT* shell, const char* name) {
+    auto* m = shell->ml();
+    const bool d1 = m->excite(Rung::Down) && m->shown() == kBenzenePair - 1;
+    const bool d2 = m->excite(Rung::Down) && m->shown() == kBenzenePair - 2;
+    shell->measure_now();
+    const bool gone = m->shown() == -1 && m->pending() == -1;
+    const bool ok = d1 && d2 && gone;
+    std::fprintf(stderr,
+                 "%s: De-excite x2 shows states %d, %d (%d, %d); after M state "
+                 "on screen %d  [%s]\n",
+                 name, kBenzenePair, kBenzenePair - 1, d1 ? 1 : 0, d2 ? 1 : 0,
+                 m->shown() + 1, ok ? "PASS" : "FAIL");
+    shell->request_exit(ok ? 0 : 1);
+}
+
+template <typename ShellT>
+void benzene_pair_leg(ShellT* shell, const char* name) {
+    auto* m = shell->ml();
+    const double gap = m->energy(kBenzenePair) - m->energy(kBenzeneRing);
+    const double purity = m->mirror_purity();
+    const bool conv = m->converged(kBenzenePair);
+    const bool pass = conv && gap > 0.05 && gap < 1.0 && purity > 0.9999;
+    std::fprintf(stderr,
+                 "%s: state %d: E - E(state %d) = %.4f Ha, mirror purity "
+                 "%.6f, converged %d  [%s]\n",
+                 name, kBenzenePair + 1, kBenzeneRing + 1, gap, purity,
+                 conv ? 1 : 0, pass ? "PASS" : "FAIL");
+    if (!pass) {
+        shell->request_exit(1);
+        return;
+    }
+    benzene_hold_real_time(shell, name, kBenzenePair, [shell, name] {
+        benzene_walk_down_leg(shell, name);
+    });
+}
+
+template <typename ShellT>
+void benzene_ring_leg(ShellT* shell, const char* name) {
+    auto* m = shell->ml();
+    const double e_core = m->energy(0);
+    const double e_ring = m->energy(kBenzeneRing);
+    const double near = m->core_proximity(0.55);
+    const bool conv = m->converged(kBenzeneRing);
+    int flagged = 0;  // rungs below the ring that missed their tolerance
+    for (int k = 0; k < kBenzeneRing; ++k) {
+        flagged += m->converged(k) ? 0 : 1;
+    }
+    const bool pass = conv && flagged == 0 && e_ring > e_core + 5.0 &&
+                      e_ring < -10.0 && near < 0.3;
+    std::fprintf(stderr,
+                 "%s: E(core) = %.3f, E(state %d) = %.3f Ha, P(d_C < 0.55) = "
+                 "%.3f, converged %d, flagged below %d  [%s]\n",
+                 name, e_core, kBenzeneRing + 1, e_ring, near, conv ? 1 : 0,
+                 flagged, pass ? "PASS" : "FAIL");
+    if (!pass) {
+        shell->request_exit(1);
+        return;
+    }
+    benzene_hold_real_time(shell, name, kBenzeneRing, [shell, name] {
+        if (!shell->ml()->excite(Rung::Up)) {
+            std::fprintf(stderr, "%s: Excite refused at state %d  [FAIL]\n",
+                         name, kBenzeneRing + 1);
+            shell->request_exit(1);
+            return;
+        }
+        shell->set_time_scale(kTimeScaleMax);
+        benzene_wait_state(shell, name, kBenzenePair, 300000, [shell, name] {
+            benzene_pair_leg(shell, name);
+        });
+    });
 }
 
 // Shared arc tail: grab the frame, report, exit.
@@ -1809,7 +1936,7 @@ void register_verification_arcs(ShellT* the_shell) {
                         return;
                     }
                     shell->set_time_scale(kTimeScaleMax);
-                    ml->prepare(2);  // chain: ground, pair member 1, pair member 2
+                    ml->prepare(2);  // chain: three carbon-core band members
                     poll_until(
                         shell, 2000, 300000,
                         [shell] { return shell->ml()->prepared(2); },
@@ -1857,6 +1984,42 @@ void register_verification_arcs(ShellT* the_shell) {
                                 shell->request_exit(1);
                             }
                         });
+                });
+            });
+        }},
+
+        // Ladder contract. Seven Excite steps from boot land on the first
+        // state above the six carbon cores, every rung at its tolerance: a
+        // valence orbital spread off the nuclei (the ring). One more lands on
+        // a member of the first ring pair, which the lattice splits by
+        // ~15 mHa: converged and in ONE mirror sector (a mixture with its
+        // partner is in two). Each is an eigenstate -- real time only turns
+        // its phase. De-excite then walks back over the cached states at
+        // once, and a position measurement leaves no state of the ladder on
+        // screen.
+        {"--selftest-benzene-ring", +[](ShellT* shell, const char* name) {
+            shell->sched().after(1000, [shell, name] {
+                selftest_scene_wait_running(shell, "benzene", 0, [shell, name](
+                                                                     bool runs) {
+                    auto* ml = require_api(shell, name, shell->ml(), runs);
+                    if (ml == nullptr) {
+                        return;
+                    }
+                    shell->set_time_scale(kTimeScaleMax);
+                    for (int i = 0; i <= kBenzeneRing; ++i) {
+                        if (!ml->excite(Rung::Up)) {
+                            std::fprintf(stderr,
+                                         "%s: Excite refused at step %d  "
+                                         "[FAIL]\n",
+                                         name, i + 1);
+                            shell->request_exit(1);
+                            return;
+                        }
+                    }
+                    benzene_wait_state(shell, name, kBenzeneRing, 520000,
+                                       [shell, name] {
+                        benzene_ring_leg(shell, name);
+                    });
                 });
             });
         }},
