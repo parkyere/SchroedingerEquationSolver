@@ -161,4 +161,69 @@ TEST(MolecularSeed, SeedsRelaxToTheOrderedH2plusOrbitals) {
     EXPECT_LT(node, 0.05 * bulk) << "pi_u relaxes with its nodal plane intact";
 }
 
+// Weight of `f` in the mirror-parity sector (sx, sy, sz), signs +-1.
+double sector_weight(const Field3D& f, int sx, int sy, int sz) {
+    const Grid3D& g = f.grid();
+    double w = 0.0;
+    for (int k = 0; k < g.z.n; ++k) {
+        const int mk = (g.z.n - k) % g.z.n;
+        for (int j = 0; j < g.y.n; ++j) {
+            const int mj = (g.y.n - j) % g.y.n;
+            for (int i = 0; i < g.x.n; ++i) {
+                const int mi = (g.x.n - i) % g.x.n;
+                std::complex<double> acc{};
+                for (int a = 0; a < 8; ++a) {
+                    const bool fx = (a & 1) != 0;
+                    const bool fy = (a & 2) != 0;
+                    const bool fz = (a & 4) != 0;
+                    const double sign = (fx ? sx : 1) * (fy ? sy : 1) *
+                                        (fz ? sz : 1);
+                    acc += sign * f(fx ? mi : i, fy ? mj : j, fz ? mk : k);
+                }
+                w += std::norm(acc / 8.0);
+            }
+        }
+    }
+    return w * g.cell_volume();
+}
+
+TEST(LadderSeed, IsRealAndNormalized) {
+    const Grid3D g = grid();
+    const Field3D f = ses_shell::ladder_seed(g, 6, 2.63);
+    EXPECT_NEAR(ses::norm_sq(f), 1.0, 1e-12);
+    for (const std::complex<double>& z : f.data()) {
+        ASSERT_EQ(z.imag(), 0.0);
+    }
+}
+
+TEST(LadderSeed, PopulatesEveryMirrorParitySector) {
+    // z-odd (pi) states and every in-plane symmetry class must be
+    // reachable by imaginary time, for every state index of the ladder.
+    const Grid3D g = grid();
+    for (int k = 0; k < 16; ++k) {
+        const Field3D f = ses_shell::ladder_seed(g, k, 2.63);
+        double total = 0.0;
+        for (int sx : {1, -1}) {
+            for (int sy : {1, -1}) {
+                for (int sz : {1, -1}) {
+                    const double w = sector_weight(f, sx, sy, sz);
+                    EXPECT_GT(w, 5e-4) << "k=" << k << " sector " << sx << sy
+                                       << sz;
+                    total += w;
+                }
+            }
+        }
+        EXPECT_NEAR(total, 1.0, 1e-9);
+    }
+}
+
+TEST(LadderSeed, ConsecutiveStatesGetDifferentSeeds) {
+    const Grid3D g = grid();
+    for (int k = 0; k < 12; ++k) {
+        const Field3D a = ses_shell::ladder_seed(g, k, 2.63);
+        const Field3D b = ses_shell::ladder_seed(g, k + 1, 2.63);
+        EXPECT_LT(std::abs(ses::inner_product(a, b)), 0.9) << "k=" << k;
+    }
+}
+
 }  // namespace

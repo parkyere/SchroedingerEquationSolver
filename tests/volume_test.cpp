@@ -151,6 +151,261 @@ TEST(CompositeFrontToBack, PartialBlendMatchesAnalytic) {
     EXPECT_DOUBLE_EQ(out.a, 0.75);
 }
 
+TEST(PlanMarkers, NearestOpaqueBallEndsTheMarch) {
+    const std::vector<ses::MarkerBall> balls = {
+        {Vec3d{6.0, 0.0, 0.0}, 0.5, 1.0},
+        {Vec3d{2.0, 0.0, 0.0}, 0.5, 1.0},
+    };
+    const ses::MarkerPlan p = ses::plan_markers(
+        Vec3d{-4.0, 0.0, 0.0}, Vec3d{1.0, 0.0, 0.0}, balls, 0.0, 20.0, 8);
+    EXPECT_EQ(p.opaque, 1);
+    EXPECT_DOUBLE_EQ(p.t_stop, 5.5);
+    EXPECT_TRUE(p.layers.empty());
+}
+
+TEST(PlanMarkers, NoHitLeavesTheIntervalAlone) {
+    const std::vector<ses::MarkerBall> balls = {
+        {Vec3d{0.0, 3.0, 0.0}, 0.5, 1.0},
+        {Vec3d{0.0, -3.0, 0.0}, 0.5, 0.4},
+    };
+    const ses::MarkerPlan p = ses::plan_markers(
+        Vec3d{-4.0, 0.0, 0.0}, Vec3d{1.0, 0.0, 0.0}, balls, 0.0, 20.0, 8);
+    EXPECT_EQ(p.opaque, -1);
+    EXPECT_DOUBLE_EQ(p.t_stop, 20.0);
+    EXPECT_TRUE(p.layers.empty());
+}
+
+TEST(PlanMarkers, TranslucentBallsDoNotEndTheMarchAndComeFrontToBack) {
+    // Listed back to front on purpose.
+    const std::vector<ses::MarkerBall> balls = {
+        {Vec3d{6.0, 0.0, 0.0}, 0.5, 0.5},
+        {Vec3d{2.0, 0.0, 0.0}, 0.5, 0.5},
+        {Vec3d{-1.0, 0.0, 0.0}, 0.5, 0.5},
+    };
+    const ses::MarkerPlan p = ses::plan_markers(
+        Vec3d{-4.0, 0.0, 0.0}, Vec3d{1.0, 0.0, 0.0}, balls, 0.0, 20.0, 8);
+    EXPECT_EQ(p.opaque, -1);
+    EXPECT_DOUBLE_EQ(p.t_stop, 20.0);
+    ASSERT_EQ(p.layers.size(), 3u);
+    EXPECT_EQ(p.layers[0].index, 2);
+    EXPECT_DOUBLE_EQ(p.layers[0].t, 2.5);
+    EXPECT_EQ(p.layers[1].index, 1);
+    EXPECT_DOUBLE_EQ(p.layers[1].t, 5.5);
+    EXPECT_EQ(p.layers[2].index, 0);
+    EXPECT_DOUBLE_EQ(p.layers[2].t, 9.5);
+}
+
+TEST(PlanMarkers, OpaqueBallHidesTheTranslucentOnesBehindIt) {
+    const std::vector<ses::MarkerBall> balls = {
+        {Vec3d{-1.0, 0.0, 0.0}, 0.5, 0.5},  // in front
+        {Vec3d{2.0, 0.0, 0.0}, 0.5, 1.0},   // opaque
+        {Vec3d{6.0, 0.0, 0.0}, 0.5, 0.5},   // behind
+    };
+    const ses::MarkerPlan p = ses::plan_markers(
+        Vec3d{-4.0, 0.0, 0.0}, Vec3d{1.0, 0.0, 0.0}, balls, 0.0, 20.0, 8);
+    EXPECT_EQ(p.opaque, 1);
+    EXPECT_DOUBLE_EQ(p.t_stop, 5.5);
+    ASSERT_EQ(p.layers.size(), 1u);
+    EXPECT_EQ(p.layers[0].index, 0);
+}
+
+TEST(PlanMarkers, EqualDepthsKeepTheLowerIndexFirst) {
+    const std::vector<ses::MarkerBall> balls = {
+        {Vec3d{2.0, 0.0, 0.0}, 0.5, 0.3},
+        {Vec3d{2.0, 0.0, 0.0}, 0.5, 0.6},
+    };
+    const ses::MarkerPlan p = ses::plan_markers(
+        Vec3d{-4.0, 0.0, 0.0}, Vec3d{1.0, 0.0, 0.0}, balls, 0.0, 20.0, 8);
+    ASSERT_EQ(p.layers.size(), 2u);
+    EXPECT_EQ(p.layers[0].index, 0);
+    EXPECT_EQ(p.layers[1].index, 1);
+}
+
+TEST(PlanMarkers, ABallAroundTheRayStartIsIgnored) {
+    // Entry behind t_near (eye or clip plane inside the ball): the shader's
+    // `entry > t_near` test, for both kinds.
+    const std::vector<ses::MarkerBall> balls = {
+        {Vec3d{0.0, 0.0, 0.0}, 1.0, 1.0},
+        {Vec3d{0.2, 0.0, 0.0}, 1.0, 0.5},
+    };
+    const ses::MarkerPlan p = ses::plan_markers(
+        Vec3d{0.0, 0.0, 0.0}, Vec3d{1.0, 0.0, 0.0}, balls, 0.0, 20.0, 8);
+    EXPECT_EQ(p.opaque, -1);
+    EXPECT_TRUE(p.layers.empty());
+}
+
+TEST(PlanMarkers, CapacityKeepsTheNearestLayers) {
+    // Benzene edge-on: H, C, C, H on one diameter.
+    const std::vector<ses::MarkerBall> balls = {
+        {Vec3d{4.69, 0.0, 0.0}, 0.1, 0.5},
+        {Vec3d{2.63, 0.0, 0.0}, 0.1, 0.5},
+        {Vec3d{-2.63, 0.0, 0.0}, 0.1, 0.5},
+        {Vec3d{-4.69, 0.0, 0.0}, 0.1, 0.5},
+    };
+    const ses::MarkerPlan p = ses::plan_markers(
+        Vec3d{-10.0, 0.0, 0.0}, Vec3d{1.0, 0.0, 0.0}, balls, 0.0, 30.0, 2);
+    ASSERT_EQ(p.layers.size(), 2u);
+    EXPECT_EQ(p.layers[0].index, 3);
+    EXPECT_EQ(p.layers[1].index, 2);
+}
+
+TEST(PlanMarkers, AnInvisibleBallIsNotALayer) {
+    const std::vector<ses::MarkerBall> balls = {
+        {Vec3d{2.0, 0.0, 0.0}, 0.5, 0.0},
+    };
+    const ses::MarkerPlan p = ses::plan_markers(
+        Vec3d{-4.0, 0.0, 0.0}, Vec3d{1.0, 0.0, 0.0}, balls, 0.0, 20.0, 8);
+    EXPECT_TRUE(p.layers.empty());
+}
+
+TEST(PlanMarkers, TheOpaqueThresholdItselfIsOpaque) {
+    const std::vector<ses::MarkerBall> balls = {
+        {Vec3d{2.0, 0.0, 0.0}, 0.5, ses::kMarkerOpaque},
+    };
+    const ses::MarkerPlan p = ses::plan_markers(
+        Vec3d{-4.0, 0.0, 0.0}, Vec3d{1.0, 0.0, 0.0}, balls, 0.0, 20.0, 8);
+    EXPECT_EQ(p.opaque, 0);
+    EXPECT_DOUBLE_EQ(p.t_stop, 5.5);
+    EXPECT_TRUE(p.layers.empty());
+}
+
+TEST(PlanMarkers, EqualOpaqueDepthsKeepTheLowerIndex) {
+    const std::vector<ses::MarkerBall> balls = {
+        {Vec3d{2.0, 0.0, 0.0}, 0.5, 1.0},
+        {Vec3d{2.0, 0.0, 0.0}, 0.5, 1.0},
+    };
+    const ses::MarkerPlan p = ses::plan_markers(
+        Vec3d{-4.0, 0.0, 0.0}, Vec3d{1.0, 0.0, 0.0}, balls, 0.0, 20.0, 8);
+    EXPECT_EQ(p.opaque, 0);
+}
+
+TEST(PlanMarkers, ALayerAtTheStopDepthOrTheStartDepthIsDropped) {
+    // Same sphere as the opaque ball: entry == t_stop, not in front of it.
+    const std::vector<ses::MarkerBall> twin = {
+        {Vec3d{2.0, 0.0, 0.0}, 0.5, 1.0},
+        {Vec3d{2.0, 0.0, 0.0}, 0.5, 0.5},
+    };
+    const ses::MarkerPlan p = ses::plan_markers(
+        Vec3d{-4.0, 0.0, 0.0}, Vec3d{1.0, 0.0, 0.0}, twin, 0.0, 20.0, 8);
+    EXPECT_EQ(p.opaque, 0);
+    EXPECT_TRUE(p.layers.empty());
+    // Entry exactly at the interval start (5.5) or end: outside (t_near, t_stop).
+    const std::vector<ses::MarkerBall> edge = {
+        {Vec3d{2.0, 0.0, 0.0}, 0.5, 0.5},
+        {Vec3d{2.0, 0.0, 0.0}, 0.5, 1.0},
+    };
+    const ses::MarkerPlan at_start = ses::plan_markers(
+        Vec3d{-4.0, 0.0, 0.0}, Vec3d{1.0, 0.0, 0.0}, edge, 5.5, 20.0, 8);
+    EXPECT_EQ(at_start.opaque, -1);
+    EXPECT_TRUE(at_start.layers.empty());
+    const ses::MarkerPlan at_end = ses::plan_markers(
+        Vec3d{-4.0, 0.0, 0.0}, Vec3d{1.0, 0.0, 0.0}, edge, 0.0, 5.5, 8);
+    EXPECT_EQ(at_end.opaque, -1);
+    EXPECT_TRUE(at_end.layers.empty());
+}
+
+TEST(CompositeWithLayers, NoLayersIsThePlainMarch) {
+    const std::vector<ses::VolumeSample> plain = {
+        {Rgb{1.0, 0.0, 0.0}, 0.5},
+        {Rgb{0.0, 1.0, 0.0}, 0.5},
+    };
+    const std::vector<ses::DepthSample> samples = {
+        {1.0, plain[0]},
+        {2.0, plain[1]},
+    };
+    const ses::Rgba a = ses::composite_front_to_back(plain);
+    const ses::Rgba b = ses::composite_with_layers(samples, {});
+    EXPECT_DOUBLE_EQ(a.r, b.r);
+    EXPECT_DOUBLE_EQ(a.g, b.g);
+    EXPECT_DOUBLE_EQ(a.b, b.b);
+    EXPECT_DOUBLE_EQ(a.a, b.a);
+}
+
+TEST(CompositeWithLayers, ALayerSitsBetweenTheSamplesAroundItsDepth) {
+    // red cloud (t=1, 0.5), blue ball (t=1.5, 0.5), green cloud (t=2, 0.5):
+    // C = 0.5 red + 0.25 blue + 0.125 green, A = 0.875.
+    const std::vector<ses::DepthSample> samples = {
+        {1.0, {Rgb{1.0, 0.0, 0.0}, 0.5}},
+        {2.0, {Rgb{0.0, 1.0, 0.0}, 0.5}},
+    };
+    const std::vector<ses::DepthSample> layers = {
+        {1.5, {Rgb{0.0, 0.0, 1.0}, 0.5}},
+    };
+    const ses::Rgba out = ses::composite_with_layers(samples, layers);
+    EXPECT_DOUBLE_EQ(out.r, 0.5);
+    EXPECT_DOUBLE_EQ(out.b, 0.25);
+    EXPECT_DOUBLE_EQ(out.g, 0.125);
+    EXPECT_DOUBLE_EQ(out.a, 0.875);
+}
+
+TEST(CompositeWithLayers, ALayerAtASampleDepthGoesFirst) {
+    const std::vector<ses::DepthSample> samples = {
+        {1.0, {Rgb{1.0, 0.0, 0.0}, 1.0}},
+    };
+    const std::vector<ses::DepthSample> layers = {
+        {1.0, {Rgb{0.0, 0.0, 1.0}, 0.25}},
+    };
+    const ses::Rgba out = ses::composite_with_layers(samples, layers);
+    EXPECT_DOUBLE_EQ(out.b, 0.25);
+    EXPECT_DOUBLE_EQ(out.r, 0.75);
+    EXPECT_DOUBLE_EQ(out.a, 1.0);
+}
+
+TEST(CompositeWithLayers, LayersBehindTheLastSampleStillComposite) {
+    // Ball in empty space behind a thin cloud, and one with no cloud at all.
+    const std::vector<ses::DepthSample> samples = {
+        {1.0, {Rgb{1.0, 0.0, 0.0}, 0.5}},
+    };
+    const std::vector<ses::DepthSample> layers = {
+        {3.0, {Rgb{0.0, 0.0, 1.0}, 0.5}},
+        {4.0, {Rgb{0.0, 1.0, 0.0}, 1.0}},
+    };
+    const ses::Rgba out = ses::composite_with_layers(samples, layers);
+    EXPECT_DOUBLE_EQ(out.r, 0.5);
+    EXPECT_DOUBLE_EQ(out.b, 0.25);
+    EXPECT_DOUBLE_EQ(out.g, 0.25);
+    EXPECT_DOUBLE_EQ(out.a, 1.0);
+    const ses::Rgba alone = ses::composite_with_layers({}, layers);
+    EXPECT_DOUBLE_EQ(alone.b, 0.5);
+    EXPECT_DOUBLE_EQ(alone.g, 0.5);
+    EXPECT_DOUBLE_EQ(alone.a, 1.0);
+}
+
+TEST(CompositeWithLayers, ASaturatedMarchSkipsLaterSamplesButNotTheOrder) {
+    // The opaque sample ends the sampling; the layer in front of it was
+    // composited before, the one behind adds nothing.
+    const std::vector<ses::DepthSample> samples = {
+        {2.0, {Rgb{1.0, 0.0, 0.0}, 1.0}},
+        {3.0, {Rgb{0.0, 1.0, 0.0}, 1.0}},
+    };
+    const std::vector<ses::DepthSample> layers = {
+        {1.0, {Rgb{0.0, 0.0, 1.0}, 0.5}},
+        {2.5, {Rgb{1.0, 1.0, 1.0}, 0.5}},
+    };
+    const ses::Rgba out = ses::composite_with_layers(samples, layers);
+    EXPECT_DOUBLE_EQ(out.b, 0.5);
+    EXPECT_DOUBLE_EQ(out.r, 0.5);
+    EXPECT_DOUBLE_EQ(out.g, 0.0);
+    EXPECT_DOUBLE_EQ(out.a, 1.0);
+}
+
+TEST(CompositeWithLayers, PastTheSaturationCutOnlyLayersStillAdd) {
+    // 0.9995 is past the 0.999 cut without being opaque: the sample behind
+    // gets nothing, the layer behind gets the 5e-4 that is left.
+    const std::vector<ses::DepthSample> samples = {
+        {2.0, {Rgb{1.0, 0.0, 0.0}, 0.9995}},
+        {3.0, {Rgb{0.0, 1.0, 0.0}, 1.0}},
+    };
+    const std::vector<ses::DepthSample> layers = {
+        {2.5, {Rgb{0.0, 0.0, 1.0}, 0.5}},
+    };
+    const ses::Rgba out = ses::composite_with_layers(samples, layers);
+    EXPECT_DOUBLE_EQ(out.r, 0.9995);
+    EXPECT_DOUBLE_EQ(out.g, 0.0);
+    EXPECT_NEAR(out.b, 0.5 * (1.0 - 0.9995), 1e-15);
+    EXPECT_NEAR(out.a, 0.9995 + 0.5 * (1.0 - 0.9995), 1e-15);
+}
+
 TEST(PhaseLut, EntriesAreBinCenterPhaseColors) {
     const int n = 256;
     const std::vector<Rgb> lut = ses::phase_lut(n);

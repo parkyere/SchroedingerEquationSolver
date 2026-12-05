@@ -47,6 +47,7 @@ set(SES_CORE_TESTS
     hydrogen3_test.cpp
     imaginary_tables_test.cpp
     imaginary_time_test.cpp
+    krylov_test.cpp
     ladder_test.cpp
     lattice2d_test.cpp
     magnetic_test.cpp
@@ -93,11 +94,13 @@ set(SES_SCENARIO_CORE_TESTS
     kepler_test.cpp
     molecular_seed_test.cpp
     scheduler_test.cpp
+    state_ladder_test.cpp
 )
 # Director-contract tests import director modules, which exist only when the
 # GPU layers are configured (scenario/ gates ses_scenario on SES_BUILD_GPU).
 set(SES_SCENARIO_TESTS
     anderson1d_test.cpp
+    benzene_director_test.cpp
     billiard2d_test.cpp
     bouncer1d_test.cpp
     carpet1d_test.cpp
