@@ -265,20 +265,165 @@ void benzene_hold_real_time(ShellT* shell, const char* name, int k, Next next) {
     });
 }
 
+// Before key 1: the scene that put state k in psi runs it in real time on
+// its own, where an eigenstate only turns its phase, and takes Tab. Then the
+// hold after key 1.
+template <typename ShellT, typename Next>
+void benzene_hold_around_key_1(ShellT* shell, const char* name, int k, Next next) {
+    const double t0 = shell->director().sim_time();
+    selftest_wait_sim_time(shell, t0 + 2.0, 0, [shell, name, k, next](bool ok_t) {
+        const double f = shell->ml()->shown_fidelity();
+        shell->toggle_view_mode();
+        const bool surface = !shell->cloud_view();
+        shell->toggle_view_mode();
+        const bool tab = surface && shell->cloud_view();
+        const bool ok = ok_t && f > 0.999 && tab;
+        std::fprintf(stderr,
+                     "%s: before key 1: %s, |<state %d|psi>|^2 = %.5f, Tab x2 "
+                     "shows Surface, Cloud (%d)  [%s]\n",
+                     name, ok_t ? "2 au of real time ran" : "the clock stalled",
+                     k + 1, f, tab ? 1 : 0, ok ? "PASS" : "FAIL");
+        if (!ok) {
+            shell->request_exit(1);
+            return;
+        }
+        benzene_hold_real_time(shell, name, k, next);
+    });
+}
+
+// The pair state is up as a surface. Excite from there starts a relax, which
+// takes the view to Cloud.
+template <typename ShellT>
+bool benzene_excite_from_surface(ShellT* shell, const char* name) {
+    auto* m = shell->ml();
+    const bool surface = !shell->cloud_view();
+    const bool up = m->excite(Rung::Up);
+    const bool flight = shell->cloud_view() && m->pending() == kBenzenePair + 1;
+    const bool ok = surface && up && flight;
+    std::fprintf(stderr,
+                 "%s: Tab on state %d shows Surface (%d); Excite from it "
+                 "relaxes state %d in Cloud (%d, %d)  [%s]\n",
+                 name, kBenzenePair + 1, surface ? 1 : 0, kBenzenePair + 2,
+                 up ? 1 : 0, flight ? 1 : 0, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+// A frame later that relax's seed is on the device, stepped or not: psi is
+// no longer the pair state. De-excite drops the relax for the cached pair
+// state, and Tab is taken again.
+template <typename ShellT>
+bool benzene_de_excite_in_flight(ShellT* shell, const char* name) {
+    auto* m = shell->ml();
+    const bool down = m->excite(Rung::Down);
+    const bool back = m->shown() == kBenzenePair && m->pending() == -1 &&
+                      m->shown_fidelity() > 0.999;
+    shell->toggle_view_mode();
+    const bool tab = !shell->cloud_view();
+    shell->toggle_view_mode();
+    const bool cloud = shell->cloud_view();
+    const bool ok = down && back && tab && cloud;
+    std::fprintf(stderr,
+                 "%s: De-excite in that relax puts state %d back in psi (%d, "
+                 "%d); Tab x2 shows Surface, Cloud (%d, %d)  [%s]\n",
+                 name, kBenzenePair + 1, down ? 1 : 0, back ? 1 : 0, tab ? 1 : 0,
+                 cloud ? 1 : 0, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+// A relax that has just started holds its seed on the CPU side. M and key 1
+// drop it: no state on screen, nothing pending, Tab taken again. The cached
+// pair state then goes back in over the second seed.
+template <typename ShellT>
+bool benzene_cancel_checks(ShellT* shell, const char* name) {
+    auto* m = shell->ml();
+    const auto in_flight = [m] {
+        m->prepare(kBenzenePair + 1);  // not cached: a relax starts
+        return m->pending() == kBenzenePair + 1;
+    };
+    const auto dropped = [shell, m] {
+        const bool idle = m->shown() == -1 && m->pending() == -1;
+        shell->toggle_view_mode();
+        const bool surface = !shell->cloud_view();
+        shell->toggle_view_mode();
+        return idle && surface && shell->cloud_view();
+    };
+    const bool f1 = in_flight();
+    shell->measure_now();  // M
+    const bool meas = dropped();
+    const bool f2 = in_flight();
+    shell->set_real_time();  // key 1
+    const bool key1 = dropped();
+    m->prepare(kBenzenePair);  // cached
+    const bool ok = f1 && meas && f2 && key1;
+    std::fprintf(stderr,
+                 "%s: a relax of state %d is dropped by M (%d, %d) and by key 1 "
+                 "(%d, %d)  [%s]\n",
+                 name, kBenzenePair + 2, f1 ? 1 : 0, meas ? 1 : 0, f2 ? 1 : 0,
+                 key1 ? 1 : 0, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+// Frames later the cached state is what psi still holds, not the dropped
+// relax's seed. De-excite then walks back over the cached states at once; M
+// on the last one leaves no state of the ladder on screen.
 template <typename ShellT>
 void benzene_walk_down_leg(ShellT* shell, const char* name) {
     auto* m = shell->ml();
-    const bool d1 = m->excite(Rung::Down) && m->shown() == kBenzenePair - 1;
-    const bool d2 = m->excite(Rung::Down) && m->shown() == kBenzenePair - 2;
+    const bool back = m->shown() == kBenzenePair && m->shown_fidelity() > 0.999;
+    // psi itself, not the label: the cached state went in.
+    const auto steps_down_to = [m](int k) {
+        return m->excite(Rung::Down) && m->shown() == k &&
+               m->shown_fidelity() > 0.999;
+    };
+    const bool d1 = steps_down_to(kBenzenePair - 1);
+    const bool d2 = steps_down_to(kBenzenePair - 2);
+    const double near = m->core_proximity(0.55);  // the last one: a core
     shell->measure_now();
     const bool gone = m->shown() == -1 && m->pending() == -1;
-    const bool ok = d1 && d2 && gone;
+    const bool ok = back && d1 && d2 && near > 0.9 && gone;
     std::fprintf(stderr,
-                 "%s: De-excite x2 shows states %d, %d (%d, %d); after M state "
-                 "on screen %d  [%s]\n",
-                 name, kBenzenePair, kBenzenePair - 1, d1 ? 1 : 0, d2 ? 1 : 0,
-                 m->shown() + 1, ok ? "PASS" : "FAIL");
+                 "%s: frames later state %d is in psi (%d); De-excite x2 puts "
+                 "states %d, %d in psi (%d, %d), P(d_C < 0.55) = %.3f; after M "
+                 "state on screen %d  [%s]\n",
+                 name, kBenzenePair + 1, back ? 1 : 0, kBenzenePair,
+                 kBenzenePair - 1, d1 ? 1 : 0, d2 ? 1 : 0, near, m->shown() + 1,
+                 ok ? "PASS" : "FAIL");
     shell->request_exit(ok ? 0 : 1);
+}
+
+template <typename ShellT>
+void benzene_cancel_leg(ShellT* shell, const char* name) {
+    if (!benzene_cancel_checks(shell, name)) {
+        shell->request_exit(1);
+        return;
+    }
+    // >= 1 frame: a seed left as the CPU truth would go to the device here
+    shell->sched().after(300, [shell, name] {
+        benzene_walk_down_leg(shell, name);
+    });
+}
+
+template <typename ShellT>
+void benzene_surface_leg(ShellT* shell, const char* name) {
+    shell->toggle_view_mode();  // Tab on the pair state
+    // frames that extract the surface (headless: nothing is drawn)
+    shell->sched().after(500, [shell, name] {
+        if (!benzene_excite_from_surface(shell, name)) {
+            shell->request_exit(1);
+            return;
+        }
+        // >= 1 frame: the seed goes to the device (the relax steps if a
+        // tick is due)
+        shell->sched().after(300, [shell, name] {
+            if (!benzene_de_excite_in_flight(shell, name)) {
+                shell->request_exit(1);
+                return;
+            }
+            benzene_hold_around_key_1(shell, name, kBenzenePair, [shell, name] {
+                benzene_cancel_leg(shell, name);
+            });
+        });
+    });
 }
 
 template <typename ShellT>
@@ -297,8 +442,8 @@ void benzene_pair_leg(ShellT* shell, const char* name) {
         shell->request_exit(1);
         return;
     }
-    benzene_hold_real_time(shell, name, kBenzenePair, [shell, name] {
-        benzene_walk_down_leg(shell, name);
+    benzene_hold_around_key_1(shell, name, kBenzenePair, [shell, name] {
+        benzene_surface_leg(shell, name);
     });
 }
 
@@ -324,7 +469,7 @@ void benzene_ring_leg(ShellT* shell, const char* name) {
         shell->request_exit(1);
         return;
     }
-    benzene_hold_real_time(shell, name, kBenzeneRing, [shell, name] {
+    benzene_hold_around_key_1(shell, name, kBenzeneRing, [shell, name] {
         if (!shell->ml()->excite(Rung::Up)) {
             std::fprintf(stderr, "%s: Excite refused at state %d  [FAIL]\n",
                          name, kBenzeneRing + 1);
@@ -1926,7 +2071,7 @@ void register_verification_arcs(ShellT* the_shell) {
 
         // Benzene arc: C6H6^41+ first electron over bare nuclei. The three
         // prepared states must form a DEEP quasi-degenerate carbon-core band
-        // (no ordering claims: deflated ITP finds members in arbitrary order).
+        // (no ordering claims: the chain does not resolve the band's members).
         {"--selftest-benzene", +[](ShellT* shell, const char* name) {
             shell->sched().after(1000, [shell, name] {
                 selftest_scene_wait_running(shell, "benzene", 0, [shell, name](
@@ -1991,12 +2136,16 @@ void register_verification_arcs(ShellT* the_shell) {
         // Ladder contract. Seven Excite steps from boot land on the first
         // state above the six carbon cores, every rung at its tolerance: a
         // valence orbital spread off the nuclei (the ring). One more lands on
-        // a member of the first ring pair, which the lattice splits by
-        // ~15 mHa: converged and in ONE mirror sector (a mixture with its
-        // partner is in two). Each is an eigenstate -- real time only turns
-        // its phase. De-excite then walks back over the cached states at
-        // once, and a position measurement leaves no state of the ladder on
-        // screen.
+        // the state above it: converged and in ONE mirror sector. A
+        // landed state only turns its phase in real time, before and
+        // after key 1, and takes Tab. A relax in flight keeps the Cloud
+        // view: Tab is refused, one started from Surface takes the view back.
+        // De-excite onto a cached state drops a relax in flight and puts that
+        // state back in psi; M and key 1 drop one that has just started, with
+        // no state left on screen. A cached state put back after that is what
+        // psi still holds frames later. De-excite then walks back over the
+        // cached states at once, and a position measurement leaves no state
+        // of the ladder on screen.
         {"--selftest-benzene-ring", +[](ShellT* shell, const char* name) {
             shell->sched().after(1000, [shell, name] {
                 selftest_scene_wait_running(shell, "benzene", 0, [shell, name](
@@ -2015,6 +2164,15 @@ void register_verification_arcs(ShellT* the_shell) {
                             shell->request_exit(1);
                             return;
                         }
+                    }
+                    shell->toggle_view_mode();  // Tab during the relax
+                    if (!shell->cloud_view()) {
+                        std::fprintf(stderr,
+                                     "%s: the view left Cloud during a relax  "
+                                     "[FAIL]\n",
+                                     name);
+                        shell->request_exit(1);
+                        return;
                     }
                     benzene_wait_state(shell, name, kBenzeneRing, 520000,
                                        [shell, name] {
