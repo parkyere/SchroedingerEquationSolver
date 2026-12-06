@@ -11,6 +11,7 @@ import ses.scenario.state_ladder;
 
 namespace {
 
+using ses_shell::ladder_certified;
 using ses_shell::ladder_down;
 using ses_shell::ladder_label;
 using ses_shell::ladder_next;
@@ -80,6 +81,7 @@ TEST(StateLadder, TheChainRelaxesTheLowestMissingStateFirst) {
     EXPECT_EQ(ladder_next(prepared, 4), 0);
     prepared[0] = prepared[1] = true;
     EXPECT_EQ(ladder_next(prepared, 4), 2);
+    EXPECT_EQ(ladder_next(prepared, 2), 2);   // the requested rung itself
     EXPECT_EQ(ladder_next(prepared, 1), -1);  // everything asked for is there
     prepared[3] = true;                       // a hole below a cached state
     EXPECT_EQ(ladder_next(prepared, 3), 2);
@@ -89,6 +91,26 @@ TEST(StateLadder, TheChainRelaxesTheLowestMissingStateFirst) {
     EXPECT_EQ(ladder_next(prepared, 99), 4);  // want past the table
     prepared[4] = prepared[5] = true;
     EXPECT_EQ(ladder_next(prepared, 99), -1);
+    prepared[5] = false;                      // the last entry of the table
+    EXPECT_EQ(ladder_next(prepared, 5), 5);
+    EXPECT_EQ(ladder_next(prepared, 99), 5);
+}
+
+TEST(StateLadder, ARungIsCertifiedOnlyIfEveryRungUnderItIs) {
+    // A rung is relaxed orthogonal to the rungs under it: where one of them
+    // missed its tolerance, the residual of the rungs above no longer speaks
+    // for the full Hamiltonian.
+    const std::array<bool, 5> met{true, true, false, true, true};
+    EXPECT_TRUE(ladder_certified(met, 0));
+    EXPECT_TRUE(ladder_certified(met, 1));
+    EXPECT_FALSE(ladder_certified(met, 2));  // its own miss
+    EXPECT_FALSE(ladder_certified(met, 3));  // inherited
+    EXPECT_FALSE(ladder_certified(met, 4));
+    const std::array<bool, 3> top_missed{true, true, false};
+    EXPECT_TRUE(ladder_certified(top_missed, 1));  // a miss above is not its own
+    EXPECT_FALSE(ladder_certified(top_missed, 2));
+    const std::array<bool, 3> all{true, true, true};
+    EXPECT_TRUE(ladder_certified(all, 2));
 }
 
 TEST(LadderCursor, BootShowsNothingAndNothingRuns) {
@@ -119,6 +141,31 @@ TEST(LadderCursor, ARelaxHidesTheShownStateUntilItLands) {
     EXPECT_EQ(c.pending(), -1);
 }
 
+TEST(LadderCursor, TheChainStartsTheLowestMissingRungOnce) {
+    std::array<bool, 6> prepared{};
+    LadderCursor c;
+    c.request(3);
+    EXPECT_EQ(c.next_relax(prepared), 0);
+    c.relax_started(0);
+    EXPECT_EQ(c.next_relax(prepared), -1);  // in flight: not started again
+    c.request(5);                           // asked for more meanwhile
+    EXPECT_EQ(c.next_relax(prepared), -1);
+    prepared[0] = true;
+    c.relax_landed();
+    EXPECT_EQ(c.next_relax(prepared), 1);   // the chain climbs on
+    c.relax_started(1);
+    c.request(1);                           // down to the rung in flight
+    EXPECT_EQ(c.next_relax(prepared), -1);
+    c.request(4);                           // and above it again
+    EXPECT_EQ(c.next_relax(prepared), -1);
+    prepared[1] = true;
+    c.relax_landed();
+    c.request(1);                           // all of the request is cached
+    EXPECT_EQ(c.next_relax(prepared), -1);
+    c.request(2);
+    EXPECT_EQ(c.next_relax(prepared), 2);
+}
+
 TEST(LadderCursor, RepeatedUpPressesQueueOneRungEach) {
     LadderCursor c;
     for (int press = 0; press < 7; ++press) {
@@ -129,6 +176,26 @@ TEST(LadderCursor, RepeatedUpPressesQueueOneRungEach) {
             c.relax_started(0);  // the first press starts the chain
         }
     }
+    EXPECT_EQ(c.want, 6);
+    EXPECT_EQ(c.pending(), 6);
+}
+
+TEST(LadderCursor, RepeatedUpPressesStartOneRelax) {
+    LadderCursor c;
+    const std::array<bool, kCount> prepared{};
+    int starts = 0;
+    for (int press = 0; press < 7; ++press) {
+        const LadderStep s = c.up(kCount);
+        ASSERT_TRUE(s.accepted) << press;
+        c.request(s.target);
+        const int next = c.next_relax(prepared);
+        if (next >= 0) {
+            c.relax_started(next);
+            ++starts;
+        }
+    }
+    EXPECT_EQ(starts, 1);  // rung 0, by the first press
+    EXPECT_EQ(c.target, 0);
     EXPECT_EQ(c.want, 6);
     EXPECT_EQ(c.pending(), 6);
 }
@@ -196,6 +263,7 @@ TEST(LadderCursor, ACollapseOrARandomPacketIsNoStateOfTheLadder) {
     c.psi_replaced();            // measured in mid-relax
     EXPECT_EQ(c.shown, -1);
     EXPECT_EQ(c.pending(), -1);
+    EXPECT_FALSE(c.down().accepted);  // the dropped request is no rung
 }
 
 TEST(StateLadder, ParityClassNeedsANearlyPureState) {

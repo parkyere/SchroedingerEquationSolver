@@ -384,8 +384,8 @@ struct Script {
         seq.deflated(deflate_norm);
     }
     // A first column (theta = h, residual = beta / h) that ends its cycle
-    // and the run, up to the final Purify command.
-    void column_to_final_purify(double h, double beta) {
+    // and the run, up to the final Deflate command.
+    void column_to_final_deflate(double h, double beta) {
         block(4, 0.0, 1.0);
         ASSERT_EQ(action(), KrylovAction::Reduce);
         seq.reduced(std::vector<double>{h}, beta);
@@ -393,6 +393,10 @@ struct Script {
         ASSERT_EQ(action(), KrylovAction::Combine);
         seq.combined();
         ASSERT_EQ(action(), KrylovAction::Deflate);
+    }
+    // ... and, nothing deflated away, up to the final Purify command.
+    void column_to_final_purify(double h, double beta) {
+        column_to_final_deflate(h, beta);
         seq.deflated(1.0);
         ASSERT_EQ(action(), KrylovAction::Purify);
     }
@@ -424,6 +428,7 @@ TEST(KrylovSequencer, TheReportsBuildTheProjectedColumn) {
     EXPECT_FALSE(s.seq.converged());
     EXPECT_EQ(s.action(), KrylovAction::Store);  // on to column 1
     EXPECT_EQ(s.seq.column(), 1);
+    EXPECT_EQ(s.seq.next(1000).column, 1);  // the command names it
 }
 
 TEST(KrylovSequencer, NothingIsConvergedBeforeAColumnIsRecorded) {
@@ -546,6 +551,29 @@ TEST(KrylovSequencer, TheCallerCanGiveUp) {
     EXPECT_TRUE(s.seq.done());
     EXPECT_TRUE(s.seq.failed());
     EXPECT_FALSE(s.seq.converged());
+}
+
+TEST(KrylovSequencer, AFailedRunCarriesNoMeasuredResidual) {
+    // A pair inside the tolerance, then the run ends failed: that residual
+    // does not speak for what the caller holds.
+    KrylovPlan plan = one_command_blocks();
+    plan.tolerance = 0.5;
+    {
+        Script s{plan};  // the caller gives up
+        s.open();
+        s.column_to_final_deflate(0.9, 0.3);
+        ASSERT_LT(s.seq.ritz().residual, plan.tolerance);
+        s.seq.fail();
+        EXPECT_TRUE(std::isinf(s.seq.ritz().residual));
+    }
+    {
+        Script s{plan};  // an unusable report
+        s.open();
+        s.column_to_final_deflate(0.9, 0.3);
+        s.seq.deflated(std::numeric_limits<double>::quiet_NaN());
+        ASSERT_TRUE(s.seq.failed());
+        EXPECT_TRUE(std::isinf(s.seq.ritz().residual));
+    }
 }
 
 TEST(KrylovSequencer, FindsTheLowestStateOfAClusteredSpectrum) {
@@ -770,7 +798,7 @@ TEST(KrylovSequencer, AQuasiDegeneratePairEndsInsideThePair) {
 }
 
 TEST(KrylovSequencer, APairFifteenMilliHartreeApartResolvesToItsLowerMember) {
-    // Above 2 tol / tau_block = 10 mHa the tolerance does separate a pair.
+    // Above 2 tol / tau_block = 10 mHa an even mixture of a pair no longer passes.
     // The residual RISES over the restart in which the Ritz vector slides
     // onto the lower member: a run must not be cut there.
     DiagonalRig rig;
@@ -993,6 +1021,7 @@ TEST(KrylovSequencer, TheFinalPurifyKeepsTheVerdictOnlyForANearlyPureVector) {
         EXPECT_FALSE(s.seq.converged());
         ASSERT_EQ(s.action(), KrylovAction::Store);
         EXPECT_EQ(s.seq.column(), 0);
+        EXPECT_EQ(s.seq.next(1000).column, 0);
         s.seq.stored();
         s.column_to_final_purify(0.95, 0.1);
         s.seq.purified(1.0);
@@ -1052,6 +1081,250 @@ TEST(KrylovSequencer, AnUnusableKeptShareEndsTheRunFailed) {
         s.seq.purified(nan);
         EXPECT_TRUE(s.seq.done());
         EXPECT_TRUE(s.seq.failed());
+    }
+}
+
+TEST(KrylovSequencer, TheWorkVectorIsOrthogonalizedFromTheFirstReduceToCombine) {
+    // What a caller may show or keep: the restart vector and its propagated
+    // image, then the Ritz vector -- not what the Reduce passes leave.
+    Script s{one_command_blocks()};
+    EXPECT_FALSE(s.seq.orthogonalized());  // the seed
+    s.open();
+    EXPECT_FALSE(s.seq.orthogonalized());  // basis 0 under the propagator
+    ASSERT_EQ(s.action(), KrylovAction::Steps);
+    s.seq.steps_done(4, 0.0);
+    EXPECT_FALSE(s.seq.orthogonalized());
+    ASSERT_EQ(s.action(), KrylovAction::Deflate);
+    s.seq.deflated(1.0);
+    ASSERT_EQ(s.action(), KrylovAction::Reduce);
+    EXPECT_TRUE(s.seq.orthogonalized());   // the Reduce in hand rewrites it
+    s.seq.reduced(std::vector<double>{0.9}, 0.3);
+    EXPECT_TRUE(s.seq.orthogonalized());
+    s.seq.reduced(std::vector<double>{0.0}, 1.0);
+    ASSERT_EQ(s.action(), KrylovAction::Store);  // column 1
+    EXPECT_TRUE(s.seq.orthogonalized());
+    s.seq.stored();
+    s.block(4, 0.0, 1.0);
+    EXPECT_TRUE(s.seq.orthogonalized());
+    s.seq.reduced(std::vector<double>{0.3, 0.8}, 0.2);
+    s.seq.reduced(std::vector<double>{0.0, 0.0}, 1.0);
+    ASSERT_EQ(s.action(), KrylovAction::Combine);
+    EXPECT_TRUE(s.seq.orthogonalized());   // until the Combine ran
+    s.seq.combined();
+    EXPECT_FALSE(s.seq.orthogonalized());  // the Ritz vector, a restart
+    ASSERT_EQ(s.action(), KrylovAction::Store);
+    s.seq.stored();
+    EXPECT_FALSE(s.seq.orthogonalized());
+
+    KrylovPlan plan = one_command_blocks();
+    plan.deflate_every = 2;  // a deflation inside the block
+    Script mid{plan};
+    mid.open();
+    ASSERT_EQ(mid.seq.next(1000).count, 2);
+    mid.seq.steps_done(2, 0.0);
+    ASSERT_EQ(mid.action(), KrylovAction::Deflate);
+    mid.seq.deflated(1.0);
+    EXPECT_FALSE(mid.seq.orthogonalized());  // still basis 0's image
+    ASSERT_EQ(mid.action(), KrylovAction::Steps);
+    mid.seq.steps_done(2, 0.0);
+    mid.seq.deflated(1.0);
+    EXPECT_TRUE(mid.seq.orthogonalized());
+}
+
+TEST(KrylovSequencer, AFailedRunKeepsWhatItSaysOfTheWorkVector) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    {
+        Script s{one_command_blocks()};  // first pass: projections subtracted,
+        s.open();                        // the norm did not read
+        s.block(4, 0.0, 1.0);
+        s.seq.reduced(std::vector<double>{0.9}, nan);
+        ASSERT_TRUE(s.seq.failed());
+        EXPECT_TRUE(s.seq.orthogonalized());
+    }
+    {
+        Script s{one_command_blocks()};  // second pass
+        s.open();
+        s.block(4, 0.0, 1.0);
+        s.seq.reduced(std::vector<double>{0.9}, 0.3);
+        s.seq.reduced(std::vector<double>{0.0}, nan);
+        ASSERT_TRUE(s.seq.failed());
+        EXPECT_TRUE(s.seq.orthogonalized());
+    }
+    {
+        Script s{one_command_blocks()};  // a Combine that could not run
+        s.open();
+        s.block(4, 0.0, 1.0);
+        s.seq.reduced(std::vector<double>{0.9}, 1e-30);
+        s.seq.reduced(std::vector<double>{0.0}, 1.0);
+        ASSERT_EQ(s.action(), KrylovAction::Combine);
+        s.seq.fail();
+        EXPECT_TRUE(s.seq.orthogonalized());
+    }
+    {
+        Script s{one_command_blocks()};  // a step on the restart vector
+        s.open();
+        ASSERT_EQ(s.action(), KrylovAction::Steps);
+        s.seq.steps_done(4, nan);
+        ASSERT_TRUE(s.seq.failed());
+        EXPECT_FALSE(s.seq.orthogonalized());
+    }
+    {
+        KrylovPlan plan = one_command_blocks();  // the result's deflation
+        plan.tolerance = 0.5;
+        Script s{plan};
+        s.open();
+        s.column_to_final_deflate(0.9, 0.3);
+        s.seq.deflated(nan);
+        ASSERT_TRUE(s.seq.failed());
+        EXPECT_FALSE(s.seq.orthogonalized());
+    }
+}
+
+TEST(KrylovSequencer, WhatTheFinalDeflationKeepsIsMeasuredToo) {
+    // The lower states leave the Ritz vector after its residual was read:
+    // the final Purify's rule, on the share norm^2.
+    KrylovPlan plan = one_command_blocks();
+    plan.tolerance = 0.5;
+    {
+        Script s{plan};  // 0.995 kept: the estimate stands, over the norm
+        s.open();
+        s.column_to_final_deflate(0.9, 0.3);
+        s.seq.deflated(std::sqrt(0.995));
+        EXPECT_TRUE(s.seq.done());
+        EXPECT_TRUE(s.seq.converged());
+        EXPECT_NEAR(s.seq.ritz().residual, (0.3 / 0.9) / std::sqrt(0.995),
+                    1e-12);
+    }
+    {
+        Script s{plan};  // fp32 round-off above a unit norm is no discount
+        s.open();
+        s.column_to_final_deflate(0.9, 0.3);
+        s.seq.deflated(1.0 + 1e-5);
+        EXPECT_TRUE(s.seq.done());
+        EXPECT_FALSE(s.seq.failed());
+        EXPECT_TRUE(s.seq.converged());
+        EXPECT_DOUBLE_EQ(s.seq.ritz().residual, 0.3 / 0.9);
+    }
+    {
+        Script s{plan};  // 0.98 kept: on from what is left
+        s.open();
+        s.column_to_final_deflate(0.9, 0.3);
+        s.seq.deflated(std::sqrt(0.98));
+        EXPECT_FALSE(s.seq.done());
+        EXPECT_FALSE(s.seq.converged());
+        ASSERT_EQ(s.action(), KrylovAction::Store);
+        s.seq.stored();
+        s.column_to_final_deflate(0.95, 0.1);
+        s.seq.deflated(1.0);
+        EXPECT_TRUE(s.seq.done());
+        EXPECT_TRUE(s.seq.converged());
+        EXPECT_EQ(s.seq.cycle(), 2);
+        EXPECT_NEAR(s.seq.ritz().residual, 0.1 / 0.95, 1e-12);
+    }
+}
+
+TEST(KrylovSequencer, AKeptPartPricedPastTheToleranceIsMeasuredInOneMoreCycle) {
+    // The estimate 0.3333 passes 0.334; over sqrt(0.995) it is 0.33417.
+    for (const bool purify : {false, true}) {
+        SCOPED_TRACE(purify);
+        KrylovPlan plan = one_command_blocks();
+        plan.tolerance = 0.334;
+        plan.purify = purify;
+        Script s{plan};
+        s.open();
+        if (purify) {
+            s.column_to_final_purify(0.9, 0.3);
+            s.seq.purified(0.995);
+        } else {
+            s.column_to_final_deflate(0.9, 0.3);
+            s.seq.deflated(std::sqrt(0.995));
+        }
+        EXPECT_FALSE(s.seq.done());
+        EXPECT_FALSE(s.seq.failed());
+        EXPECT_FALSE(s.seq.converged());
+        EXPECT_NEAR(s.seq.ritz().residual, (0.3 / 0.9) / std::sqrt(0.995),
+                    1e-12);
+        ASSERT_EQ(s.action(), KrylovAction::Store);
+        EXPECT_EQ(s.seq.next(1000).column, 0);
+    }
+}
+
+TEST(KrylovSequencer, ARestartFromTheKeptPartStartsAFreshCycle) {
+    // Two columns, then a final deflation that keeps 98%: the next cycle is
+    // at column 0 again, over an empty projected matrix.
+    KrylovPlan plan = one_command_blocks();
+    plan.tolerance = 0.3;
+    Script s{plan};
+    s.open();
+    s.block(4, 0.0, 1.0);
+    s.seq.reduced(std::vector<double>{0.9}, 0.3);  // 0.333: not there yet
+    s.seq.reduced(std::vector<double>{0.0}, 1.0);
+    ASSERT_EQ(s.action(), KrylovAction::Store);
+    ASSERT_EQ(s.seq.next(1000).column, 1);
+    s.seq.stored();
+    s.block(4, 0.0, 1.0);
+    s.seq.reduced(std::vector<double>{0.3, 0.5}, 0.01);
+    s.seq.reduced(std::vector<double>{0.0, 0.0}, 1.0);
+    ASSERT_EQ(s.action(), KrylovAction::Combine);  // the basis is full
+    ASSERT_TRUE(s.seq.converged());
+    s.seq.combined();
+    ASSERT_EQ(s.action(), KrylovAction::Deflate);
+    s.seq.deflated(std::sqrt(0.98));
+    ASSERT_EQ(s.action(), KrylovAction::Store);
+    ASSERT_EQ(s.seq.next(1000).column, 0);
+    s.seq.stored();
+    s.column_to_final_deflate(0.95, 0.1);
+    EXPECT_NEAR(s.seq.ritz().theta, 0.95, 1e-12);  // one column, no old ones
+    s.seq.deflated(1.0);
+    EXPECT_TRUE(s.seq.done());
+    EXPECT_TRUE(s.seq.converged());
+    EXPECT_EQ(s.seq.cycle(), 2);
+}
+
+TEST(KrylovSequencer, AtTheCapWhatTheFinalDeflationLeftIsNotConverged) {
+    // Breakdown: an estimate of ~0, and a deflation that leaves round-off.
+    KrylovPlan plan = one_command_blocks();
+    plan.tolerance = 0.5;
+    plan.max_cycles = 1;
+    Script s{plan};
+    s.open();
+    s.column_to_final_deflate(0.9, 1e-30);
+    s.seq.deflated(1e-6);
+    EXPECT_TRUE(s.seq.done());
+    EXPECT_FALSE(s.seq.failed());
+    EXPECT_FALSE(s.seq.converged());
+    EXPECT_FALSE(s.seq.ritz().residual < 1.0);  // no pair for what is left
+}
+
+TEST(KrylovSequencer, APurifyAfterALossyFinalDeflationDoesNotRestoreTheVerdict) {
+    KrylovPlan plan = one_command_blocks();
+    plan.tolerance = 0.5;
+    plan.purify = true;
+    Script s{plan};
+    s.open();
+    s.column_to_final_deflate(0.9, 0.3);
+    s.seq.deflated(0.5);  // a quarter kept
+    ASSERT_EQ(s.action(), KrylovAction::Purify);  // the restart vector's sector
+    s.seq.purified(1.0);
+    EXPECT_FALSE(s.seq.done());
+    EXPECT_FALSE(s.seq.converged());
+    EXPECT_EQ(s.action(), KrylovAction::Store);
+}
+
+TEST(KrylovSequencer, AFinalDeflationThatGrowsAUnitVectorEndsTheRunFailed) {
+    KrylovPlan plan = one_command_blocks();
+    plan.tolerance = 0.5;
+    // A Combine result that was not normalized; then a share of 1.0016
+    // (the slack is on the share, not on the norm).
+    for (const double norm : {1.01, 1.0008}) {
+        SCOPED_TRACE(norm);
+        Script s{plan};
+        s.open();
+        s.column_to_final_deflate(0.9, 0.3);
+        s.seq.deflated(norm);
+        EXPECT_TRUE(s.seq.done());
+        EXPECT_TRUE(s.seq.failed());
+        EXPECT_FALSE(s.seq.converged());
     }
 }
 
