@@ -1,6 +1,6 @@
 # Schrödinger Equation Solver
 
-[![License: BSD 3-Clause](https://img.shields.io/badge/License-BSD_3--Clause-blue.svg)](LICENSE)
+[![License: GPLv3 / Commercial](https://img.shields.io/badge/License-GPLv3_%2F_Commercial-blue.svg)](#license)
 ![C++20 named modules](https://img.shields.io/badge/C%2B%2B20-named_modules-8A2BE2.svg)
 ![Vulkan 1.3](https://img.shields.io/badge/Vulkan-1.3-AC162C.svg)
 
@@ -240,8 +240,27 @@ and write the frame for inspection (any image passes) — run
 
 ## License
 
-This project is published under the **BSD 3-Clause License** — see
-[LICENSE](LICENSE). Copyright (c) 2026, Kyeo-Reh, Park (박겨레).
+Copyright (c) 2026, Kyeo-Reh, Park (박겨레).
+
+This project is **dual-licensed**:
+
+1. **Open-source license (`GPL-3.0-only`):** Available under the **GNU General
+   Public License, version 3** (version 3 only) — see [LICENSE](LICENSE). Any
+   distribution of binaries or derivative works under this option must comply
+   with the terms of the GPLv3, including making the complete corresponding
+   source code available under the GPLv3.
+2. **Commercial license:** If you wish to use, integrate, modify, or distribute
+   this software (in whole or in part) in closed-source or proprietary products
+   without the copyleft obligations of the GPLv3, you must obtain a separate
+   commercial license from the copyright holder. For commercial licensing
+   inquiries, contact **Kyeo-Reh, Park (박겨레)** at <parkyere@naver.com>.
+
+*Runtime linking permission (GPLv3 Section 7):* As an additional permission
+under Section 7 of the GNU GPL version 3, the copyright holder grants
+permission to link or combine this program with standard compiler and
+operating-system runtime libraries (including the Microsoft Visual C++ Runtime
+Library, statically or dynamically linked) and to convey the resulting
+executable under the terms of the GPLv3.
 
 Third-party components keep their own licenses and are **not** part of this
 repository's source (they enter as git submodules or build-time downloads):
