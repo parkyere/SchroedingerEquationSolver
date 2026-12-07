@@ -1,6 +1,6 @@
-# Vulkan-free orchestration pieces (scheduler, field state, the manifold table
-# and the seeds): built in every configuration so their tests join the
-# core-only TDD loop.
+# Vulkan-free orchestration pieces (scheduler, field state, the manifold table,
+# the seeds and the state ladder): built in every configuration so their tests
+# join the core-only TDD loop.
 add_library(ses_scenario_core STATIC)
 target_sources(ses_scenario_core
     PUBLIC FILE_SET CXX_MODULES FILES
@@ -8,7 +8,8 @@ target_sources(ses_scenario_core
         src/manifold_spec.ixx
         src/field_control.ixx
         src/kepler_seed.ixx
-        src/molecular_seed.ixx)
+        src/molecular_seed.ixx
+        src/state_ladder.ixx)
 target_compile_features(ses_scenario_core PUBLIC cxx_std_20)
 target_link_libraries(ses_scenario_core
     PUBLIC

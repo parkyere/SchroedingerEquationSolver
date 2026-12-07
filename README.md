@@ -47,7 +47,7 @@ Pick at boot with `--scene <name>` or live from the panel's scene combo.
 | `ptwell1d` | Pöschl–Teller well (reflectionless family) |
 | `morse1d` | Morse potential: anharmonic ladder |
 | `h2plus` | H₂⁺ molecular ion: exact prolate-spheroidal orbital atlas at the fixed equilibrium bond length, plus random normalized superpositions |
-| `benzene` | Six-center one-electron ring toy (stripped benzene core) |
+| `benzene` | Stripped benzene (one electron over the bare C⁶⁺ / H⁺ frame): an Excite ladder of 12 lattice states, the carbon 1s core band (6), then the σ ring band (6) |
 | `doubleslit2d` | Real 2D double slit + **Aharonov–Bohm** solenoid: Peierls-lattice propagator, flux as exact link phases, accumulated screen histogram |
 | `landau2d` | Landau levels / cyclotron orbit in a uniform B (predicted circle vs measured trail) |
 | `bloch1d` | sin² lattice: band structure inset + Bloch oscillations under a tilt |

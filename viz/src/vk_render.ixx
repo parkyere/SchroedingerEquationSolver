@@ -87,8 +87,8 @@ public:
     // 3 curves (2 rings + arrow) per spin site; the 4x4 spin lattice needs 48.
     static constexpr int kMaxOverlayCurves = 64;
 
-    // A nucleus marker ball (world space), drawn in both views: the mesh
-    // pipeline in Surface, the raymarcher in Cloud.
+    // A marker ball (world space): glass-shell mesh in both views,
+    // plus the raymarched ball in Cloud (opacity 1 ends the ray march).
     struct Marker {
         float x = 0.0f;
         float y = 0.0f;
@@ -97,6 +97,7 @@ public:
         float r = 1.0f;
         float g = 1.0f;
         float b = 1.0f;
+        float opacity = 1.0f;  // raymarched ball only (uniform, not in the mesh)
     };
     // Mirrors volume.frag's marker_cr/marker_col[64]; the 48-adatom corral fits.
     static constexpr int kMaxMarkers = 64;
@@ -713,8 +714,8 @@ private:
         float clip[4] = {0, 2, 1, 0};   // enable, axis, sign, offset
         float slice[4] = {0, 2, 0, 0};  // enable, axis, offset, map mode
         float barrier[4] = {0, 0, 0, 0};  // enable, x_lo, x_hi, fog density
-        // Marker balls (volume.frag): xyz+radius / rgb per ball, count in
-        // marker_meta[0]; float4-aligned for std140.
+        // Marker balls (volume.frag): xyz+radius / rgb+opacity per ball,
+        // count in marker_meta[0]; float4-aligned for std140.
         float marker_cr[kMaxMarkers][4] = {};
         float marker_col[kMaxMarkers][4] = {};
         float marker_meta[4] = {0, 0, 0, 0};  // count
@@ -1766,16 +1767,21 @@ private:
         return true;
     }
 
-    // Marker balls for the Surface view: one combined triangle soup of
+    // Glass-shell marker balls (both views): one combined triangle soup of
     // UV-spheres (no pipeline change, just vertices). Rebuilt only when the
-    // marker list changes: every frame while a rotor scene moves the nuclei,
-    // device-idle wait included (backlog C: instanced unit spheres).
+    // geometry or colour of the list changes (opacity is a uniform): every
+    // frame while a rotor scene moves the nuclei, device-idle wait included
+    // (backlog C: instanced unit spheres).
     bool ensure_marker_vbuf(const FrameInput& in) {
         const int n = std::min(in.marker_count, kMaxMarkers);
+        const auto same_mesh = [](const Marker& a, const Marker& b) {
+            return a.x == b.x && a.y == b.y && a.z == b.z &&
+                   a.radius == b.radius && a.r == b.r && a.g == b.g &&
+                   a.b == b.b;
+        };
         bool same = n == marker_cached_count_;
         for (int m = 0; same && m < n; ++m) {
-            same = std::memcmp(&in.markers[m], &marker_cached_[m],
-                               sizeof(Marker)) == 0;
+            same = same_mesh(in.markers[m], marker_cached_[m]);
         }
         if (same) {
             return true;
@@ -2103,6 +2109,7 @@ private:
             vol_u.marker_col[m][0] = mk.r;
             vol_u.marker_col[m][1] = mk.g;
             vol_u.marker_col[m][2] = mk.b;
+            vol_u.marker_col[m][3] = mk.opacity;
         }
         vol_u.marker_meta[0] = static_cast<float>(nmk);
         // Rotate the raymarch jitter only while accumulating: a still frame

@@ -8,15 +8,21 @@ module;
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
 #include <atomic>
 #include <thread>
+#include <optional>
+#include <span>
 export module ses.scenario.molecule_director;
 export import ses.scenario.base_director;
 import ses.wavepacket;
 import ses.scenario.molecular_seed;
+import ses.scenario.state_ladder;
+import ses.krylov;
+import ses.view_state;
 import ses.spheroidal;
 import ses.h2plus_atlas_loader;
 import ses.rotor;
@@ -26,9 +32,10 @@ import ses.vec;
 
 // One-electron molecules, fixed Born-Oppenheimer nuclei in a multi-center
 // Coulomb landscape. Project rule: bare regularized Coulomb, no soft cores.
-// State prep = deflation chain: ITP ground, then excited states deflated
-// against captured lower buffers (async; completion = ITP energy plateau).
-// Physics: tests/molecule_test.cpp.
+// State prep = deflation chain: each state is the dominant Ritz vector of
+// e^{-H tau} in the complement of the captured lower ones (restarted Lanczos
+// at the Trotter-safe dtau, ses.krylov; spread over frames).
+// Physics: tests/molecule_test.cpp, tests/krylov_test.cpp.
 
 
 export namespace ses_shell {
@@ -54,7 +61,7 @@ public:
             return;
         }
         showing_random_ = false;
-        want_ = k;
+        cursor_.request(k);
         if (prepared_[k]) {
             show_cached(k);  // computed before: show it, no re-relax
             return;
@@ -86,13 +93,62 @@ public:
     }
     int state_count() const override { return exposed_states(); }
     const char* orbital_label(int k) const override { return orbital_name(k); }
+    // P(distance to the nearest heaviest nucleus < radius), CPU truth.
+    double core_proximity(double radius) override {
+        ensure_cpu_current();
+        const std::vector<ses::Vec3d> c = centers();
+        const std::vector<double> q = charges();
+        double qmax = 0.0;
+        for (const double v : q) {
+            qmax = std::max(qmax, v);
+        }
+        std::vector<ses::Vec3d> heavy;
+        for (std::size_t n = 0; n < c.size(); ++n) {
+            if (q[n] == qmax) {
+                heavy.push_back(c[n]);
+            }
+        }
+        return ses::probability_near(sim_.psi(), heavy, radius);
+    }
+    // min over the axes of |<P_axis>|, CPU truth.
+    double mirror_purity() override {
+        ensure_cpu_current();
+        double purity = 1.0;
+        for (int axis = 0; axis < 3; ++axis) {
+            purity = std::min(purity,
+                              std::abs(ses::mirror_parity(sim_.psi(), axis)));
+        }
+        return purity;
+    }
+    // A relax in flight keeps the Cloud view: psi is a work vector for most
+    // of it, and the surface buffers went to the relax (start_relax_for).
+    void toggle_view_mode() override {
+        if (krylov_) {
+            return;
+        }
+        BaseDirector::toggle_view_mode();
+    }
+    // Key 1 / M mid-relax: no work vector goes into real time.
+    void do_set_real_time() override {
+        cancel_relax();
+        BaseDirector::do_set_real_time();
+    }
+    void measure_now() override {
+        cancel_relax();
+        if (!ensure_cpu_current()) {
+            return;  // nothing will collapse (the base refuses a stale psi)
+        }
+        BaseDirector::measure_now();
+        cursor_.psi_replaced();  // collapsed packet
+        title_dirty_ = true;
+    }
     void seed_random() override {
         if (!gpu_ok_) {
             return;
         }
-        fine_polish_ = false;
-        fine_left_ = 0;
+        release_krylov();
         engine_.release_relax_tables();
+        cursor_.psi_replaced();
         sim_.set_psi(ses_shell::random_molecular_seed(sim_.grid(),
                                                       rand_seed_++));
         cpu_is_truth_ = true;  // run_frame uploads the seed to the engine
@@ -140,7 +196,7 @@ public:
             seed_random();
             return true;
         }
-        // Digits 2..9 pick states 0..7; later states are panel-only. ('2' + k
+        // Digits 2..9 pick states 0..7; later: panel or benzene E/D. ('2' + k
         // ran on past '9' into ':'..'I' with H2+'s 24 orbitals, swallowing
         // global hotkeys such as F = flow -- the scene sees keys first.)
         if (key >= '2' && key <= '9' && key - '2' < state_count()) {
@@ -158,9 +214,10 @@ public:
     }
 
 protected:
-    static constexpr int kStates = 6;  // buffer capacity; scenes expose <= this
+    static constexpr int kStates = 12;  // chain capacity; H2+ lists its atlas
+    // V*dtau ~ 0.26 at the Z=6 nucleus cell: Strang fixed points = grid
+    // eigenstates (V*dtau >~ 1 is a Trotter artifact, not a state).
     static constexpr double kMolFineDtau = 0.002;
-    static constexpr int kMolFinePolishSteps = 600;  // tau ~ 1.2
 
     // ---- scene hooks ----
     virtual int exposed_states() const = 0;
@@ -175,6 +232,11 @@ protected:
     virtual double geometry_parameter(int variant) const = 0;
     virtual double clamp_parameter(double p) const = 0;
     virtual void geometry_changed() {}
+    virtual ses::KrylovPlan krylov_plan() const {
+        ses::KrylovPlan plan;
+        plan.step = relax_dtau();
+        return plan;
+    }
 
     // New geometry, fresh electron: rebuild potential, drop state caches,
     // restart the ground relax.
@@ -209,11 +271,18 @@ protected:
     // Reset); a relax still running for a later state is cancelled, as in
     // seed_random -- psi is no longer its seed.
     void show_cached(int k) {
-        fine_polish_ = false;
-        fine_left_ = 0;
+        release_krylov();
         engine_.release_relax_tables();
         stepping_ = BaseStepping::RealTime;
         engine_.copy_into_psi(buf_[k]);
+        cursor_.cached_shown(k);
+        show_device_psi();
+        title_dirty_ = true;
+    }
+
+    // A state buffer went into psi on the device: peak and picture follow it
+    // at once (a paused scene runs no batch that would redraw).
+    void show_device_psi() {
         const ses_vk::Engine::NormPeak np = engine_.norm_and_peak();
         if (np.sum > 0.0) {
             peak_ = np.peak / np.sum;
@@ -221,32 +290,18 @@ protected:
         norm_display_ = 1.0;
         cpu_is_truth_ = false;
         write_display_texture();
-        title_dirty_ = true;
     }
 
     void advance_chain() {
-        int next = -1;
-        for (int k = 0; k <= want_; ++k) {
-            if (!prepared_[k]) {
-                next = k;
-                break;
-            }
+        const int next = cursor_.next_relax(prepared_);
+        if (next >= 0) {
+            start_relax_for(next);
         }
-        if (next < 0) {
-            return;  // everything up to want_ is already cached
-        }
-        if (next == target_ && stepping_ == BaseStepping::Relaxing) {
-            return;  // that state's relax is already in flight
-        }
-        start_relax_for(next);
     }
 
     void start_relax_for(int k) {
-        if (fine_polish_ || fine_left_ > 0) {
-            fine_polish_ = false;  // a fresh relax always starts coarse
-            fine_left_ = 0;
-            engine_.release_relax_tables();
-        }
+        release_krylov();
+        cursor_.relax_stopped();
         force_cloud_view();  // ahead of the tables: they get the freed VRAM
         if (!ensure_relax_tables()) {
             return;
@@ -257,132 +312,304 @@ protected:
         }
         sim_.set_psi(k == 0 ? ground_seed() : excited_seed(k));
         cpu_is_truth_ = true;  // run_frame uploads the seed to the engine
-        target_ = k;
-        relax_plateau_ = 0;
-        relax_prev_energy_ = 0.0;
+        cursor_.relax_started(k);
+        const ses::KrylovPlan plan = krylov_plan();
+        krylov_.emplace(plan);
+        basis_.assign(static_cast<std::size_t>(plan.basis), -1);
         stepping_ = BaseStepping::Relaxing;
     }
 
-    // Coarse tables settle fast but the fixed point is Trotter-biased in a deep
-    // well (benzene V*dtau ~ 6.4): a fixed fine-dtau burst purges continuum junk
-    // before capture (post-collapse flush).
+    // One frame's share of the restarted-Lanczos relax: the sequencer says
+    // what to do, the engine does it. Only Steps spend the step budget.
+    // Steps, norm reductions, captures and uploads that did not run are
+    // reported (NaN / fail()): the run ends failed. NOT covered: the engine's
+    // axpy / scale / copy / inner product report nothing unless the device
+    // latches lost (REVIEW_BACKLOG).
     void run_relax_batch() override {
-        const ses_vk::Engine::RelaxStats stats =
-            deflate_.empty()
-                ? engine_.relax_step(pending_gpu_steps_)
-                : engine_.relax_deflated_step(deflate_, pending_gpu_steps_);
-        relax_energy_display_ = stats.energy;
-        if (stats.peak > 0.0) {
-            peak_ = stats.peak;
+        int budget = pending_gpu_steps_;
+        while (krylov_ && !krylov_->done() && budget > 0) {
+            const ses::KrylovCommand cmd = krylov_->next(budget);
+            switch (cmd.action) {
+                case ses::KrylovAction::Steps:
+                    krylov_->steps_done(cmd.count, run_steps(cmd.count));
+                    budget -= cmd.count;
+                    break;
+                case ses::KrylovAction::Deflate:
+                    krylov_->deflated(project_out(deflate_, nullptr));
+                    break;
+                case ses::KrylovAction::Reduce: {
+                    const std::span<const int> q{
+                        basis_.data(), static_cast<std::size_t>(cmd.column + 1)};
+                    std::vector<double> c(q.size());
+                    const double rest = project_out(q, c.data());
+                    krylov_->reduced(c, rest);
+                    break;
+                }
+                case ses::KrylovAction::Store: {
+                    int& slot = basis_[static_cast<std::size_t>(cmd.column)];
+                    release_handle(slot);
+                    slot = capture_psi(nullptr);
+                    if (slot >= 0) {
+                        krylov_->stored();
+                    } else {
+                        krylov_->fail();
+                    }
+                    break;
+                }
+                case ses::KrylovAction::Combine:
+                    if (combine_basis(krylov_->ritz().y)) {
+                        krylov_->combined();
+                    } else {
+                        krylov_->fail();
+                    }
+                    break;
+                case ses::KrylovAction::Purify:
+                    krylov_->purified(purify_psi());
+                    break;
+                case ses::KrylovAction::Done:
+                    break;
+            }
+            if (engine_.device_lost()) {
+                return;  // run_frame leaves the GPU path next frame
+            }
         }
         norm_display_ = 1.0;
-        if (fine_left_ > 0) {
-            fine_left_ -= pending_gpu_steps_;  // fixed budget, no plateau
-            if (fine_left_ <= 0) {
+        if (krylov_ && krylov_->done()) {
+            if (krylov_->failed()) {
+                stop_chain();
+            } else {
                 complete_relax();
             }
-            return;
-        }
-        if (gpu_title_due_) {
-            if (std::abs(stats.energy - relax_prev_energy_) <
-                kBaseRelaxPlateauEps) {
-                ++relax_plateau_;
-            } else {
-                relax_plateau_ = 0;
-            }
-            relax_prev_energy_ = stats.energy;
-            if (relax_plateau_ >= kBaseRelaxPlateauPolls) {
-                relax_plateau_ = 0;
-                enter_fine_polish();
-            }
         }
     }
 
-    void enter_fine_polish() {
-        engine_.release_relax_tables();
-        fine_polish_ = true;  // relax_dtau() flips to the fine step
-        if (!ensure_relax_tables()) {
-            fine_polish_ = false;
-            complete_relax();  // no tables: capture the coarse state as-is
-            return;
+    // `count` propagator steps: ln of the amplitude growth, NaN when a step
+    // did not run (the engine reports that as an all-zero stat).
+    double run_steps(int count) {
+        double gain = 0.0;
+        ses_vk::Engine::RelaxStats stats;
+        for (int s = 0; s < count; ++s) {
+            stats = engine_.relax_step(1);
+            if (!(stats.peak > 0.0)) {
+                return std::numeric_limits<double>::quiet_NaN();
+            }
+            gain -= stats.energy * relax_dtau();
         }
-        fine_left_ = kMolFinePolishSteps;
+        if (relax_display_due()) {  // restart vector under e^{-H tau}
+            relax_energy_display_ = stats.energy;
+            peak_ = stats.peak;
+        }
+        return gain;
     }
 
-    // Fine phase: V*dtau ~ 0.3 even at the benzene cell depth; the burst
-    // spans tau ~ 1.2, so junk at dE >~ 10 Ha dies as e^{-12}.
-    double relax_dtau() const override {
-        return fine_polish_ ? kMolFineDtau : kBaseRelaxDtau;
+    // Frozen while psi is an orthogonalized Krylov vector.
+    bool relax_display_due() const override {
+        return !krylov_ || !krylov_->orthogonalized();
+    }
+
+    double relax_dtau() const override { return kMolFineDtau; }
+
+    // psi -= sum <q|psi> q over `states` (coefficients' real parts to c when
+    // given), then renormalize. Returns the norm left before that; NaN when
+    // the reduction did not run.
+    double project_out(std::span<const int> states, double* c) {
+        for (std::size_t i = 0; i < states.size(); ++i) {
+            const std::complex<double> ov = engine_.inner_with_psi(states[i]);
+            engine_.add_state_into_psi(states[i], -ov.real(), -ov.imag());
+            if (c != nullptr) {
+                c[i] = ov.real();
+            }
+        }
+        const ses_vk::Engine::NormPeak np = engine_.norm_and_peak();
+        if (!np.ok) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        const double norm = std::sqrt(std::max(np.sum, 0.0));
+        if (norm > kKrylovTinyNorm) {
+            engine_.scale(static_cast<float>(1.0 / norm));
+        }
+        return norm;
+    }
+
+    // psi -> a new resident state (CPU round trip; no psi->state GPU copy).
+    // `out` receives the normalized CPU field when given. -1 = failure.
+    int capture_psi(ses::Field3D* out) {
+        if (!engine_.readback(readback_buf_)) {
+            return -1;
+        }
+        ses::Field3D f = field_from_readback();
+        ses::normalize(f);
+        const int handle = engine_.create_state_buffer(f.data());
+        if (out != nullptr) {
+            *out = std::move(f);
+        }
+        return handle;
+    }
+
+    // psi <- one mirror-parity sector of it, renormalized (CPU round trip:
+    // the lattice Hamiltonian commutes with the three mirrors): the sector
+    // whose component has the lowest <H> among those above kSectorFloor.
+    // Returns the share of the norm that sector held; NaN when the
+    // projection did not run.
+    double purify_psi() {
+        if (!engine_.readback(readback_buf_)) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        ses::Field3D f = field_from_readback();
+        const ses::MirrorSector pick =
+            ses::lowest_mirror_sector(f, sim_.potential(), kSectorFloor);
+        ses::project_mirror_sector(f, pick);
+        ses::normalize(f);
+        if (!engine_.upload_state(f.data())) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        return pick.weight;
+    }
+
+    // psi <- sum y_j q_j, renormalized; the basis is spent. false = the
+    // result could not be normalized (the basis stays: a lost device takes
+    // it, stop_chain() returns it).
+    bool combine_basis(const std::vector<double>& y) {
+        engine_.copy_into_psi(basis_[0]);
+        engine_.scale(static_cast<float>(y[0]));
+        for (std::size_t j = 1; j < y.size(); ++j) {
+            engine_.add_state_into_psi(basis_[j], y[j], 0.0);
+        }
+        const ses_vk::Engine::NormPeak np = engine_.norm_and_peak();
+        if (!np.ok || !(np.sum > 0.0)) {
+            return false;
+        }
+        engine_.scale(static_cast<float>(1.0 / std::sqrt(np.sum)));
+        peak_ = np.peak / np.sum;
+        release_basis();
+        return true;
     }
 
     void complete_relax() {
-        fine_polish_ = false;
-        fine_left_ = 0;
-        engine_.release_relax_tables();  // next chain state rebuilds coarse
+        const bool converged = krylov_->converged();
+        const double residual = krylov_->ritz().residual;
+        const int cycles = krylov_->cycle();
+        const int k = cursor_.target;
+        const std::size_t at = static_cast<std::size_t>(k);
+        release_krylov();
         stepping_ = BaseStepping::RealTime;
-        // Capture the converged state as a deflation buffer + its energy.
-        if (engine_.readback(readback_buf_)) {
-            ses::Field3D f{sim_.grid()};
-            for (std::size_t i = 0; i < f.data().size(); ++i) {
-                f.data()[i] = std::complex<double>{readback_buf_[2 * i],
-                                                   readback_buf_[2 * i + 1]};
-            }
-            ses::normalize(f);
-            if (buf_[target_] >= 0) {
-                engine_.release_state(buf_[target_]);
-            }
-            buf_[target_] = engine_.create_state_buffer(f.data());
-            if (buf_[target_] >= 0) {
-                e_[target_] = relax_energy_display_;
-                prepared_[target_] = true;
-            } else {
-                std::fprintf(stderr, "molecule: state %d buffer allocation "
-                                     "failed -- relax chain stopped\n",
-                             target_);
-            }
-        } else {
-            std::fprintf(stderr, "molecule: readback of relaxed state %d "
-                                 "failed -- relax chain stopped\n",
-                         target_);
-        }
+        ses::Field3D f{sim_.grid()};
+        release_handle(buf_[at]);
+        buf_[at] = capture_psi(&f);
         title_dirty_ = true;
-        if (target_ < want_ && prepared_[target_]) {
+        if (buf_[at] < 0) {
+            std::fprintf(stderr, "molecule: capture of relaxed state %d "
+                                 "failed -- relax chain stopped\n",
+                         k + 1);
+            cursor_.relax_stopped();
+            if (!engine_.device_lost()) {
+                engine_.release_relax_tables();
+            }
+            return;
+        }
+        // <H> of the captured state: the Ritz value carries the dtau^2
+        // Trotter bias of the propagator (25 mHa in a carbon core).
+        e_[at] = ses::mean_energy(f, sim_.potential());
+        parity_[at] = z_parity_class(ses::mirror_parity(f, 2));
+        converged_[at] = converged;
+        prepared_[at] = true;
+        cursor_.relax_landed();
+        relax_energy_display_ = e_[at];
+        if (!converged) {
+            std::fprintf(stderr, "molecule: state %d left the relax at "
+                                 "residual %.2e after %d cycles\n",
+                         k + 1, residual, cycles);
+        }
+        if (k < cursor_.want) {
             advance_chain();  // keep climbing the requested chain
         } else {
             engine_.release_relax_tables();
         }
     }
 
-    void free_state_buffers() {
-        for (int k = 0; k < kStates; ++k) {
-            if (buf_[k] >= 0 && gpu_ok_) {
-                engine_.release_state(buf_[k]);
-            }
-            buf_[k] = -1;
-            prepared_[k] = false;
-            e_[k] = 0.0;
-        }
-        deflate_.clear();
-        want_ = 0;
-        target_ = 0;
+    // A command could not be executed: real time, nothing shown as a state.
+    void stop_chain() {
+        std::fprintf(stderr, "molecule: relax of state %d failed -- relax "
+                             "chain stopped\n",
+                     cursor_.target + 1);
+        cancel_relax();
+        title_dirty_ = true;
     }
 
-    void after_reset() override { free_state_buffers(); }
+    void release_handle(int& handle) {
+        if (handle >= 0 && gpu_ok_) {
+            engine_.release_state(handle);
+        }
+        handle = -1;
+    }
+    void release_basis() {
+        for (int& h : basis_) {
+            release_handle(h);
+        }
+    }
+    // The sequencer and its basis go back; tables, cursor and stepping are
+    // the caller's.
+    void release_krylov() {
+        krylov_.reset();
+        release_basis();
+    }
+    // Cut a relax short for real time. An orthogonalized work vector is not
+    // a state: psi goes back to the cycle's restart vector q_0 (the frozen
+    // picture was q_0 up to one block of e^{-H tau} later).
+    void cancel_relax() {
+        if (!krylov_) {
+            return;
+        }
+        const bool restore = krylov_->orthogonalized() && basis_[0] >= 0;
+        if (restore) {
+            engine_.copy_into_psi(basis_[0]);
+        }
+        release_krylov();
+        cursor_.relax_stopped();
+        engine_.release_relax_tables();
+        stepping_ = BaseStepping::RealTime;
+        if (restore) {
+            show_device_psi();
+        }
+    }
+
+    void free_state_buffers() {
+        release_krylov();
+        for (int k = 0; k < kStates; ++k) {
+            release_handle(buf_[k]);
+            prepared_[k] = false;
+            converged_[k] = false;
+            e_[k] = 0.0;
+            parity_[k] = 0;
+        }
+        deflate_.clear();
+        cursor_ = LadderCursor{};
+    }
+
+    void after_reset() override {
+        free_state_buffers();
+        if (gpu_ok_) {
+            engine_.release_relax_tables();  // a relax cut by Reset left them
+        }
+    }
 
     // The deflated relax chain and its cached eigenstates live on the device:
     // nothing of them is usable from the CPU path, and a CPU relax would cool
     // toward the ground under an excited state's label. On a live device the
-    // cached states (up to kStates fields) are released here, by hand:
+    // cached states and a relax's Krylov basis are released here, by hand:
     // free_state_buffers() asks gpu_ok_, which is already false, and would
     // only forget the handles.
     void after_leaving_gpu(bool device_alive) override {
-        fine_polish_ = false;
-        fine_left_ = 0;
         stepping_ = BaseStepping::RealTime;
         if (device_alive) {
             for (int k = 0; k < kStates; ++k) {
                 if (buf_[k] >= 0) {
                     engine_.release_state(buf_[k]);
+                }
+            }
+            for (const int h : basis_) {
+                if (h >= 0) {
+                    engine_.release_state(h);
                 }
             }
         }
@@ -409,13 +636,17 @@ protected:
     std::vector<SceneMarker> balls_;
     int geom_ = 0;
     double param_ = 0.0;
+    static constexpr double kKrylovTinyNorm = 1e-12;  // nothing left to scale
+    // Share of the norm a mirror sector needs to count as a level (purify).
+    static constexpr double kSectorFloor = 0.05;
     std::array<int, kStates> buf_{};  // fill(-1) in the ctor
     std::array<double, kStates> e_{};
     std::array<bool, kStates> prepared_{};
-    int want_ = 0;
-    int target_ = 0;
-    bool fine_polish_ = false;
-    int fine_left_ = 0;         // 0 = coarse phase
+    std::array<int, kStates> parity_{};  // z parity class of a captured state
+    std::array<bool, kStates> converged_{};  // its relax met the tolerance
+    LadderCursor cursor_;  // shown / in flight / requested
+    std::optional<ses::KrylovSequencer> krylov_;  // engaged while relaxing
+    std::vector<int> basis_;                      // its resident vectors
     bool showing_random_ = false;
     std::uint64_t rand_seed_ = 0;  // deterministic seed counter
     std::vector<int> deflate_;
@@ -1022,11 +1253,17 @@ private:
 
 // ---- Benzene one-electron toy --------------------------------------------
 
+constexpr int kBzCoreStates = 6;     // one 1s core per carbon
+constexpr int kBzStates = 12;        // + the six lowest valence states
+// Balls stay inside the 1s core's median radius 1.34/Z = 0.22 bohr.
+constexpr double kBzBallC = 0.20;
+constexpr double kBzBallH = 0.13;
+constexpr double kBzBallOpacity = 0.6;
 constexpr double kBzBox = 12.0;   // Bohr half-extent, 256^3 (h ~ 0.094)
 constexpr int kBzPoints = 256;
 // dt scaled to the Z=6 well: deepest cell V = -2Z/h ~ -128 Ha, so the
 // half-step phase V*dt/2 must stay under ~1 rad or the Trotter product heats
-// the state. 0.004 -> 0.26 rad; core-band |E|*dt ~ 0.22 rad rides along.
+// the state. 0.004 -> 0.26 rad; core-band |E|*dt ~ 0.11 rad rides along.
 constexpr double kBzDt = 0.004;
 constexpr double kBzRingR = 2.63;   // C-C 1.39 A in bohr
 constexpr double kBzCH = 2.06;      // C-H 1.09 A in bohr
@@ -1044,19 +1281,75 @@ public:
     void set_geometry(int /*variant*/) override {}
     void set_parameter(double /*p*/) override {}
 
-    // The ground state is a tightly-bound carbon-core orbital (E ~ -27 Ha,
-    // sub-Bohr): auto-relaxing into it on boot collapses the wide seed into a
-    // near-invisible speck, so the scene opened blank until a manual Reset put
-    // the diffuse seed back. Present the seed in real time on boot instead; the
-    // core-band states (keys 2/3/4) relax on request.
+    // Boot shows the diffuse seed in real time: the ground state is a
+    // sub-Bohr carbon core (E ~ -27 Ha), a speck next to the seed. States
+    // relax on request (E / D walk the ladder, digits pick 0..7).
     void on_gpu_ready() override {
         cpu_is_truth_ = true;  // run_frame uploads + displays the seed
         stepping_ = BaseStepping::RealTime;
         stage_active_view();
     }
 
-    // ground + two deflated core-band members
-    int exposed_states() const override { return 3; }
+    // Six carbon cores, then the ring orbitals of the valence band.
+    static_assert(kBzStates <= kStates);
+    int exposed_states() const override { return kBzStates; }
+
+    // Planar molecule on a lattice with exact D2h mirrors: the e1u / e2g
+    // ring pairs (split 16 and 9.5 mHa by the snapping) sit in different
+    // parity sectors, so purifying resolves them at once. Cores grow
+    // e^{12.4 * 0.5} from the fp32 floor inside a block: deflating at its
+    // end is enough.
+    ses::KrylovPlan krylov_plan() const override {
+        ses::KrylovPlan plan = MoleculeDirectorBase::krylov_plan();
+        plan.purify = true;
+        plan.deflate_every = plan.block_steps;
+        plan.tolerance = 1e-3;
+        return plan;
+    }
+
+    int shown() const override { return cursor_.shown; }
+    int pending() const override { return cursor_.pending(); }
+    bool converged(int k) const override {
+        return prepared(k) && converged_[static_cast<std::size_t>(k)];
+    }
+    // |<state on screen|psi>|^2: 1 while an eigenstate only turns its phase.
+    double shown_fidelity() override {
+        const int k = cursor_.shown;
+        if (!gpu_ok_ || k < 0 || buf_[static_cast<std::size_t>(k)] < 0) {
+            return 0.0;
+        }
+        const std::complex<double> c =
+            engine_.inner_with_psi(buf_[static_cast<std::size_t>(k)]);
+        const ses_vk::Engine::NormPeak np = engine_.norm_and_peak();
+        return np.sum > 0.0 ? std::norm(c) / np.sum : 0.0;
+    }
+
+    bool excite(Rung dir) override {
+        const LadderStep s = dir == Rung::Up ? cursor_.up(state_count())
+                                             : cursor_.down();
+        if (!s.accepted || !gpu_ok_) {
+            return false;
+        }
+        prepare(s.target);
+        return true;
+    }
+
+    bool handle_key(char key) override {
+        switch (key) {
+            case 'E': excite(Rung::Up); return true;
+            case 'D': excite(Rung::Down); return true;
+            default: return MoleculeDirectorBase::handle_key(key);
+        }
+    }
+
+    double marker_opacity() const override { return ball_opacity_; }
+    void set_marker_opacity(double a) override {
+        const double v = ses::clamp_marker_opacity(a);
+        if (v != ball_opacity_) {
+            ball_opacity_ = v;
+            rebuild_markers();
+        }
+    }
 
     double default_camera_azimuth() const override { return 0.3; }
     double default_camera_elevation() const override { return 0.7; }
@@ -1074,6 +1367,7 @@ protected:
     const char* scene_name() const override {
         return "Stripped benzene (first electron over bare nuclei)";
     }
+    const char* relax_label() const override { return "relaxing"; }
 
     ses::WavepacketSimulation remake_simulation() const override {
         return make();
@@ -1095,8 +1389,24 @@ protected:
         }
         return q;
     }
-    // In-plane displaced seeds pick up the ring-momentum pair.
+    const char* orbital_name(int k) const override {
+        if (k < 0 || k >= kBzStates) {
+            return "";
+        }
+        const std::size_t at = static_cast<std::size_t>(k);
+        label_[at] = ladder_label(k, kBzCoreStates,
+                                  prepared_[at] ? parity_[at] : 0,
+                                  !prepared_[at] ||
+                                      ladder_certified(converged_, k));
+        return label_[at].c_str();
+    }
+
+    // k = 1, 2: in-plane displaced (the first core-band members); above:
+    // off every mirror plane, so sigma and pi states are both reachable.
     ses::Field3D excited_seed(int k) const override {
+        if (k > 2) {
+            return ladder_seed(sim_.grid(), k, kBzRingR);
+        }
         const ses::Vec3d at = k == 1
                                   ? ses::Vec3d{kBzRingR, 0.4, 0.0}
                                   : ses::Vec3d{-0.5, kBzRingR, 0.0};
@@ -1110,18 +1420,18 @@ protected:
 
     std::string title_suffix() override {
         std::string s{"  uniform ring (the X-ray geometry)"};
-        if (prepared_[0]) {
-            s += strf("  E0 = {:.2f} eV", e_[0] * kHaToEv);
+        if (cursor_.shown >= 0) {
+            s += strf("  state {}/{}: {}, E = {:.2f} eV", cursor_.shown + 1,
+                      kBzStates, orbital_name(cursor_.shown),
+                      e_[static_cast<std::size_t>(cursor_.shown)] * kHaToEv);
         }
-        if (prepared_[1]) {
-            s += strf("  E1 = {:.2f} eV", e_[1] * kHaToEv);
-        }
-        if (prepared_[2]) {
-            s += strf("  E2 = {:.2f} eV (quasi-degenerate carbon-core band)",
-                      e_[2] * kHaToEv);
+        if (cursor_.pending() >= 0) {
+            s += strf("  (relaxing state {} of {} requested)",
+                      cursor_.target + 1, cursor_.want + 1);
         }
         s += "  BARE nuclei: 6 C (Z=6) + 6 H (Z=1), regularized cells, "
-             "lattice-snapped; C6H6^41+ first electron.  keys: 2/3/4 states";
+             "lattice-snapped; C6H6^41+ first electron.  keys: E/D excite/"
+             "de-excite, 2..9 states 1..8";
         return s;
     }
 
@@ -1177,20 +1487,26 @@ private:
             put(c[static_cast<std::size_t>(i)]);
         }
         put(c[0]);  // close the hexagon
+        // CPK greys (the cloud owns the hues): carbon dark, hydrogen white.
         balls_.clear();
         for (int i = 0; i < 6; ++i) {
             balls_.push_back(
-                ball(c[static_cast<std::size_t>(i)], 0.55, 0.22f, 0.22f,
-                     0.25f));
+                ball(c[static_cast<std::size_t>(i)], kBzBallC, 0.36f, 0.36f,
+                     0.40f));
         }
         for (int i = 0; i < 6; ++i) {
             balls_.push_back(
-                ball(h[static_cast<std::size_t>(i)], 0.38, 0.95f, 0.95f,
-                     0.95f));
+                ball(h[static_cast<std::size_t>(i)], kBzBallH, 1.0f, 1.0f,
+                     1.0f));
+        }
+        for (SceneMarker& b : balls_) {
+            b.opacity = static_cast<float>(ball_opacity_);
         }
     }
 
     std::vector<float> ring_marker_;
+    double ball_opacity_ = kBzBallOpacity;
+    mutable std::array<std::string, kBzStates> label_;
 };
 
 }  // namespace ses_shell

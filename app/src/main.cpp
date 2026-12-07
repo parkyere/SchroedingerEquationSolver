@@ -810,7 +810,7 @@ private:
             const ses_shell::SceneMarker mk = director_->marker(m);
             in.markers[m] = {.x = mk.x, .y = mk.y, .z = mk.z,
                              .radius = mk.radius, .r = mk.r, .g = mk.g,
-                             .b = mk.b};
+                             .b = mk.b, .opacity = mk.opacity};
         }
         in.marker_count = nmk;
         const std::optional<ses_shell::Slab> slab = director_->barrier_slab();

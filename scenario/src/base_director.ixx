@@ -353,7 +353,9 @@ public:
         std::string s = scene_name() + std::string("   t = ") +
                         strf("{:.2f} au ({:.3f} fs)", t_au, t_au * kAuToFs) + "   ";
         if (stepping_ != BaseStepping::RealTime) {
-            s += cpu_is_truth_
+            // GPU path: the estimate, also for the frame a seed waits for
+            // its upload (a 256^3 CPU <H> per title would stall that frame).
+            s += !use_gpu_path()
                      ? strf("E = {:.3f} eV   ",
                             ses::mean_energy(sim_.psi(), sim_.potential()) *
                                 kHaToEv)
@@ -367,7 +369,7 @@ public:
                   norm_display_,
                   mode_ == BaseViewMode::Cloud ? "cloud" : "surface",
                   stepping_ == BaseStepping::RealTime ? "real-time"
-                                                      : "relaxing->ground",
+                                                      : relax_label(),
                   use_gpu_path() ? "gpu 256^3" : "cpu 256^3");
         s += title_suffix();
         return s;
@@ -419,7 +421,9 @@ protected:
         }
         cpu_is_truth_ = false;
         volume_dirty_ = false;  // texture comes from the bridge now
-        write_display_texture();
+        if (display_due()) {
+            write_display_texture();
+        }
         return true;
     }
 
@@ -471,7 +475,9 @@ protected:
             }
         } else {
             run_relax_batch();
-            write_display_texture();
+            if (relax_display_due()) {
+                write_display_texture();
+            }
         }
         pending_gpu_steps_ = 0;
         volume_dirty_ = false;
@@ -516,7 +522,8 @@ protected:
         after_step_batch();
     }
 
-    // Virtual: molecule scenes substitute a deflated-excited batch, reusing the rest.
+    // Virtual: molecule scenes substitute their own relax batch (Krylov
+    // chain, H2+ atlas flush), reusing the rest.
     virtual void run_relax_batch() {
         const ses_vk::Engine::RelaxStats stats =
             engine_.relax_step(pending_gpu_steps_);
@@ -762,6 +769,15 @@ protected:
     // Deep wells override: V*dtau must stay moderate or the ITP fixed point is a
     // Trotter artifact, not the grid-H eigenstate.
     virtual double relax_dtau() const { return kBaseRelaxDtau; }
+
+    // False = psi is a work vector this frame, not something to show. Cloud
+    // only: a scene that returns false refuses Surface meanwhile (nothing is
+    // extracted from a work vector).
+    virtual bool relax_display_due() const { return true; }
+    bool display_due() const {
+        return stepping_ == BaseStepping::RealTime || relax_display_due();
+    }
+    virtual const char* relax_label() const { return "relaxing->ground"; }
 
     // false = the readback failed and sim_ still holds a STALE psi.
     bool ensure_cpu_current() {

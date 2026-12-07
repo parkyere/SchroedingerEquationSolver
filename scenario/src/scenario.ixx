@@ -153,33 +153,39 @@ struct ReflectApi {
     virtual void toggle_well() = 0;  // sech^2 <-> equal square, relaunch
 };
 
-// One-electron fixed-nuclei molecules (Born-Oppenheimer): ITP ground then the
-// deflated excited chain. prepare(k) is ASYNC (relax over frames); poll prepared(k).
+// One-electron fixed-nuclei molecules (Born-Oppenheimer): a chain of states,
+// each prepared orthogonal to the ones under it (method per scene).
+// prepare(k) is ASYNC (relax over frames); poll prepared(k).
 struct MoleculeApi {
     virtual ~MoleculeApi() = default;
     virtual bool prepared(int k) const = 0;  // state k solved and cached
     virtual double energy(int k) const = 0;  // captured E_k (Ha); 0 = none
     virtual void prepare(int k) = 0;         // relax the chain up to k
     virtual double nuclear_repulsion() const = 0;  // sum_{i<j} Z_i Z_j / r_ij
-    virtual void set_geometry(int variant) = 0;    // scene-defined presets
+    virtual void set_geometry(int variant) = 0;    // no-op in both scenes
     virtual int geometry() const = 0;
-    virtual void set_parameter(double p) = 0;  // scene knob (R / delta)
+    virtual void set_parameter(double p) = 0;  // no-op in both scenes
     virtual double parameter() const = 0;
     // P(|r| < radius): containment probe (arc contract -- a bound state must
     // STAY on the nuclei).
     virtual double containment(double radius) = 0;
-    // Exposed orbitals: prepare(k) valid for k in [0, state_count); label is
-    // the term symbol.
+    // Exposed orbitals: prepare(k) valid for k in [0, state_count); the label
+    // is scene-defined (H2+: term symbol; benzene: rung name + verdict).
     virtual int state_count() const = 0;
     virtual const char* orbital_label(int k) const = 0;
-    // Drop a random normalized wavefunction (a superposition, not an eigenstate).
+    // Drop a random normalized superposition (benzene: GPU path only).
     virtual void seed_random() = 0;
-    // Ladder walk: eigenstate on screen (-1 none), top state requested while
+    // Ladder walk: ladder state on screen (-1 none), top state requested while
     // a relax is in flight (-1 idle), one step up / down (false = refused).
     virtual int shown() const { return -1; }
     virtual int pending() const { return -1; }
     virtual bool excite(Rung /*dir*/) { return false; }
-    // State k's relax met its tolerance (false: cached, but flagged).
+    // Nucleus-ball opacity, 1 = opaque.
+    virtual double marker_opacity() const { return 1.0; }
+    virtual void set_marker_opacity(double /*a*/) {}
+    // Arc probe: state k is cached and its own relax met its tolerance (the
+    // default, for a scene without that verdict: prepared(k)). The label
+    // (orbital_label) carries the verdict inherited from below.
     virtual bool converged(int k) const { return prepared(k); }
     // Arc probes: P(distance to the nearest heaviest nucleus < radius),
     // |<state on screen|psi>|^2 (stationarity under real time), and the min
@@ -550,8 +556,9 @@ struct Slab {
     double hi;
 };
 
-// A nucleus marker BALL (world space, symbolic radius): proton / CPK atoms.
-// Shaded as a sphere both views (mesh in Surface, raymarch in Cloud).
+// A marker BALL (world space): e.g. proton / CPK atom / spin Bloch sphere.
+// Cloud: raymarched sphere (opacity >= ses::kMarkerOpaque ends the ray, below
+// it the cloud shows through) under a glass shell; Surface: the shell alone.
 struct SceneMarker {
     float x = 0.0f;
     float y = 0.0f;
@@ -560,6 +567,7 @@ struct SceneMarker {
     float r = 1.0f;
     float g = 1.0f;
     float b = 1.0f;
+    float opacity = 1.0f;
 };
 
 class ScenarioDirector {

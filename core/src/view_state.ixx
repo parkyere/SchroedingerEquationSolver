@@ -25,6 +25,14 @@ inline constexpr bool accumulate_frame(bool scene_static, bool flow_animating,
     return scene_static && !flow_animating && overlay_curves == 0;
 }
 
+// Nucleus-ball opacity dial: 1 = opaque (the ball ends the ray march), the
+// floor keeps a ball findable.
+inline constexpr double kMarkerOpacityMin = 0.05;
+
+inline constexpr double clamp_marker_opacity(double a) noexcept {
+    return std::clamp(a, kMarkerOpacityMin, 1.0);
+}
+
 struct ViewState {
     static constexpr double kAbsorbMin = 0.1;
     static constexpr double kAbsorbMax = 50.0;

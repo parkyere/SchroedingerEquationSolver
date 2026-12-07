@@ -22,6 +22,6 @@ public struct Ubo {
     public float4 slice;    // .x enable, .y axis, .z offset, .w map mode
     public float4 barrier;  // .x enable, .y x_lo, .z x_hi, .w fog density
     public float4 marker_cr[SES_MAX_MARKERS];   // xyz center, w radius
-    public float4 marker_col[SES_MAX_MARKERS];  // rgb
+    public float4 marker_col[SES_MAX_MARKERS];  // rgb, w opacity (1 = opaque)
     public float4 marker_meta;                  // .x count
 };

@@ -38,6 +38,19 @@ float2 ray_sphere(float3 o, float3 d, float3 center, float radius) {
     return float2(-b - s, -b + s);
 }
 
+// Mirrors ses::kMarkerOpaque / the layer capacity of ses::plan_markers.
+static const float kMarkerOpaque = 0.999;
+static const int kMaxLayers = 8;
+
+float3 shade_marker(int m, float t, float3 dir) {
+    float3 p = ubo.eye.xyz + t * dir;
+    float3 n = (p - ubo.marker_cr[m].xyz) / ubo.marker_cr[m].w;
+    float diffuse = max(dot(n, -dir), 0.0);
+    float spec = pow(diffuse, 32.0);
+    return ubo.marker_col[m].xyz * (0.25 + 0.75 * diffuse) +
+           float3(0.2, 0.2, 0.2) * spec;
+}
+
 [shader("fragment")]
 float4 main(FSIn input) : SV_Target {
     float3 v_world = input.v_world;
@@ -64,11 +77,16 @@ float4 main(FSIn input) : SV_Target {
         if (t_stop <= tn) discard;
     }
 
-    // Stop march at nearest marker: front cloud fogs it, back is occluded.
+    // Mirrors ses::plan_markers. Opaque ball: the march stops at the nearest
+    // entry (front cloud fogs it, back is occluded). Translucent balls in
+    // front of it: depth-ordered layers composited in passing.
     int hit_marker = -1;
     float hit_t = 0.0;
     int n_markers = int(ubo.marker_meta.x + 0.5);
     for (int m = 0; m < n_markers; ++m) {
+        if (ubo.marker_col[m].w < kMarkerOpaque) {
+            continue;
+        }
         float2 sp = ray_sphere(ubo.eye.xyz, dir, ubo.marker_cr[m].xyz,
                                ubo.marker_cr[m].w);
         if (sp.x <= sp.y && sp.x > tn && sp.x < t_stop) {
@@ -77,6 +95,37 @@ float4 main(FSIn input) : SV_Target {
             t_stop = sp.x;
         }
     }
+    float layer_t[kMaxLayers] = {};
+    int layer_m[kMaxLayers] = {};
+    int n_layers = 0;
+    for (int m = 0; m < n_markers; ++m) {
+        float op = ubo.marker_col[m].w;
+        if (op >= kMarkerOpaque || op <= 0.0) {
+            continue;
+        }
+        float2 sp = ray_sphere(ubo.eye.xyz, dir, ubo.marker_cr[m].xyz,
+                               ubo.marker_cr[m].w);
+        if (sp.x > sp.y || sp.x <= tn || sp.x >= t_stop) {
+            continue;
+        }
+        // Nearest first, equal depths keep the lower index; the farthest
+        // falls off a full list.
+        int at = n_layers;
+        while (at > 0 && layer_t[at - 1] > sp.x) {
+            --at;
+        }
+        if (at >= kMaxLayers) {
+            continue;
+        }
+        for (int k = min(n_layers, kMaxLayers - 1); k > at; --k) {
+            layer_t[k] = layer_t[k - 1];
+            layer_m[k] = layer_m[k - 1];
+        }
+        layer_t[at] = sp.x;
+        layer_m[at] = m;
+        n_layers = min(n_layers + 1, kMaxLayers);
+    }
+    int next_layer = 0;
 
     const int kSteps = 384;  // ~0.42 Bohr/sample across the box
     float step_len = (t_stop - tn) / float(kSteps);
@@ -109,6 +158,15 @@ float4 main(FSIn input) : SV_Target {
         }
         for (int k = 0; k < 8 && t_cur < t_stop && fine_budget > 0 &&
                         A < 0.999; ++k) {
+            // Mirrors ses::composite_with_layers: a layer goes ahead of
+            // every sample at or behind its depth.
+            while (next_layer < n_layers && layer_t[next_layer] <= t_cur) {
+                int lm = layer_m[next_layer];
+                float lw = (1.0 - A) * ubo.marker_col[lm].w;
+                C += lw * shade_marker(lm, layer_t[next_layer], dir);
+                A += lw;
+                ++next_layer;
+            }
             float3 p = ubo.eye.xyz + t_cur * dir;
             float3 uvw = world_to_uvw(p, ubo.box_min.xyz, ubo.box_max.xyz,
                                       float3(tw, th, tdp));
@@ -139,16 +197,18 @@ float4 main(FSIn input) : SV_Target {
         }
     }
 
+    // Layers the march skipped or saturated past (empty space behind the
+    // last sample included).
+    while (next_layer < n_layers) {
+        int lm = layer_m[next_layer];
+        float lw = (1.0 - A) * ubo.marker_col[lm].w;
+        C += lw * shade_marker(lm, layer_t[next_layer], dir);
+        A += lw;
+        ++next_layer;
+    }
+
     if (hit_marker >= 0) {
-        float3 p = ubo.eye.xyz + hit_t * dir;
-        float3 n = (p - ubo.marker_cr[hit_marker].xyz) /
-                   ubo.marker_cr[hit_marker].w;
-        float diffuse = max(dot(n, -dir), 0.0);
-        float spec = pow(diffuse, 32.0);
-        float3 shaded =
-            ubo.marker_col[hit_marker].xyz * (0.25 + 0.75 * diffuse) +
-            float3(0.2, 0.2, 0.2) * spec;
-        C += (1.0 - A) * shaded;
+        C += (1.0 - A) * shade_marker(hit_marker, hit_t, dir);
         A = 1.0;
     }
 

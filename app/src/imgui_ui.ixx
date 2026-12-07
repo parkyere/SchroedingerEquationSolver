@@ -11,6 +11,7 @@ module;
 #include <vector>
 export module app.imgui_ui;
 export import ses.scenario;
+import ses.view_state;
 
 
 export namespace app {
@@ -673,27 +674,56 @@ void draw_h2plus_panel(ShellT& shell, UiState& ui, ses_shell::MoleculeApi& ml,
 template <typename ShellT>
 void draw_benzene_panel(ShellT& shell, UiState& ui, ses_shell::MoleculeApi& ml) {
     begin_panel(shell);
-    if (ImGui::Button("Ground (2)")) shell.press('2');
+    if (ImGui::Button("Excite (E)")) shell.press('E');
     ImGui::SameLine();
-    if (ImGui::Button("Excited 1 (3)")) shell.press('3');
-    ImGui::SameLine();
-    if (ImGui::Button("Excited 2 (4)")) shell.press('4');
+    if (ImGui::Button("De-excite (D)")) shell.press('D');
     ImGui::SameLine();
     if (ImGui::Button("Reset (R)")) shell.reset_simulation();
+    const int shown = ml.shown();
+    const int pending = ml.pending();
+    // Every rung in view: the list is the ladder's progress display.
+    const float list_height =
+        static_cast<float>(ml.state_count()) * ImGui::GetTextLineHeightWithSpacing() +
+        2.0f * ImGui::GetStyle().FramePadding.y;
+    if (ImGui::BeginListBox("##bz_states", ImVec2(-1.0f, list_height))) {
+        for (int k = 0; k < ml.state_count(); ++k) {
+            char lbl[96];
+            if (ml.prepared(k)) {
+                std::snprintf(lbl, sizeof(lbl), "%2d  %-18s  E = %.2f eV", k + 1,
+                              ml.orbital_label(k), ml.energy(k) * kHaToEv);
+            } else {
+                std::snprintf(lbl, sizeof(lbl), "%2d  %-18s  %s", k + 1,
+                              ml.orbital_label(k),
+                              k <= pending ? "relaxing..." : "");
+            }
+            if (ImGui::Selectable(lbl, k == shown)) {
+                ml.prepare(k);  // direct: the digit hotkeys stop at state 8
+            }
+        }
+        ImGui::EndListBox();
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Deflation ladder of the first electron: six carbon "
+                          "1s cores, then the\nvalence band, where the ring "
+                          "shows. A state relaxes once, then shows at once.");
+    }
+    ImGui::BeginDisabled(pending >= 0);  // a relax keeps the cloud view
+    if (ImGui::Button("Cloud/Surface (Tab)")) shell.toggle_view_mode();
+    ImGui::EndDisabled();
+    ImGui::SameLine();
     if (ImGui::Button("Pause (Space)")) shell.toggle_pause();
     ImGui::SameLine();
     if (ImGui::Button("Face z (Z)")) shell.snap_camera_z();
-    if (ml.prepared(0)) {
-        ImGui::Text("E0 = %.2f eV", ml.energy(0) * kHaToEv);
-        if (ml.prepared(1)) {
-            ImGui::SameLine();
-            ImGui::Text("E1 = %.2f eV", ml.energy(1) * kHaToEv);
-        }
-        if (ml.prepared(2)) {
-            ImGui::SameLine();
-            ImGui::Text("E2 = %.2f eV", ml.energy(2) * kHaToEv);
-        }
+    draw_view_controls(shell);
+    ImGui::BeginDisabled(!shell.cloud_view());  // Surface: a fixed glass shell
+    float atoms = static_cast<float>(ml.marker_opacity());
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::SliderFloat("##atoms", &atoms,
+                           static_cast<float>(ses::kMarkerOpacityMin), 1.0f,
+                           "Atoms opacity %.2f")) {
+        ml.set_marker_opacity(atoms);
     }
+    ImGui::EndDisabled();
     end_panel(shell, ui);
 }
 

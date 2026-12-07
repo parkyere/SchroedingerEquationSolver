@@ -5,6 +5,7 @@ module;
 #include <cstddef>
 #include <limits>
 #include <numbers>
+#include <span>
 #include <vector>
 export module ses.volume;
 
@@ -85,7 +86,7 @@ struct VolumeSample {
     double alpha{};
 };
 
-// Premultiplied front-to-back compositing; the saturation early-out is a pure optimization.
+// Premultiplied front-to-back compositing; early-out at a >= 0.999 drops <= 1e-3 of alpha.
 inline Rgba composite_front_to_back(const std::vector<VolumeSample>& samples) noexcept {
     Rgba out{};
     for (const VolumeSample& s : samples) {
@@ -97,6 +98,106 @@ inline Rgba composite_front_to_back(const std::vector<VolumeSample>& samples) no
         if (out.a >= 0.999) {
             break;
         }
+    }
+    return out;
+}
+
+// Marker ball as the ray marcher sees it. opacity >= kMarkerOpaque:
+// the ball ends the march at its entry; in (0, kMarkerOpaque): a translucent
+// layer there; <= 0: no ball.
+struct MarkerBall {
+    Vec3d center;
+    double radius{};
+    double opacity{1.0};
+};
+
+struct MarkerLayer {
+    double t{};
+    int index{};
+};
+
+struct MarkerPlan {
+    int opaque{-1};                   // ball ending the march, -1 = none
+    double t_stop{};                  // its entry depth, else t_far
+    std::vector<MarkerLayer> layers;  // translucent entries, front to back
+};
+
+inline constexpr double kMarkerOpaque = 0.999;
+
+// A ball of opacity > 0 counts when its entry lies in (t_near, t_stop): eye
+// or clip at t_near in a ball -> ignored. Equal depths: lower index first.
+// Only the `capacity` nearest layers are kept.
+inline MarkerPlan plan_markers(Vec3d origin, Vec3d dir,
+                               std::span<const MarkerBall> balls, double t_near,
+                               double t_far, int capacity) {
+    MarkerPlan plan;
+    plan.t_stop = t_far;
+    const int n = static_cast<int>(balls.size());
+    for (int i = 0; i < n; ++i) {
+        const MarkerBall& b = balls[static_cast<std::size_t>(i)];
+        if (b.opacity < kMarkerOpaque) {
+            continue;
+        }
+        const RayHit h = ray_sphere(origin, dir, b.center, b.radius);
+        if (h.hit && h.t_near > t_near && h.t_near < plan.t_stop) {
+            plan.opaque = i;
+            plan.t_stop = h.t_near;
+        }
+    }
+    for (int i = 0; i < n; ++i) {
+        const MarkerBall& b = balls[static_cast<std::size_t>(i)];
+        if (b.opacity >= kMarkerOpaque || b.opacity <= 0.0) {
+            continue;
+        }
+        const RayHit h = ray_sphere(origin, dir, b.center, b.radius);
+        if (!h.hit || h.t_near <= t_near || h.t_near >= plan.t_stop) {
+            continue;
+        }
+        std::size_t at = plan.layers.size();
+        while (at > 0 && plan.layers[at - 1].t > h.t_near) {
+            --at;
+        }
+        plan.layers.insert(plan.layers.begin() + static_cast<std::ptrdiff_t>(at),
+                           MarkerLayer{h.t_near, i});
+        if (static_cast<int>(plan.layers.size()) > capacity) {
+            plan.layers.pop_back();
+        }
+    }
+    return plan;
+}
+
+struct DepthSample {
+    double t{};
+    VolumeSample sample;
+};
+
+// Cloud samples and marker layers, each front to back: a layer composites
+// ahead of every sample at t >= its depth; the rest after the last sample
+// (the march may saturate or skip past a layer without visiting it).
+inline Rgba composite_with_layers(std::span<const DepthSample> samples,
+                                  std::span<const DepthSample> layers) noexcept {
+    Rgba out{};
+    const auto over = [&out](const VolumeSample& s) {
+        const double w = (1.0 - out.a) * s.alpha;
+        out.r += w * s.color.r;
+        out.g += w * s.color.g;
+        out.b += w * s.color.b;
+        out.a += w;
+    };
+    std::size_t next = 0;
+    for (const DepthSample& s : samples) {
+        while (next < layers.size() && layers[next].t <= s.t) {
+            over(layers[next].sample);
+            ++next;
+        }
+        over(s.sample);
+        if (out.a >= 0.999) {
+            break;
+        }
+    }
+    while (next < layers.size()) {
+        over(layers[next].sample);
+        ++next;
     }
     return out;
 }
