@@ -1,6 +1,7 @@
 module;
 #include <mesh_vert_spv.h>
 #include <mesh_frag_spv.h>
+#include <marker_vert_spv.h>
 #include <marker_frag_spv.h>
 #include <volume_vert_spv.h>
 #include <volume_frag_spv.h>
@@ -31,6 +32,7 @@ inline RenderKernels render_blobs() {
     RenderKernels r;
     r.mesh_vert = {k_mesh_vert_spv, k_mesh_vert_spv_size};
     r.mesh_frag = {k_mesh_frag_spv, k_mesh_frag_spv_size};
+    r.marker_vert = {k_marker_vert_spv, k_marker_vert_spv_size};
     r.marker_frag = {k_marker_frag_spv, k_marker_frag_spv_size};
     r.volume_vert = {k_volume_vert_spv, k_volume_vert_spv_size};
     r.volume_frag = {k_volume_frag_spv, k_volume_frag_spv_size};

@@ -11,6 +11,7 @@ module;
 #include <vector>
 export module app.imgui_ui;
 export import ses.scenario;
+import ses.scenario.state_ladder;
 import ses.view_state;
 
 
@@ -681,31 +682,48 @@ void draw_benzene_panel(ShellT& shell, UiState& ui, ses_shell::MoleculeApi& ml) 
     if (ImGui::Button("Reset (R)")) shell.reset_simulation();
     const int shown = ml.shown();
     const int pending = ml.pending();
-    // Every rung in view: the list is the ladder's progress display.
-    const float list_height =
-        static_cast<float>(ml.state_count()) * ImGui::GetTextLineHeightWithSpacing() +
-        2.0f * ImGui::GetStyle().FramePadding.y;
-    if (ImGui::BeginListBox("##bz_states", ImVec2(-1.0f, list_height))) {
-        for (int k = 0; k < ml.state_count(); ++k) {
+    // Every rung in view: the lists are the ladder's progress display.
+    const auto rungs = [&](const char* id, int first, int count) {
+        const float height =
+            static_cast<float>(count) * ImGui::GetTextLineHeightWithSpacing() +
+            2.0f * ImGui::GetStyle().FramePadding.y;
+        if (!ImGui::BeginListBox(id, ImVec2(-1.0f, height))) {
+            return;
+        }
+        const ses_shell::LadderTrack track{first, count};
+        for (int k = first; k < first + count; ++k) {
             char lbl[96];
             if (ml.prepared(k)) {
-                std::snprintf(lbl, sizeof(lbl), "%2d  %-18s  E = %.2f eV", k + 1,
-                              ml.orbital_label(k), ml.energy(k) * kHaToEv);
+                std::snprintf(lbl, sizeof(lbl), "%2d  %-18s  E = %.2f eV",
+                              k - first + 1, ml.orbital_label(k),
+                              ml.energy(k) * kHaToEv);
             } else {
-                std::snprintf(lbl, sizeof(lbl), "%2d  %-18s  %s", k + 1,
+                std::snprintf(lbl, sizeof(lbl), "%2d  %-18s  %s", k - first + 1,
                               ml.orbital_label(k),
-                              k <= pending ? "relaxing..." : "");
+                              ses_shell::awaits_relax(k, pending, track)
+                                  ? "relaxing..."
+                                  : "");
             }
             if (ImGui::Selectable(lbl, k == shown)) {
                 ml.prepare(k);  // direct: the digit hotkeys stop at state 8
             }
         }
         ImGui::EndListBox();
-    }
+    };
+    rungs("##bz_states", 0, ml.state_count());
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Deflation ladder of the first electron: six carbon "
                           "1s cores, then the\nvalence band, where the ring "
                           "shows. A state relaxes once, then shows at once.");
+    }
+    if (ml.pi_count() > 0) {
+        ImGui::TextUnformatted("z-odd chain (pi band):");
+        rungs("##bz_pi", ml.state_count(), ml.pi_count());
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("The lowest states odd under z -> -z (the pi "
+                              "band), relaxed with the\neven part projected "
+                              "out every block. E / D walk the chain on screen.");
+        }
     }
     ImGui::BeginDisabled(pending >= 0);  // a relax keeps the cloud view
     if (ImGui::Button("Cloud/Surface (Tab)")) shell.toggle_view_mode();
@@ -715,7 +733,6 @@ void draw_benzene_panel(ShellT& shell, UiState& ui, ses_shell::MoleculeApi& ml) 
     ImGui::SameLine();
     if (ImGui::Button("Face z (Z)")) shell.snap_camera_z();
     draw_view_controls(shell);
-    ImGui::BeginDisabled(!shell.cloud_view());  // Surface: a fixed glass shell
     float atoms = static_cast<float>(ml.marker_opacity());
     ImGui::SetNextItemWidth(-FLT_MIN);
     if (ImGui::SliderFloat("##atoms", &atoms,
@@ -723,7 +740,6 @@ void draw_benzene_panel(ShellT& shell, UiState& ui, ses_shell::MoleculeApi& ml) 
                            "Atoms opacity %.2f")) {
         ml.set_marker_opacity(atoms);
     }
-    ImGui::EndDisabled();
     end_panel(shell, ui);
 }
 

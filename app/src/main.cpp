@@ -109,12 +109,14 @@ public:
         // Verification arcs run HEADLESS (no window/surface/swapchain/ImGui):
         // presenting would tie the loop to vsync + Windows' occlusion throttle,
         // which strangles the sim rate and false-fails wall-clock verdicts.
-        // --dump-frame still renders, but OFFSCREEN.
+        // A render arc (ArcSpec::render) still renders, but OFFSCREEN.
         for (const std::string& a : args_) {
             if (a.starts_with("--selftest-") || a.starts_with("--dump-frame")) {
                 headless_ = true;
             }
-            if (a.starts_with("--dump-frame")) {
+        }
+        for (const ses_shell::ArcSpec& arc : ses_shell::kArcSpecs) {
+            if (arc.render && has_arg((std::string("--") + arc.flag).c_str())) {
                 needs_render_ = true;
             }
         }
@@ -475,9 +477,22 @@ public:
                                          vk_renderer_.width(),
                                          vk_renderer_.height(), path);
     }
+    // Last rendered scene frame, RGBA8, top row first (render arcs).
+    bool grab_frame(std::vector<std::uint8_t>* rgba) {
+        return ses_shell::read_scene_rgba(vk_ctx_, vk_renderer_.color_image(),
+                                          vk_renderer_.width(),
+                                          vk_renderer_.height(), rgba);
+    }
     std::uint32_t frame_width() const { return vk_renderer_.width(); }
     std::uint32_t frame_height() const { return vk_renderer_.height(); }
     const std::string& status_text() const { return status_text_; }
+    // --selftest-probe-fault: the next one-shot begin fails (fault seam).
+    void arm_begin_fault(bool on) { vk_ctx_.fault.begin = on; }
+    bool begin_fault_armed() const { return vk_ctx_.fault.begin; }
+    // --selftest-project-fault: the first project_psi to reach its begin
+    // fails there.
+    void arm_project_fault(bool on) { vk_ctx_.fault.project = on; }
+    bool project_fault_armed() const { return vk_ctx_.fault.project; }
 
 private:
     // Deferred scene switch: director owns live GPU work, so wait for compute
@@ -863,7 +878,7 @@ private:
     double perf_last_sim_t_ = 0.0;
     std::uint64_t perf_last_ms_ = 0;
     bool headless_ = false;      // --selftest-*/--dump-frame: no window/ImGui
-    bool needs_render_ = false;  // --dump-frame: offscreen renders required
+    bool needs_render_ = false;  // a render arc (ArcSpec::render): offscreen frames
     bool compute_init_done_ = false;
     bool presented_once_ = false;     // gates the deferred compute init
     bool exit_requested_ = false;
@@ -1064,7 +1079,7 @@ int main(int argc, char* argv[]) {
     // flag, its forced scene, and the has_arg lookup share one table.
     for (const ses_shell::ArcSpec& as : ses_shell::kArcSpecs) {
         add(as.flag, as.render
-                         ? "render verification arc (offscreen frame dump)"
+                         ? "render verification arc (offscreen frames)"
                          : "physics verification arc (headless)");
     }
     po::variables_map vm;
@@ -1101,8 +1116,8 @@ int main(int argc, char* argv[]) {
     std::vector<std::string> args{argv, argv + argc};
 
     // Scene selection: --scene, overridden by any arc with its own scene;
-    // every OTHER physics arc drives hydrogen. Render arcs (--dump-frame*)
-    // keep the requested scene.
+    // every OTHER physics arc drives hydrogen. Render arcs without one
+    // (--dump-frame*) keep the requested scene.
     std::string scene = vm["scene"].as<std::string>();
     bool arc_forced = false;
     for (const ses_shell::ArcSpec& as : ses_shell::kArcSpecs) {

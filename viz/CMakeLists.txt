@@ -15,7 +15,7 @@ endforeach()
 ses_bake_shader(_ses_viz_hdrs "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
                 "${_ses_viz_spv_dir}" "accum.comp" compute accum
                 "-DSES_ACCUM_CAP=${_ses_viz_accum_cap}")
-foreach(_k IN ITEMS mesh.vert mesh.frag marker.frag volume.vert
+foreach(_k IN ITEMS mesh.vert mesh.frag marker.vert marker.frag volume.vert
         slice.vert slice.frag
         flow.vert flow.frag overlay.vert blit.vert blit.frag)
     string(REPLACE "." "_" _x "${_k}")

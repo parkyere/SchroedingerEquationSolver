@@ -70,32 +70,32 @@ public:
     }
     // P(|r| < radius) on the CPU truth.
     double containment(double radius) override {
-        ensure_cpu_current();
-        const ses::Grid3D& g = sim_.grid();
-        const double r2 = radius * radius;
-        double inside = 0.0;
-        double total = 0.0;
-        for (int k = 0; k < g.z.n; ++k) {
-            const double z = g.z.coord(k);
-            for (int j = 0; j < g.y.n; ++j) {
-                const double y = g.y.coord(j);
-                for (int i = 0; i < g.x.n; ++i) {
-                    const double x = g.x.coord(i);
-                    const double w = std::norm(sim_.psi()(i, j, k));
-                    total += w;
-                    if (x * x + y * y + z * z < r2) {
-                        inside += w;
+        return probe_psi([radius](const ses::Field3D& psi) {
+            const ses::Grid3D& g = psi.grid();
+            const double r2 = radius * radius;
+            double inside = 0.0;
+            double total = 0.0;
+            for (int k = 0; k < g.z.n; ++k) {
+                const double z = g.z.coord(k);
+                for (int j = 0; j < g.y.n; ++j) {
+                    const double y = g.y.coord(j);
+                    for (int i = 0; i < g.x.n; ++i) {
+                        const double x = g.x.coord(i);
+                        const double w = std::norm(psi(i, j, k));
+                        total += w;
+                        if (x * x + y * y + z * z < r2) {
+                            inside += w;
+                        }
                     }
                 }
             }
-        }
-        return total > 0.0 ? inside / total : 0.0;
+            return total > 0.0 ? inside / total : 0.0;
+        });
     }
     int state_count() const override { return exposed_states(); }
     const char* orbital_label(int k) const override { return orbital_name(k); }
     // P(distance to the nearest heaviest nucleus < radius), CPU truth.
     double core_proximity(double radius) override {
-        ensure_cpu_current();
         const std::vector<ses::Vec3d> c = centers();
         const std::vector<double> q = charges();
         double qmax = 0.0;
@@ -108,17 +108,26 @@ public:
                 heavy.push_back(c[n]);
             }
         }
-        return ses::probability_near(sim_.psi(), heavy, radius);
+        return probe_psi([&heavy, radius](const ses::Field3D& psi) {
+            return ses::probability_near(psi, heavy, radius);
+        });
+    }
+    // <P_axis> of psi, CPU truth.
+    double mirror_parity(int axis) override {
+        return probe_psi([axis](const ses::Field3D& psi) {
+            return ses::mirror_parity(psi, axis);
+        });
     }
     // min over the axes of |<P_axis>|, CPU truth.
     double mirror_purity() override {
-        ensure_cpu_current();
-        double purity = 1.0;
-        for (int axis = 0; axis < 3; ++axis) {
-            purity = std::min(purity,
-                              std::abs(ses::mirror_parity(sim_.psi(), axis)));
-        }
-        return purity;
+        return probe_psi([](const ses::Field3D& psi) {
+            double purity = 1.0;
+            for (int axis = 0; axis < 3; ++axis) {
+                purity = std::min(purity,
+                                  std::abs(ses::mirror_parity(psi, axis)));
+            }
+            return purity;
+        });
     }
     // A relax in flight keeps the Cloud view: psi is a work vector for most
     // of it, and the surface buffers went to the relax (start_relax_for).
@@ -214,7 +223,7 @@ public:
     }
 
 protected:
-    static constexpr int kStates = 12;  // chain capacity; H2+ lists its atlas
+    static constexpr int kStates = 18;  // chain capacity; H2+ lists its atlas
     // V*dtau ~ 0.26 at the Z=6 nucleus cell: Strang fixed points = grid
     // eigenstates (V*dtau >~ 1 is a Trotter artifact, not a state).
     static constexpr double kMolFineDtau = 0.002;
@@ -237,6 +246,10 @@ protected:
         plan.step = relax_dtau();
         return plan;
     }
+    // Track of rung k: walk, chain order and deflation stay on it.
+    virtual LadderTrack rung_track(int /*k*/) const { return {0, kStates}; }
+    // z parity rung k's relax keeps (-1 odd, +1 even); 0 = none.
+    virtual int rung_z_parity(int /*k*/) const { return 0; }
 
     // New geometry, fresh electron: rebuild potential, drop state caches,
     // restart the ground relax.
@@ -293,7 +306,7 @@ protected:
     }
 
     void advance_chain() {
-        const int next = cursor_.next_relax(prepared_);
+        const int next = cursor_.next_relax(prepared_, rung_track(cursor_.want));
         if (next >= 0) {
             start_relax_for(next);
         }
@@ -307,7 +320,7 @@ protected:
             return;
         }
         deflate_.clear();
-        for (int i = 0; i < k; ++i) {
+        for (int i = rung_track(k).base; i < k; ++i) {
             deflate_.push_back(buf_[i]);
         }
         sim_.set_psi(k == 0 ? ground_seed() : excited_seed(k));
@@ -335,7 +348,7 @@ protected:
                     budget -= cmd.count;
                     break;
                 case ses::KrylovAction::Deflate:
-                    krylov_->deflated(project_out(deflate_, nullptr));
+                    krylov_->deflated(deflate_work());
                     break;
                 case ses::KrylovAction::Reduce: {
                     const std::span<const int> q{
@@ -429,6 +442,30 @@ protected:
             engine_.scale(static_cast<float>(1.0 / norm));
         }
         return norm;
+    }
+
+    // Deflate command. A rung of fixed z parity drops the other part first
+    // (CPU round trip): fp32 noise in a deeper state of that part regrows
+    // e^{(E_rung - E_deep) tau} per block (benzene cores: ~700x) and the
+    // Krylov recursion compounds it past the rung. Then the track's lower
+    // rungs.
+    double deflate_work() {
+        const int parity = rung_z_parity(cursor_.target);
+        if (parity != 0 && !keep_z_parity(parity)) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        return project_out(deflate_, nullptr);
+    }
+
+    // psi <- its even (+1) or odd (-1) part under z -> -z, not renormalized.
+    // false = the read-back or the upload did not run.
+    bool keep_z_parity(int sign) {
+        if (!engine_.readback(readback_buf_)) {
+            return false;
+        }
+        ses::Field3D f = field_from_readback();
+        ses::project_mirror_parity(f, 2, sign);
+        return engine_.upload_state(f.data());
     }
 
     // psi -> a new resident state (CPU round trip; no psi->state GPU copy).
@@ -719,8 +756,9 @@ public:
     int j_max() const override { return jmax_.load(); }  // 0 = still computing
     // <H_el> in the CURRENT-axis potential, CPU truth (readback + FFT kinetic).
     double electronic_energy() override {
-        ensure_cpu_current();
-        return ses::mean_energy(sim_.psi(), current_potential());
+        return probe_psi([this](const ses::Field3D& psi) {
+            return ses::mean_energy(psi, current_potential());
+        });
     }
 
     bool handle_key(char key) override {
@@ -1255,6 +1293,7 @@ private:
 
 constexpr int kBzCoreStates = 6;     // one 1s core per carbon
 constexpr int kBzStates = 12;        // + the six lowest valence states
+constexpr int kBzPiStates = 6;       // z-odd chain: the six lowest odd states
 // Balls stay inside the 1s core's median radius 1.34/Z = 0.22 bohr.
 constexpr double kBzBallC = 0.20;
 constexpr double kBzBallH = 0.13;
@@ -1290,9 +1329,11 @@ public:
         stage_active_view();
     }
 
-    // Six carbon cores, then the ring orbitals of the valence band.
-    static_assert(kBzStates <= kStates);
+    // Six carbon cores, then the ring orbitals of the valence band; the
+    // z-odd chain after them.
+    static_assert(kBzStates + kBzPiStates <= kStates);
     int exposed_states() const override { return kBzStates; }
+    int pi_count() const override { return kBzPiStates; }
 
     // Planar molecule on a lattice with exact D2h mirrors: the e1u / e2g
     // ring pairs (split 16 and 9.5 mHa by the snapping) sit in different
@@ -1324,9 +1365,12 @@ public:
         return np.sum > 0.0 ? std::norm(c) / np.sum : 0.0;
     }
 
+    // E / D walk the track of the pending top, else of the state on screen
+    // (sigma when neither).
     bool excite(Rung dir) override {
-        const LadderStep s = dir == Rung::Up ? cursor_.up(state_count())
-                                             : cursor_.down();
+        const int at = cursor_.pending() >= 0 ? cursor_.pending() : cursor_.shown;
+        const LadderTrack t = rung_track(std::max(at, 0));
+        const LadderStep s = dir == Rung::Up ? cursor_.up(t) : cursor_.down(t);
         if (!s.accepted || !gpu_ok_) {
             return false;
         }
@@ -1390,20 +1434,33 @@ protected:
         return q;
     }
     const char* orbital_name(int k) const override {
-        if (k < 0 || k >= kBzStates) {
+        if (k < 0 || k >= kBzStates + kBzPiStates) {
             return "";
         }
         const std::size_t at = static_cast<std::size_t>(k);
-        label_[at] = ladder_label(k, kBzCoreStates,
-                                  prepared_[at] ? parity_[at] : 0,
-                                  !prepared_[at] ||
-                                      ladder_certified(converged_, k));
+        const bool certified =
+            !prepared_[at] || track_certified(converged_, rung_track(k), k);
+        label_[at] = k < kBzStates
+                         ? ladder_label(k, kBzCoreStates,
+                                        prepared_[at] ? parity_[at] : 0,
+                                        certified)
+                         : pi_label(k - kBzStates, certified);
         return label_[at].c_str();
     }
 
+    LadderTrack rung_track(int k) const override {
+        return ladder_track(k, kBzStates, kBzPiStates);
+    }
+    // The pi chain stays z-odd: no sigma rung is deflated under it.
+    int rung_z_parity(int k) const override { return k >= kBzStates ? -1 : 0; }
+
     // k = 1, 2: in-plane displaced (the first core-band members); above:
-    // off every mirror plane, so sigma and pi states are both reachable.
+    // off every mirror plane, so sigma and pi states are both reachable;
+    // the pi chain: z-odd seeds.
     ses::Field3D excited_seed(int k) const override {
+        if (k >= kBzStates) {
+            return pi_seed(sim_.grid(), k - kBzStates, kBzRingR);
+        }
         if (k > 2) {
             return ladder_seed(sim_.grid(), k, kBzRingR);
         }
@@ -1421,17 +1478,22 @@ protected:
     std::string title_suffix() override {
         std::string s{"  uniform ring (the X-ray geometry)"};
         if (cursor_.shown >= 0) {
-            s += strf("  state {}/{}: {}, E = {:.2f} eV", cursor_.shown + 1,
-                      kBzStates, orbital_name(cursor_.shown),
+            const LadderTrack t = rung_track(cursor_.shown);
+            s += strf("  {} {}/{}: {}, E = {:.2f} eV",
+                      t.base == 0 ? "state" : "pi chain",
+                      cursor_.shown - t.base + 1, t.count,
+                      orbital_name(cursor_.shown),
                       e_[static_cast<std::size_t>(cursor_.shown)] * kHaToEv);
         }
         if (cursor_.pending() >= 0) {
-            s += strf("  (relaxing state {} of {} requested)",
-                      cursor_.target + 1, cursor_.want + 1);
+            const LadderTrack t = rung_track(cursor_.want);
+            s += strf("  (relaxing {} {} of {} requested)",
+                      t.base == 0 ? "state" : "pi", cursor_.target - t.base + 1,
+                      cursor_.want - t.base + 1);
         }
         s += "  BARE nuclei: 6 C (Z=6) + 6 H (Z=1), regularized cells, "
              "lattice-snapped; C6H6^41+ first electron.  keys: E/D excite/"
-             "de-excite, 2..9 states 1..8";
+             "de-excite (the chain on screen), 2..9 states 1..8";
         return s;
     }
 
@@ -1506,7 +1568,7 @@ private:
 
     std::vector<float> ring_marker_;
     double ball_opacity_ = kBzBallOpacity;
-    mutable std::array<std::string, kBzStates> label_;
+    mutable std::array<std::string, kBzStates + kBzPiStates> label_;
 };
 
 }  // namespace ses_shell

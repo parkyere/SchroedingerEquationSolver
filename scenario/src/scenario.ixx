@@ -70,11 +70,18 @@ struct HydrogenApi {
     virtual double spectro_max_ev() const { return 0.0; }
     virtual int last_measured_index() const = 0;
     virtual void seed_kepler() = 0;  // circular-state Rydberg packet (K)
+    // <z>, <x>, <y> of psi on the CPU truth; NaN = the readback failed.
     virtual double mean_z() = 0;
     virtual double mean_x() = 0;
     virtual double mean_y() = 0;
     virtual double peak_excited_population() const = 0;
+    // Laser readouts of the last real-time title tick with the laser on:
+    // P(1s), P(2pz); NaN = that tick had no projection.
+    virtual double laser_ground_population() const = 0;
+    virtual double laser_excited_population() const = 0;
     virtual void debug_prepare_state(int idx) = 0;
+    // |<idx|psi>|^2 of the device psi (0 before the manifold is ready or for
+    // an idx out of range); NaN = the projection failed.
     virtual double probe_population(int idx) = 0;
     virtual void debug_prepare_superposition(int a, int b) = 0;
     // One-shot physical rotation of the LIVE state about coordinate axis
@@ -167,10 +174,11 @@ struct MoleculeApi {
     virtual void set_parameter(double p) = 0;  // no-op in both scenes
     virtual double parameter() const = 0;
     // P(|r| < radius): containment probe (arc contract -- a bound state must
-    // STAY on the nuclei).
+    // STAY on the nuclei). NaN = the readback failed.
     virtual double containment(double radius) = 0;
-    // Exposed orbitals: prepare(k) valid for k in [0, state_count); the label
-    // is scene-defined (H2+: term symbol; benzene: rung name + verdict).
+    // Exposed orbitals: prepare(k) valid for k in [0, state_count) and the
+    // pi_count() rungs after them; the label is scene-defined (H2+: term
+    // symbol; benzene: rung name + verdict).
     virtual int state_count() const = 0;
     virtual const char* orbital_label(int k) const = 0;
     // Drop a random normalized superposition (benzene: GPU path only).
@@ -180,7 +188,7 @@ struct MoleculeApi {
     virtual int shown() const { return -1; }
     virtual int pending() const { return -1; }
     virtual bool excite(Rung /*dir*/) { return false; }
-    // Nucleus-ball opacity, 1 = opaque.
+    // Nucleus-ball opacity in [0, 1]: 1 = opaque, 0 = no ball and no shell.
     virtual double marker_opacity() const { return 1.0; }
     virtual void set_marker_opacity(double /*a*/) {}
     // Arc probe: state k is cached and its own relax met its tolerance (the
@@ -189,10 +197,17 @@ struct MoleculeApi {
     virtual bool converged(int k) const { return prepared(k); }
     // Arc probes: P(distance to the nearest heaviest nucleus < radius),
     // |<state on screen|psi>|^2 (stationarity under real time), and the min
-    // over the three axes of |mirror parity| (1 = one symmetry sector).
+    // over the three axes of |mirror parity| (1 = one symmetry sector). NaN
+    // from the first and the last = the readback failed.
     virtual double core_proximity(double /*radius*/) { return 0.0; }
     virtual double shown_fidelity() { return 0.0; }
     virtual double mirror_purity() { return 0.0; }
+    // Second chain, after the first: prepare(k) for k in [state_count(),
+    // state_count() + pi_count()) (benzene: the z-odd pi band); 0 = none.
+    virtual int pi_count() const { return 0; }
+    // Arc probe: <P_axis> of psi, +1 even / -1 odd under u -> -u; NaN = the
+    // readback failed.
+    virtual double mirror_parity(int /*axis*/) { return 0.0; }
 };
 
 // Ehrenfest rigid rotor (H2+ rotor scene): classical nuclear axis driven by
@@ -206,7 +221,8 @@ struct RotorApi {
     virtual double omega() const = 0;            // |L| / I (au)
     virtual double period() const = 0;           // 2 pi I / |L| (au)
     virtual int j_max() const = 0;               // bound-well cap
-    virtual double electronic_energy() = 0;      // <H_el> now (Ha), CPU truth
+    // <H_el> now (Ha) on the CPU truth; NaN = the readback failed.
+    virtual double electronic_energy() = 0;
 };
 
 // Morse anharmonic ladder (shrinking gaps).
@@ -559,6 +575,7 @@ struct Slab {
 // A marker BALL (world space): e.g. proton / CPK atom / spin Bloch sphere.
 // Cloud: raymarched sphere (opacity >= ses::kMarkerOpaque ends the ray, below
 // it the cloud shows through) under a glass shell; Surface: the shell alone.
+// The shell's alpha scales with opacity; opacity <= 0: nothing is drawn.
 struct SceneMarker {
     float x = 0.0f;
     float y = 0.0f;
@@ -568,6 +585,23 @@ struct SceneMarker {
     float g = 1.0f;
     float b = 1.0f;
     float opacity = 1.0f;
+};
+
+// Arc probe of the scenes with projected measurements and decay (hydrogen,
+// trap): measurements cancelled and decay trials skipped by a failed state
+// projection; the decay clock -- accrued sim time a trial consumed, not yet
+// consumed (held: the part of it a skipped trial left), and dropped (no
+// trial will consume it); the scene RNG's next raw draw (unchanged =
+// nothing drew); post-collapse flushes that ran.
+struct ProjectionAudit {
+    long long measures_cancelled = 0;
+    long long trials_skipped = 0;
+    double tried_time = 0.0;
+    double pending_time = 0.0;
+    double held_time = 0.0;
+    double dropped_time = 0.0;
+    std::uint64_t rng_next = 0;
+    long long flushes = 0;
 };
 
 class ScenarioDirector {
@@ -605,6 +639,9 @@ public:
     // Photons from quantum jumps (0 if none); generic so arcs can probe every
     // jump-capable scene.
     virtual long long photon_count() const { return 0; }
+    // Zeros outside BaseDirector (its override serves every scene derived
+    // from it).
+    virtual ProjectionAudit projection_audit() const { return {}; }
 
     // Scene-prop hints, display only (physics never reads them): nucleus marker
     // BALLS (default single origin sphere; molecules supply a CPK list; barrier

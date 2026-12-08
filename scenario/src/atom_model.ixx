@@ -145,7 +145,8 @@ public:
     }
 
     // Normalized <n|psi> from the last project_psi() pass (MCWF no-jump damping
-    // consumes it).
+    // consumes it); cold norm: assert, 0 under NDEBUG (norm_warm); else NaN
+    // after a failed pass.
     std::complex<double> project_state_amplitude(const ses_vk::Engine& engine,
                                                  int idx) const {
         const StateSpec& sp = spec_[static_cast<std::size_t>(idx)];
@@ -158,7 +159,8 @@ public:
                std::sqrt(n2);
     }
 
-    // |<n|psi>|^2 from the last project_psi() pass; the 1-D radial dot
+    // |<n|psi>|^2 from the last project_psi() pass (cold norm: assert, 0 under
+    // NDEBUG; else NaN after a failed pass); the 1-D radial dot
     // grid-normalized to equal the full 3D inner product.
     double project_population(const ses_vk::Engine& engine, int idx) const {
         const StateSpec& sp = spec_[static_cast<std::size_t>(idx)];

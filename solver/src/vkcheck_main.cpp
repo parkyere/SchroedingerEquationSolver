@@ -2898,33 +2898,37 @@ bool check_engine_project(ses_vk::DeviceContext& ctx) {
                                                 ses::Vec3d{1.7, 1.7, 1.7},
                                                 ses::Vec3d{0.3, -0.2, 0.1});
     engine.upload_state(psi.data());
-    engine.project_psi();
+    const bool deposited = engine.project_psi();
 
     const std::vector<ses::ProjectorState> states = {
         {0, 0, 0}, {1, 1, 0}, {1, 1, 1}, {0, 2, -1}, {1, 4, 2}, {0, 5, 3}};
     const ses::RadialAngularProjection cpu =
         ses::project_radial_angular(psi, rg, u_by_level, states, l_max);
     double worst = 0.0;
+    bool finite = true;  // std::max below would drop a NaN error
     for (std::size_t s = 0; s < states.size(); ++s) {
         const ses::ProjectorState& st = states[s];
         const std::complex<double> gpu = engine.project_amplitude(
             u_by_level[static_cast<std::size_t>(st.level)], st.l, st.m);
         const std::complex<double> ref =
             cpu.amp[s] * std::sqrt(cpu.norm2[static_cast<std::size_t>(s)]);
+        finite = finite && std::isfinite(gpu.real()) &&
+                 std::isfinite(gpu.imag());
         const double e = std::max(std::abs(gpu.real() - ref.real()),
                                   std::abs(gpu.imag() - ref.imag())) /
                          (1.0 + std::abs(ref));
         worst = std::max(worst, e);
     }
     const std::complex<double> a1 = engine.project_amplitude(u_by_level[1], 1, 0);
-    engine.project_psi();
+    const bool redeposited = engine.project_psi();
     const std::complex<double> a2 = engine.project_amplitude(u_by_level[1], 1, 0);
-    const bool deterministic = (a1 == a2);
-    const bool ok = worst < 1e-3 && deterministic;
+    const bool deterministic = redeposited && a1 == a2;
+    const bool ok = deposited && finite && worst < 1e-3 && deterministic;
     std::printf(
-        "orbital-free projection <n|psi> (raw Vulkan): max rel = %.3e, "
-        "deterministic = %d  [%s]\n",
-        worst, deterministic ? 1 : 0, ok ? "PASS" : "FAIL");
+        "orbital-free projection <n|psi> (raw Vulkan): deposited %d, finite "
+        "%d, max rel = %.3e, deterministic = %d  [%s]\n",
+        deposited ? 1 : 0, finite ? 1 : 0, worst, deterministic ? 1 : 0,
+        ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -3483,12 +3487,12 @@ bool check_timestamp_profile(ses_vk::DeviceContext& ctx) {
 }
 
 // ---- failure-path contracts (fault-injection seam: ctx.fault) -------------
-// Each check arms one fault at a time (re-arming after each is consumed),
-// drives the public API and asserts (1) the
-// failure is reported honestly, (2) the state is exactly what the contract
-// promises, (3) the one-shot flag was consumed at the detection site. The
-// injected failure latches device_lost like a real one; take_latch() reports
-// and clears it (test-only) so the readback and the next check run clean.
+// Each fault_* check arms one fault at a time (re-arming after each is
+// consumed), drives the public API and asserts (1) the failure is reported
+// honestly, (2) the state is exactly what the contract promises, (3) the
+// one-shot flag was consumed. An injected failure latches device_lost where
+// a real one would (a refused begin does not); take_latch() reports and
+// clears it (test-only) so the readback and the next check run clean.
 
 struct FaultRig {
     ses::Grid3D g{ses::Grid1D{-4.0, 4.0, 8}, ses::Grid1D{-4.0, 4.0, 8},
@@ -3851,6 +3855,138 @@ bool check_fault_spin_measure(ses_vk::DeviceContext& ctx) {
     return pass;
 }
 
+// project_psi: a failed deposit reports false and leaves no amplitude to read
+// (NaN, never the previous deposit's): no index, a refused begin (no latch),
+// the project seam (waits through other one-shots for the deposit's begin),
+// a failed submit (latched). The next deposit reads the same amplitude again.
+bool check_fault_project_psi(ses_vk::DeviceContext& ctx) {
+    const char* name = "fault project_psi";
+    FaultRig rig;
+    ses_vk::Engine e;
+    if (!rig.boot(ctx, e, name, false)) {
+        return false;
+    }
+    const ses::RadialGrid rg{8.0, 200};
+    std::vector<double> u(static_cast<std::size_t>(rg.n));
+    for (int i = 0; i < rg.n; ++i) {
+        const double r = rg.r(i);
+        u[static_cast<std::size_t>(i)] = r * std::exp(-r);
+    }
+    const auto unread = [&e, &u] {
+        const std::complex<double> a = e.project_amplitude(u, 0, 0);
+        return std::isnan(a.real()) && std::isnan(a.imag());
+    };
+    const bool no_index = !e.project_psi() && unread();
+    const ses::RadialBinIndex idx = ses::build_radial_bin_index(rig.g, rg);
+    if (!e.set_projection_index(idx.sorted_cell, idx.bin_off, rg.n, rg.h(),
+                                1)) {
+        std::printf("%s: set_projection_index FAIL\n", name);
+        e.destroy();
+        return false;
+    }
+    const bool first = e.project_psi();
+    const std::complex<double> a0 = e.project_amplitude(u, 0, 0);
+    const bool read = first && std::isfinite(a0.real()) &&
+                      std::isfinite(a0.imag()) && std::abs(a0) > 0.0;
+
+    ctx.fault.begin = true;
+    const bool begin_refused = !e.project_psi();
+    const bool begin_consumed = !ctx.fault.begin;
+    ctx.fault.begin = false;
+    const bool begin_latched = take_latch(ctx);
+    const bool begin_unread = unread();
+
+    ctx.fault.project = true;
+    const ses_vk::Engine::NormPeak np = e.norm_and_peak();
+    const bool seam_waited = np.ok && ctx.fault.project && !ctx.fault.begin;
+    const bool seam_refused = !e.project_psi();
+    const bool seam_consumed = !ctx.fault.project && !ctx.fault.begin;
+    ctx.fault.project = false;
+    ctx.fault.begin = false;
+    const bool seam_latched = take_latch(ctx);
+    const bool seam_unread = unread();
+
+    ctx.fault.submit_fail_after = 0;
+    const bool submit_refused = !e.project_psi();
+    const bool submit_consumed = ctx.fault.submit_fail_after < 0;
+    ctx.fault.submit_fail_after = -1;
+    const bool submit_latched = take_latch(ctx);
+    const bool submit_unread = unread();
+
+    const bool again = e.project_psi();
+    const std::complex<double> a1 = e.project_amplitude(u, 0, 0);
+    e.destroy();
+    const bool same = again && a1 == a0;
+    const bool pass = no_index && read && begin_refused && begin_consumed &&
+                      !begin_latched && begin_unread && seam_waited &&
+                      seam_refused && seam_consumed && !seam_latched &&
+                      seam_unread && submit_refused && submit_consumed &&
+                      submit_latched && submit_unread && same;
+    std::printf("%s (raw Vulkan): no index refused+unread %d; read %d; begin "
+                "refused %d consumed %d latched %d unread %d; seam waited %d "
+                "refused %d consumed %d latched %d unread %d; submit refused "
+                "%d consumed %d latched %d unread %d; next deposit same %d  "
+                "[%s]\n",
+                name, no_index, read, begin_refused, begin_consumed,
+                begin_latched, begin_unread, seam_waited, seam_refused,
+                seam_consumed, seam_latched, seam_unread, submit_refused,
+                submit_consumed, submit_latched, submit_unread, same,
+                pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// project_psi: a deposit is read only under the index it was made on and only
+// while the engine lives -- a new index and destroy() each leave every
+// amplitude NaN until the next deposit.
+bool check_project_psi_invalidate(ses_vk::DeviceContext& ctx) {
+    const char* name = "project_psi invalidate";
+    FaultRig rig;
+    ses_vk::Engine e;
+    if (!rig.boot(ctx, e, name, false)) {
+        return false;
+    }
+    const ses::RadialGrid rg{8.0, 200};
+    std::vector<double> u(static_cast<std::size_t>(rg.n));
+    for (int i = 0; i < rg.n; ++i) {
+        const double r = rg.r(i);
+        u[static_cast<std::size_t>(i)] = r * std::exp(-r);
+    }
+    const auto unread = [&e, &u] {
+        const std::complex<double> a = e.project_amplitude(u, 0, 0);
+        return std::isnan(a.real()) && std::isnan(a.imag());
+    };
+    const ses::RadialBinIndex idx = ses::build_radial_bin_index(rig.g, rg);
+    const auto index = [&e, &idx, &rg] {
+        return e.set_projection_index(idx.sorted_cell, idx.bin_off, rg.n,
+                                      rg.h(), 1);
+    };
+    if (!index()) {
+        std::printf("%s: set_projection_index FAIL\n", name);
+        e.destroy();
+        return false;
+    }
+    const bool first = e.project_psi();
+    const std::complex<double> a0 = e.project_amplitude(u, 0, 0);
+    const bool read = first && std::isfinite(a0.real()) &&
+                      std::isfinite(a0.imag()) && std::abs(a0) > 0.0;
+
+    const bool reindexed = index();
+    const bool reindex_unread = unread();
+    const bool again = e.project_psi();
+    const std::complex<double> a1 = e.project_amplitude(u, 0, 0);
+    const bool same = again && a1 == a0;
+
+    e.destroy();
+    const bool destroy_unread = unread();
+    const bool pass =
+        read && reindexed && reindex_unread && same && destroy_unread;
+    std::printf("%s (raw Vulkan): read %d; new index %d unread %d; next "
+                "deposit same %d; destroyed unread %d  [%s]\n",
+                name, read, reindexed, reindex_unread, same, destroy_unread,
+                pass ? "PASS" : "FAIL");
+    return pass;
+}
+
 // Lattice2DEngine::set_lattice: a wrong-size potential must be refused without
 // mutating the lattice -- the next steps equal an engine that never saw it.
 bool check_lattice2d_size_guard(ses_vk::DeviceContext& ctx) {
@@ -4188,7 +4324,8 @@ int main() {
         {"native_vkfft_perf", check_native_vkfft_perf},
 #endif
         {"timestamp_profile", check_timestamp_profile},
-        // Failure-path contracts LAST: each latches + clears device_lost.
+        // Failure-path contracts LAST: a latched device_lost is cleared
+        // before the next check.
         {"fault_relax_submit", check_fault_relax_submit},
         {"fault_vkfft_batch", check_fault_vkfft_batch},
         {"fault_async_begin", check_fault_async_begin},
@@ -4197,6 +4334,8 @@ int main() {
         {"fault_synth_submit", check_fault_synth_submit},
         {"fault_bridge_submit", check_fault_bridge_submit},
         {"fault_spin_measure", check_fault_spin_measure},
+        {"fault_project_psi", check_fault_project_psi},
+        {"project_psi_invalidate", check_project_psi_invalidate},
         {"lattice2d_size_guard", check_lattice2d_size_guard},
     };
 

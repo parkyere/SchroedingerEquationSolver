@@ -3,6 +3,7 @@ module;
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <numbers>
 #include <span>
@@ -200,6 +201,42 @@ inline Rgba composite_with_layers(std::span<const DepthSample> samples,
         ++next;
     }
     return out;
+}
+
+// Glass shell of a marker ball at a surface point (marker.frag mirror),
+// premultiplied; facing = |n . view| in [0, 1]. Rim alpha 0.56, centre 0.06
+// under a white glint; the ball's opacity scales all of it.
+inline Rgba glass_shell(double facing, Rgb color, double opacity) noexcept {
+    const double fres = std::pow(1.0 - facing, 3.0);
+    const double spec = std::pow(facing, 48.0);
+    const double alpha = 0.06 + 0.50 * fres;
+    const double tint = 0.35 + 0.65 * fres;
+    const double glint = 0.6 * spec;
+    const double halo = 0.25 * spec;
+    return {opacity * ((color.r * tint + 0.9 * glint) * alpha + halo),
+            opacity * ((color.g * tint + 0.9 * glint) * alpha + halo),
+            opacity * ((color.b * tint + 0.95 * glint) * alpha + halo),
+            opacity * alpha};
+}
+
+// Render-contract metric over two RGBA8 frames: pixels with a colour channel
+// more than `tol` apart (alpha ignored). -1: sizes differ or not whole RGBA8
+// pixels.
+inline int changed_pixels(std::span<const std::uint8_t> a,
+                          std::span<const std::uint8_t> b, int tol) noexcept {
+    if (a.size() != b.size() || a.size() % 4 != 0) {
+        return -1;
+    }
+    int changed = 0;
+    for (std::size_t p = 0; p < a.size(); p += 4) {
+        bool moved = false;
+        for (std::size_t c = 0; c < 3; ++c) {
+            const int d = static_cast<int>(a[p + c]) - static_cast<int>(b[p + c]);
+            moved = moved || d > tol || -d > tol;
+        }
+        changed += moved ? 1 : 0;
+    }
+    return changed;
 }
 
 // phase_color baked to a LUT at bin centers so the GPU samples verified colors, not a re-derived formula.

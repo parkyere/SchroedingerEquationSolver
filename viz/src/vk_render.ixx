@@ -50,6 +50,7 @@ struct Blob {
 struct RenderKernels {
     Blob mesh_vert;
     Blob mesh_frag;
+    Blob marker_vert;
     Blob marker_frag;
     Blob volume_vert;
     Blob volume_frag;
@@ -88,7 +89,8 @@ public:
     static constexpr int kMaxOverlayCurves = 64;
 
     // A marker ball (world space): glass-shell mesh in both views,
-    // plus the raymarched ball in Cloud (opacity 1 ends the ray march).
+    // plus the raymarched ball in Cloud (opacity 1 ends the ray march). The
+    // shell's alpha scales with the opacity; 0 = neither is drawn.
     struct Marker {
         float x = 0.0f;
         float y = 0.0f;
@@ -97,7 +99,7 @@ public:
         float r = 1.0f;
         float g = 1.0f;
         float b = 1.0f;
-        float opacity = 1.0f;  // raymarched ball only (uniform, not in the mesh)
+        float opacity = 1.0f;  // ball: uniform; shell: vertex attribute
     };
     // Mirrors volume.frag's marker_cr/marker_col[64]; the 48-adatom corral fits.
     static constexpr int kMaxMarkers = 64;
@@ -1194,9 +1196,16 @@ private:
             blobs.slice_vert, blobs.slice_frag, vol_pl_, nullptr, nullptr, 0,
             /*depth=*/false, VK_CULL_MODE_NONE, kBlendPremultiplied,
             VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+        const VkVertexInputBindingDescription marker_bind{
+            0, ses::kShellStride * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX};
+        const VkVertexInputAttributeDescription marker_attrs[3] = {
+            {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+            {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 3 * sizeof(float)},
+            {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 6 * sizeof(float)},
+        };
         marker_pipe_ = build_pipeline(
-            blobs.mesh_vert, blobs.marker_frag, mesh_pl_, &mesh_bind,
-            mesh_attrs, 3,
+            blobs.marker_vert, blobs.marker_frag, mesh_pl_, &marker_bind,
+            marker_attrs, 3,
             /*depth=*/true, VK_CULL_MODE_NONE, kBlendPremultiplied,
             VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, DepthWrite::Off);
         return mesh_pipe_ != VK_NULL_HANDLE && volume_pipe_ != VK_NULL_HANDLE &&
@@ -1768,16 +1777,16 @@ private:
     }
 
     // Glass-shell marker balls (both views): one combined triangle soup of
-    // UV-spheres (no pipeline change, just vertices). Rebuilt only when the
-    // geometry or colour of the list changes (opacity is a uniform): every
-    // frame while a rotor scene moves the nuclei, device-idle wait included
-    // (backlog C: instanced unit spheres).
+    // UV-spheres (ses::shell_soup). Rebuilt when a ball's geometry, colour
+    // or opacity changes: every frame while a rotor scene moves the nuclei
+    // or a dial is dragged, device-idle wait included (backlog C: instanced
+    // unit spheres).
     bool ensure_marker_vbuf(const FrameInput& in) {
         const int n = std::min(in.marker_count, kMaxMarkers);
         const auto same_mesh = [](const Marker& a, const Marker& b) {
             return a.x == b.x && a.y == b.y && a.z == b.z &&
                    a.radius == b.radius && a.r == b.r && a.g == b.g &&
-                   a.b == b.b;
+                   a.b == b.b && a.opacity == b.opacity;
         };
         bool same = n == marker_cached_count_;
         for (int m = 0; same && m < n; ++m) {
@@ -1796,17 +1805,19 @@ private:
         if (n == 0) {
             return true;
         }
-        std::vector<float> iv;
+        std::vector<ses::ShellBall> balls(static_cast<std::size_t>(n));
         for (int m = 0; m < n; ++m) {
             const Marker& mk = in.markers[m];
-            const ses::Mesh sphere = ses::sphere_mesh(
-                ses::Vec3d{mk.x, mk.y, mk.z}, mk.radius, 16, 24);
-            const float rgb[3] = {mk.r, mk.g, mk.b};
-            const std::vector<float> part =
-                interleave_mesh(sphere, rgb, nullptr);
-            iv.insert(iv.end(), part.begin(), part.end());
+            balls[static_cast<std::size_t>(m)] = {
+                ses::Vec3d{mk.x, mk.y, mk.z}, mk.radius, mk.r, mk.g, mk.b,
+                mk.opacity};
         }
-        marker_vertex_count_ = static_cast<int>(iv.size() / 9);
+        const std::vector<float> iv = ses::shell_soup(balls, 16, 24);
+        marker_vertex_count_ =
+            static_cast<int>(iv.size() / ses::kShellStride);
+        if (iv.empty()) {
+            return true;  // every ball at opacity 0
+        }
         return upload_device_vbuf(&marker_vbuf_, iv.data(),
                                   iv.size() * sizeof(float));
     }

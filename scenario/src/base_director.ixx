@@ -8,6 +8,8 @@ module;
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -219,7 +221,7 @@ public:
     // ---- generic controls ----
 
     void do_set_real_time() override {
-        stepping_ = BaseStepping::RealTime;
+        leave_relax();  // manual relax exit
         engine_.release_relax_tables();
     }
 
@@ -230,6 +232,7 @@ public:
         gpu_time_ = 0.0;
         pending_gpu_steps_ = 0;
         probe_phase_ = 0;
+        new_state();
         after_reset();
         stage_active_view();
     }
@@ -240,6 +243,7 @@ public:
         }
         std::uniform_real_distribution<double> uniform(0.0, 1.0);
         sim_.measure(uniform(rng_), kBaseMeasureSigma);
+        new_state();
         stepping_ = BaseStepping::RealTime;
         stage_active_view();
     }
@@ -330,6 +334,12 @@ public:
         return w;
     }
     long long photon_count() const override { return photon_count_; }
+    ProjectionAudit projection_audit() const override {
+        std::mt19937 next = rng_;  // a copy: rng_ does not move
+        return {measures_cancelled_, trials_skipped_, decay_tried_dt_,
+                decay_accum_dt_,     decay_held_dt_,  decay_dropped_dt_,
+                next(),              collapse_flushes_};
+    }
 
     // Photon streak overlays (count 0 until a scene spawns one).
     int overlay_curve_count() const override { return photon_streaks_.count; }
@@ -383,6 +393,8 @@ protected:
     virtual double absorber_width() const { return 0.0; }
     virtual void on_gpu_ready() {}
     virtual void after_reset() {}
+    // new_state(): the scene's own records of the replaced psi restart.
+    virtual void on_new_state() {}
     // leave_gpu_path(), right after the flags flipped: disarm whatever else
     // only runs on the device and, while device_alive, give back the states
     // the scene keeps resident there (gpu_ok_ is already false: a helper
@@ -534,7 +546,7 @@ protected:
         norm_display_ = 1.0;  // pinned by per-step renormalization
         // Auto-complete on the ITP energy plateau.
         if (relax_plateau_poll(stats.energy)) {
-            stepping_ = BaseStepping::RealTime;
+            leave_relax();
             engine_.release_relax_tables();
         }
     }
@@ -561,7 +573,8 @@ protected:
 
     // Subtract every tracked amplitude out of psi (continuum / untracked
     // verdict): a bound population must not survive it. No-op under the fp32
-    // noise floor.
+    // noise floor (renormalizing that residual would fabricate a cloud).
+    // PRECONDITION: project_psi() succeeded on the CURRENT psi.
     void project_manifold_out(AtomModel& atom) {
         std::vector<std::complex<double>> amp(
             static_cast<std::size_t>(atom.n_states()));
@@ -594,10 +607,14 @@ protected:
     }
 
     // Born-sample an energy eigenstate from the projected populations and
-    // collapse onto it; -1 = outside the tracked manifold (projected OUT).
-    // Caller flushes / labels / tallies.
-    int measure_energy_collapse(AtomModel& atom) {
-        engine_.project_psi();
+    // collapse onto it; -1 = outside the tracked manifold (projected OUT),
+    // nullopt = the projection failed: no draw, psi untouched. An outcome is
+    // a new state, evolved in real time; the caller labels it (and flushes
+    // n >= 0), or calls cancel_measurement() on nullopt.
+    std::optional<int> measure_energy_collapse(AtomModel& atom) {
+        if (!engine_.project_psi()) {
+            return std::nullopt;
+        }
         std::vector<double> pop(static_cast<std::size_t>(atom.n_states()));
         for (int s = 0; s < atom.n_states(); ++s) {
             pop[static_cast<std::size_t>(s)] =
@@ -610,14 +627,65 @@ protected:
         } else {
             project_manifold_out(atom);
         }
+        new_state();
+        stepping_ = BaseStepping::RealTime;
         return n;
+    }
+
+    // A measurement whose projection failed is not made: no outcome, no
+    // draw, psi and the controls untouched; its label says so (the service
+    // that ran it marks the title).
+    void cancel_measurement() {
+        ++measures_cancelled_;
+        last_measure_ = "cancelled (projection failed)";
+        std::fprintf(stderr, "%s: state projection failed -- measurement "
+                             "cancelled\n",
+                     scene_name());
+    }
+
+    // A title tick whose projection failed runs no decay trial; its interval
+    // is held for the next trial. That one draw has the odds of the draws it
+    // replaces unless the rate-weighted populations would have moved between
+    // them: either way under e.g. a drive, a static field or the absorber;
+    // O((gamma T)^2) high under no-jump damping on a state mixing decay rates
+    // (T the span drawn). A new state or a re-arm drops the hold.
+    void skip_decay_trial() {
+        ++trials_skipped_;
+        decay_held_dt_ = decay_accum_dt_;
+        std::fprintf(stderr, "%s: state projection failed -- decay trial "
+                             "skipped, %.3f au pending\n",
+                     scene_name(), decay_accum_dt_);
+    }
+
+    // A new psi (prepared, measured, reset, relaxed, jumped): the held
+    // interval was the replaced psi's, so no trial consumes it; the scene's
+    // own records restart (on_new_state).
+    void new_state() {
+        decay_accum_dt_ -= decay_held_dt_;
+        decay_dropped_dt_ += decay_held_dt_;
+        decay_held_dt_ = 0.0;
+        on_new_state();
+    }
+
+    // Imaginary time ends: the relaxed psi is a new state. No-op in real time.
+    void leave_relax() {
+        if (stepping_ != BaseStepping::RealTime) {
+            new_state();
+            stepping_ = BaseStepping::RealTime;
+        }
+    }
+
+    // Decay (re)armed: nothing accrued before counts.
+    void restart_decay_clock() {
+        decay_dropped_dt_ += decay_accum_dt_;
+        decay_accum_dt_ = 0.0;
+        decay_held_dt_ = 0.0;
     }
 
     // ---- collective decay (hydrogen + trap share ONE trial pipeline) ----
 
     // Scene hooks around run_collective_decay_trial / flush_collapse_error.
     virtual void on_decay_jump(const ses::IntervalJump&) {}  // label/tally/log
-    virtual void before_collapse_flush() {}
     virtual bool collapse_flush_allowed() const { return true; }
     virtual int ground_flush_index() const { return 0; }
     virtual void after_collapse_flush(int /*target*/, double /*energy*/) {}
@@ -631,6 +699,7 @@ protected:
         if (!collapse_flush_allowed() || !ensure_relax_tables()) {
             return;
         }
+        ++collapse_flushes_;
         const ses_vk::Engine::RelaxStats stats = engine_.relax_step(
             target == ground_flush_index() ? kBaseFlushStepsGround
                                            : kBaseFlushSteps);
@@ -649,7 +718,8 @@ protected:
     // project tracked amplitudes -> ses::group_by_gap ->
     // ses::collective_decay_interval -> rebuild psi (superpose; collapse_onto
     // guard fallback) -> flush -> flash -> one streak + on_decay_jump per
-    // arrival. PRECONDITION: project_psi() ran on the CURRENT psi.
+    // arrival. PRECONDITION: project_psi() succeeded on the CURRENT psi (a
+    // failed one: skip_decay_trial instead).
     // first_state: projection loop start (hydrogen skips the stable ground).
     // pop_out (n_states doubles, optional): |amp|^2 tap for the MCWF no-jump
     // branch. RNG CONTRACT: every draw goes through ONE uniform dist fed to
@@ -672,6 +742,8 @@ protected:
         std::uniform_real_distribution<double> uniform(0.0, 1.0);
         const double trial_dt = decay_accum_dt_;
         decay_accum_dt_ = 0.0;
+        decay_held_dt_ = 0.0;
+        decay_tried_dt_ += trial_dt;
         const ses::IntervalResult res = ses::collective_decay_interval(
             groups, std::move(amps), trial_dt, [&] { return uniform(rng_); });
         if (res.jumps.empty()) {
@@ -690,7 +762,7 @@ protected:
         if (!superpose_into_psi(atom, states, cs) && dom >= 0) {
             atom.collapse_onto(engine_, dom);  // guard fallback
         }
-        before_collapse_flush();
+        new_state();
         flush_collapse_error(dom >= 0 ? dom : ground_flush_index());
         flash_ticks_ = kBaseFlashTicks;
         for (const ses::IntervalJump& j : res.jumps) {
@@ -793,6 +865,16 @@ protected:
         sim_.set_psi(field_from_readback());
         cpu_is_truth_ = true;
         return true;
+    }
+
+    // f(psi) on the CPU truth; NaN when the readback failed, never a value
+    // off the stale copy.
+    template <typename F>
+    double probe_psi(F f) {
+        if (!ensure_cpu_current()) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        return f(sim_.psi());
     }
 
     // Push sim_'s potential to the engine (the mean force reads the same
@@ -967,7 +1049,13 @@ protected:
 
     // Shared decay/flash/measure scene state (hydrogen + trap).
     bool decay_on_ = false;
-    double decay_accum_dt_ = 0.0;  // sim time since the last decay trial
+    double decay_accum_dt_ = 0.0;  // pending: not yet tried or dropped
+    double decay_held_dt_ = 0.0;   // part of pending a skipped trial left
+    double decay_tried_dt_ = 0.0;  // sim time consumed by decay trials
+    double decay_dropped_dt_ = 0.0;  // accrued, no trial will consume it
+    long long measures_cancelled_ = 0;
+    long long trials_skipped_ = 0;
+    long long collapse_flushes_ = 0;  // flush_collapse_error runs past its gate
     int flash_ticks_ = 0;
     long long photon_count_ = 0;
     int excite_cycle_ = 0;  // excite-key cycle position

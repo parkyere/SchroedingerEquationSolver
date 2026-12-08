@@ -669,10 +669,11 @@ private:
     bool caps_failure_reported_ = false;
 };
 
-// --dump-frame: SceneRenderer image (RGBA8, SHADER_READ_ONLY_OPTIMAL) -> host BMP.
-inline bool dump_scene_bmp(ses_vk::DeviceContext& ctx, VkImage img,
-                           std::uint32_t w, std::uint32_t h,
-                           const char* path) {
+// SceneRenderer image (RGBA8, SHADER_READ_ONLY_OPTIMAL) -> host RGBA8, top
+// row first.
+inline bool read_scene_rgba(ses_vk::DeviceContext& ctx, VkImage img,
+                            std::uint32_t w, std::uint32_t h,
+                            std::vector<std::uint8_t>* out) {
     if (img == VK_NULL_HANDLE || w == 0 || h == 0) {
         return false;
     }
@@ -710,6 +711,20 @@ inline bool dump_scene_bmp(ses_vk::DeviceContext& ctx, VkImage img,
             return false;
         }
     }
+    const std::uint8_t* px = static_cast<const std::uint8_t*>(host.mapped);
+    out->assign(px, px + bytes);
+    ctx.destroy_buffer(&host);
+    return true;
+}
+
+// --dump-frame: the scene image -> host BMP.
+inline bool dump_scene_bmp(ses_vk::DeviceContext& ctx, VkImage img,
+                           std::uint32_t w, std::uint32_t h,
+                           const char* path) {
+    std::vector<std::uint8_t> rgba;
+    if (!read_scene_rgba(ctx, img, w, h, &rgba)) {
+        return false;
+    }
 
     // Hand-rolled BMP: BITMAPFILEHEADER(14) + BITMAPINFOHEADER(40), 24bpp
     // BGR rows padded to 4 bytes, bottom-up. Debug-only dump path.
@@ -732,7 +747,6 @@ inline bool dump_scene_bmp(ses_vk::DeviceContext& ctx, VkImage img,
 #pragma warning(pop)
 #endif
     if (f == nullptr) {
-        ctx.destroy_buffer(&host);
         return false;
     }
     const std::uint32_t row = (w * 3 + 3) & ~3u;
@@ -754,7 +768,7 @@ inline bool dump_scene_bmp(ses_vk::DeviceContext& ctx, VkImage img,
     hdr[kBmpOffBpp] = 24;
     put32(kBmpOffDataSize, data_size);
     bool wrote = std::fwrite(hdr, 1, kBmpHeaderSize, f) == kBmpHeaderSize;
-    const unsigned char* px = static_cast<const unsigned char*>(host.mapped);
+    const unsigned char* px = rgba.data();
     std::vector<unsigned char> line(row, 0);
     for (std::uint32_t y = 0; y < h; ++y) {
         const unsigned char* src = px + std::size_t(h - 1 - y) * w * 4;
@@ -767,7 +781,6 @@ inline bool dump_scene_bmp(ses_vk::DeviceContext& ctx, VkImage img,
     }
     // A short write (ENOSPC, EIO) must not let the dump arcs report PASS.
     wrote = (std::fclose(f) == 0) && wrote;
-    ctx.destroy_buffer(&host);
     return wrote;
 }
 

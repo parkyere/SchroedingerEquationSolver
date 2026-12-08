@@ -9,8 +9,10 @@ module;
 #include <cstdint>
 #include <cstdio>
 #include <iterator>
+#include <limits>
 #include <numbers>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -212,18 +214,24 @@ public:
             // continuum (n=-1).
             if (pending_energy_measure_) {
                 pending_energy_measure_ = false;
-                const int n = measure_energy_collapse(atom_);
-                last_measured_index_ = n;  // >=0 eigenstate, -1 outside manifold
-                reset_ionized_tally();  // bound verdict or projected out: fresh
-                if (n >= 0) {
-                    flush_collapse_error(n);
-                    write_display_texture();
-                    last_measure_ = strf(
-                        "{} (E {:.3f} eV)",
-                        kStateSpec[static_cast<std::size_t>(n)].name,
-                        atom_.state_energy(n) * kHaToEv);
+                if (const std::optional<int> got =
+                        measure_energy_collapse(atom_)) {
+                    // Before the flush: it runs only with the drive off.
+                    laser_pol_ = LaserPol::Off;
+                    const int n = *got;
+                    last_measured_index_ = n;  // >=0 eigenstate, -1 outside manifold
+                    if (n >= 0) {
+                        flush_collapse_error(n);
+                        write_display_texture();
+                        last_measure_ = strf(
+                            "{} (E {:.3f} eV)",
+                            kStateSpec[static_cast<std::size_t>(n)].name,
+                            atom_.state_energy(n) * kHaToEv);
+                    } else {
+                        last_measure_ = "outside tracked manifold";
+                    }
                 } else {
-                    last_measure_ = "outside tracked manifold";
+                    cancel_measurement();
                 }
                 title_dirty_ = true;
             }
@@ -250,10 +258,7 @@ public:
     // ---- controls (the shell's key/toolbar entry points) ----
 
     void do_set_real_time() override {
-        if (stepping_ != BaseStepping::RealTime) {
-            reset_ionized_tally();  // manual relax exit = fresh preparation
-        }
-        stepping_ = BaseStepping::RealTime;
+        leave_relax();  // manual relax exit = fresh preparation
         drop_relax_tables();
     }
 
@@ -317,7 +322,7 @@ public:
         fields_.b = 0.0;
         const bool on_gpu = gpu_ok_;
         upload_field_tables();    // restore the base half-potential
-        reset_ionized_tally();
+        new_state();
         gpu_time_ = 0.0;
         pending_gpu_steps_ = 0;
         if (on_gpu && !gpu_ok_) {
@@ -343,20 +348,19 @@ public:
         }
         std::uniform_real_distribution<double> uniform(0.0, 1.0);
         sim_.measure(uniform(rng_), kBaseMeasureSigma);
-        reset_ionized_tally();  // the electron was FOUND: nothing escaped
+        new_state();  // the electron was FOUND: nothing escaped
         stepping_ = BaseStepping::RealTime;
         stage_active_view();
     }
 
     // Projective ENERGY measurement (Key E): deferred to run_frame's compute
-    // half. Needs the manifold.
+    // half. Needs the manifold. The outcome, not the request, ends the drive
+    // and any relax.
     void measure_energy_now() override {
         if (solving() || !use_gpu_path() || !manifold_ready()) {
             return;
         }
         pending_energy_measure_ = true;
-        stepping_ = BaseStepping::RealTime;  // observe, then let H evolve it
-        laser_pol_ = LaserPol::Off;
     }
 
     // Partial projective measurements: sample ONE quantum number, project onto
@@ -425,8 +429,9 @@ public:
             return;
         }
         if (!decay_on_) {
-            // Without the projection index every trial reads zero populations:
-            // arming would show "decay ON" that can never fire (init-time policy).
+            // Trials read the project_psi deposit, which needs the projection
+            // index: without it, arming would show "decay ON" that can never
+            // fire (init-time policy).
             if (!proj_ready_) {
                 std::fprintf(stderr,
                              "toggle_decay: projection tables missing -- "
@@ -437,7 +442,7 @@ public:
             if (!atom_.prepare_manifold_cache(engine_, kBaseGammaDisplay)) {
                 return;
             }
-            decay_accum_dt_ = 0.0;  // no hazard accrues while decay is off
+            restart_decay_clock();
         }
         decay_on_ = !decay_on_;
         // Flush residency ends with decay (never mid-relax: tables in use).
@@ -460,7 +465,7 @@ public:
                                std::size(kCycle)];
         ++excite_cycle_;
         atom_.collapse_onto(engine_, idx);
-        reset_ionized_tally();
+        new_state();
         cpu_is_truth_ = false;  // the GPU state is ahead now
         stepping_ = BaseStepping::RealTime;
     }
@@ -477,7 +482,7 @@ public:
                 kepler_coefficients(kKeplerNBar, kKeplerSigmaN))) {
             return;
         }
-        reset_ionized_tally();
+        new_state();
         stepping_ = BaseStepping::RealTime;
         write_display_texture();
         volume_dirty_ = false;
@@ -522,7 +527,7 @@ public:
                 }
             }
             laser_pol_ = LaserPol::Z;
-            stepping_ = BaseStepping::RealTime;  // the drive lives in real time
+            leave_relax();  // the drive lives in real time
         } else if (laser_pol_ == LaserPol::Z) {
             laser_pol_ = LaserPol::X;
         } else {
@@ -553,7 +558,7 @@ public:
         fields_.e0 = e0;
         upload_field_tables();  // fold E*x_axis into the half-potential (with diamag if B on)
         if (fields_.e_active() && !solving()) {
-            stepping_ = BaseStepping::RealTime;  // let the field actually act
+            leave_relax();  // let the field actually act
         }
     }
     double efield_e0() const override { return fields_.e0; }
@@ -570,7 +575,7 @@ public:
         }
         upload_field_tables();
         if (fields_.b_active() && !solving()) {
-            stepping_ = BaseStepping::RealTime;
+            leave_relax();
         }
     }
 
@@ -646,20 +651,25 @@ public:
     // <z> of the current cloud (bridges GPU->CPU first); the Stark polarization
     // hook.
     double mean_z() override {
-        ensure_cpu_current();
-        return ses::mean_position(sim_.psi()).z;
+        return probe_psi([](const ses::Field3D& psi) {
+            return ses::mean_position(psi).z;
+        });
     }
     // Kepler-orbit readout: <x>,<y> off the same bridged field (the
     // ensure_cpu_current dirty flag coalesces back-to-back polls into one bridge).
     double mean_x() override {
-        ensure_cpu_current();
-        return ses::mean_position(sim_.psi()).x;
+        return probe_psi([](const ses::Field3D& psi) {
+            return ses::mean_position(psi).x;
+        });
     }
     double mean_y() override {
-        ensure_cpu_current();
-        return ses::mean_position(sim_.psi()).y;
+        return probe_psi([](const ses::Field3D& psi) {
+            return ses::mean_position(psi).y;
+        });
     }
     double peak_excited_population() const override { return rabi_peak_; }
+    double laser_ground_population() const override { return pop_ground_; }
+    double laser_excited_population() const override { return pop_excited_; }
 
     // Magnetic Larmor hooks: prepare an eigenstate, probe another's population
     // -- proves the field evolves psi, not just the display.
@@ -668,7 +678,7 @@ public:
             return;
         }
         atom_.collapse_onto(engine_, idx);
-        reset_ionized_tally();
+        new_state();
         cpu_is_truth_ = false;
         stepping_ = BaseStepping::RealTime;
     }
@@ -676,7 +686,9 @@ public:
         if (!manifold_ready() || idx < 0 || idx >= kNumStates) {
             return 0.0;
         }
-        engine_.project_psi();
+        if (!engine_.project_psi()) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
         return atom_.project_population(engine_, idx);
     }
     // Selftest hook: psi = (|a>+|b>)/sqrt(2) -- the intra-shell coherence the
@@ -692,7 +704,7 @@ public:
         if (!superpose_into_psi(atom_, states, c)) {
             return;
         }
-        reset_ionized_tally();
+        new_state();
         stepping_ = BaseStepping::RealTime;
     }
 
@@ -791,9 +803,9 @@ private:
                                          : ses::Vec3d{0.0, 0.0, 1.0};
     }
 
-    // A collapse / fresh preparation resolves the absorbed-flux record: the
-    // electron was found bound, so the tally restarts from norm 1.
-    void reset_ionized_tally() {
+    // A new psi resolves the absorbed-flux record: the tally restarts from
+    // norm 1.
+    void on_new_state() override {
         bound_survival_ = 1.0;
         norm_baseline_ = 1.0;
     }
@@ -803,19 +815,20 @@ private:
             return;
         }
         pending_partial_ = b;
-        stepping_ = BaseStepping::RealTime;  // observe, then let H evolve it
-        laser_pol_ = LaserPol::Off;
     }
 
-    // Continuum verdict: subtract every tracked component (psi <- (1-P)psi,
-    // renormalized) -- unless the residual is fp32 noise (renormalizing would
-    // fabricate a cloud). Precondition: project_psi() ran on the CURRENT psi.
     // Partial projective measurement: Born-sample ONE quantum number (n, l, or
     // signed m via the real-pair L_z recombination) and rebuild psi from the
     // kept amplitudes. The 1-sum deficit samples the continuum verdict
-    // (project_manifold_out).
+    // (project_manifold_out). A failed projection cancels it; a made one
+    // ends the drive and any relax.
     void run_partial_measure(PartialBasis basis) {
-        engine_.project_psi();
+        if (!engine_.project_psi()) {
+            cancel_measurement();
+            return;
+        }
+        leave_relax();  // observe, then let H evolve it
+        laser_pol_ = LaserPol::Off;
         std::array<std::complex<double>, kNumStates> amp{};
         for (int s = 0; s < kNumStates; ++s) {
             amp[static_cast<std::size_t>(s)] =
@@ -859,7 +872,7 @@ private:
         if (key < 0) {
             // Fell into the deficit: continuum / untracked.
             project_manifold_out(atom_);
-            reset_ionized_tally();
+            new_state();
             last_partial_outcome_ = -1;
             last_measure_ = "outside tracked manifold";
             return;
@@ -942,7 +955,7 @@ private:
         if (!superpose_manifold(keep)) {
             return;  // empty subspace cannot be sampled (prob > 0 gate)
         }
-        reset_ionized_tally();
+        new_state();
         write_display_texture();
     }
 
@@ -1112,12 +1125,12 @@ private:
             engine_.wait_async();
         }
         // Orbital-free populations: ONE deposit on the post-step psi, shared by
-        // the decay and laser readouts this tick.
-        if (gpu_title_due_ && proj_ready_ &&
+        // the decay and laser readouts this tick; a failed one feeds neither.
+        const bool projected =
+            gpu_title_due_ && proj_ready_ &&
             ((decay_on_ && !atom_.channels().empty()) ||
-             laser_pol_ != LaserPol::Off)) {
+             laser_pol_ != LaserPol::Off) &&
             engine_.project_psi();
-        }
 
         // Frequency-resolved collective trials on the TITLE cadence (base
         // run_collective_decay_trial): each photon's frequency GROUP is the
@@ -1129,27 +1142,38 @@ private:
             decay_accum_dt_ += pending_gpu_steps_ * sim_.dt();
             if (gpu_title_due_) {
                 assert(proj_ready_);  // trials read the project_psi deposit
-                std::array<double, kNumStates> pop{};
-                const DecayTrialResult r =
-                    run_collective_decay_trial(atom_, 1, pop.data());
-                if (!r.jumped && mcwf_damping_ &&
-                    laser_pol_ == LaserPol::Off) {
-                    // No photon this interval: MCWF no-jump evolution (H_eff).
-                    // Skipped after a jump (projected amplitudes stale
-                    // post-collapse) and while the laser drives
-                    // (display-accelerated gammas would swamp the coherent flop).
-                    apply_mcwf_damping(pop, r.trial_dt);
+                if (!projected) {
+                    skip_decay_trial();
+                } else {
+                    std::array<double, kNumStates> pop{};
+                    const DecayTrialResult r =
+                        run_collective_decay_trial(atom_, 1, pop.data());
+                    if (!r.jumped && mcwf_damping_ &&
+                        laser_pol_ == LaserPol::Off) {
+                        // No photon this interval: MCWF no-jump evolution
+                        // (H_eff). Skipped after a jump (projected amplitudes
+                        // stale post-collapse) and while the laser drives
+                        // (display-accelerated gammas would swamp the
+                        // coherent flop).
+                        apply_mcwf_damping(pop, r.trial_dt);
+                    }
                 }
             }
         }
 
         // Title-cadence populations (and the Rabi peak the selftest asserts
-        // on): two 2 KB reductions every ~10 ticks.
+        // on), read off that deposit. A tick without a deposit reads NaN
+        // (unknown); the peak keeps its value.
         if (laser_pol_ != LaserPol::Off && gpu_title_due_ &&
             manifold_ready()) {
-            pop_excited_ = atom_.project_population(engine_, kP2Z);
-            pop_ground_ = atom_.project_population(engine_, kS1);
-            rabi_peak_ = std::max(rabi_peak_, pop_excited_);
+            if (projected) {
+                pop_excited_ = atom_.project_population(engine_, kP2Z);
+                pop_ground_ = atom_.project_population(engine_, kS1);
+                rabi_peak_ = std::max(rabi_peak_, pop_excited_);
+            } else {
+                pop_excited_ = std::numeric_limits<double>::quiet_NaN();
+                pop_ground_ = pop_excited_;
+            }
         }
     }
 
@@ -1194,12 +1218,11 @@ private:
         // Auto-complete: when the ITP energy plateaus (base poll), return to
         // real time so the lifetimes act.
         if (relax_plateau_poll(stats.energy)) {
-            stepping_ = BaseStepping::RealTime;
             std::fprintf(stderr,
                          "relax: auto-complete -> real time (E=%.6f Ha, "
                          "t=%.1f au)\n",
                          stats.energy, sim_.time() + gpu_time_);
-            reset_ionized_tally();  // fresh preparation
+            leave_relax();  // fresh preparation
             free_deflation_buffers();
             drop_relax_tables();
         }
@@ -1428,7 +1451,7 @@ private:
             cpu_is_truth_ = true;  // fallback: resume the CPU packet
             return;
         }
-        reset_ionized_tally();  // fresh preparation
+        new_state();  // fresh preparation
         write_display_texture();
         volume_dirty_ = false;
     }
@@ -1455,10 +1478,6 @@ private:
         if (target == kS1 && energy < kCooled1sMaxE) {
             relax_energy_display_ = energy;
         }
-    }
-    void before_collapse_flush() override {
-        reset_ionized_tally();  // BEFORE the flush: its renorm must not read
-                                // as ionization
     }
     void on_decay_jump(const ses::IntervalJump& j) override {
         // Spectrometer record: the photon carried exactly the group's line

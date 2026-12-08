@@ -3,14 +3,18 @@ module;
 #include <cstddef>
 #include <cstdint>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 export module ses.scenario.selftest_arcs;
 export import ses.scenario.manifold_spec;
 import ses.scenario;  // Rung / LaserAxis / kTimeScaleMax
 import ses.scenario.kepler_seed;
+import ses.volume;  // changed_pixels
 
 
 // Templated on ShellT so the shell class stays private to main.cpp. Arcs
@@ -28,7 +32,7 @@ export namespace ses_shell {
 struct ArcSpec {
     const char* flag;   // long option name, no leading "--"
     const char* scene;  // forced boot scene, nullptr = default policy
-    bool render;        // offscreen frame-dump arc (vs headless physics arc)
+    bool render;        // needs offscreen frames (vs headless physics arc)
 };
 inline constexpr ArcSpec kArcSpecs[] = {
     {"dump-frame", nullptr, true},
@@ -41,6 +45,8 @@ inline constexpr ArcSpec kArcSpecs[] = {
     {"selftest-anderson", "anderson1d", false},
     {"selftest-benzene", "benzene", false},
     {"selftest-benzene-ring", "benzene", false},
+    {"selftest-benzene-pi", "benzene", false},
+    {"selftest-benzene-shell", "benzene", true},
     {"selftest-billiard", "billiard2d", false},
     {"selftest-bouncer", "bouncer1d", false},
     {"selftest-bloch", "bloch1d", false},
@@ -63,6 +69,8 @@ inline constexpr ArcSpec kArcSpecs[] = {
     {"selftest-manifold", nullptr, false},
     {"selftest-morse1d", "morse1d", false},
     {"selftest-partial", nullptr, false},
+    {"selftest-probe-fault", "h2plus", false},
+    {"selftest-project-fault", nullptr, false},
     {"selftest-pt1d", "ptwell1d", false},
     {"selftest-qdot", "qdot2d", false},
     {"selftest-qpc2d", "qpc2d", false},
@@ -481,6 +489,1702 @@ void benzene_ring_leg(ShellT* shell, const char* name) {
             benzene_pair_leg(shell, name);
         });
     });
+}
+
+// ---- --selftest-benzene-shell ----------------------------------------------
+
+// Paused Surface view: the glass shells are the only marker pixels. One dial
+// value per step, the frame rendered after it is grabbed.
+constexpr double kShellDial[] = {1.0, 1.0, 0.5, 0.0, 0.0};
+constexpr int kShellSteps = 5;
+constexpr int kShellTol = 12;     // channel steps, above the frame dither
+constexpr int kShellStill = 60;   // pixels two frames of one dial may differ in
+// Pixels the 12 shells must change between dial 1 and 0 (282 at the default
+// camera).
+constexpr int kShellSeen = 150;
+
+using ShellFrames = std::vector<std::vector<std::uint8_t>>;
+
+template <typename ShellT>
+void benzene_shell_verdict(ShellT* shell, const char* name,
+                           const ShellFrames& f) {
+    const int still_full = ses::changed_pixels(f[0], f[1], kShellTol);
+    const int full_none = ses::changed_pixels(f[1], f[3], kShellTol);
+    const int half_none = ses::changed_pixels(f[2], f[3], kShellTol);
+    const int full_half = ses::changed_pixels(f[1], f[2], kShellTol);
+    const int still_none = ses::changed_pixels(f[3], f[4], kShellTol);
+    const bool still = still_full >= 0 && still_full <= kShellStill &&
+                       still_none >= 0 && still_none <= kShellStill;
+    const bool fades = full_none >= kShellSeen && half_none > kShellStill &&
+                       full_half > kShellStill;
+    const bool floor = shell->ml()->marker_opacity() == 0.0;
+    const bool pass = still && fades && floor;
+    std::fprintf(stderr,
+                 "%s: pixels changed, dial 1 vs 1: %d, 0 vs 0: %d (still %s); "
+                 "1 vs 0: %d, 0.5 vs 0: %d, 1 vs 0.5: %d (shell fades %s); "
+                 "dial floor %.2f  [%s]\n",
+                 name, still_full, still_none, still ? "yes" : "NO", full_none,
+                 half_none, full_half, fades ? "yes" : "NO",
+                 shell->ml()->marker_opacity(), pass ? "PASS" : "FAIL");
+    shell->request_exit(pass ? 0 : 1);
+}
+
+template <typename ShellT>
+void benzene_shell_step(ShellT* shell, const char* name, int i,
+                        std::shared_ptr<ShellFrames> frames) {
+    if (i == kShellSteps) {
+        benzene_shell_verdict(shell, name, *frames);
+        return;
+    }
+    shell->ml()->set_marker_opacity(kShellDial[i]);
+    shell->sched().after(400, [shell, name, i, frames] {
+        shell->sched().after(200, [shell, name, i, frames] {
+            std::vector<std::uint8_t> rgba;
+            if (!shell->grab_frame(&rgba)) {
+                std::fprintf(stderr, "%s: frame %d not read back  [FAIL]\n",
+                             name, i);
+                shell->request_exit(1);
+                return;
+            }
+            frames->push_back(std::move(rgba));
+            benzene_shell_step(shell, name, i + 1, frames);
+        });
+    });
+}
+
+// ---- --selftest-benzene-pi -------------------------------------------------
+
+constexpr int kBenzenePi = 12;  // first z-odd (pi) rung
+constexpr int kBenzenePiRungs = 3;  // a2u and the e1g pair
+
+// Mirror sector of psi, one sign per axis; 0 = that mirror mixes it.
+template <typename ShellT>
+std::array<int, 3> benzene_sector(ShellT* shell) {
+    std::array<int, 3> s{};
+    for (int axis = 0; axis < 3; ++axis) {
+        const double p = shell->ml()->mirror_parity(axis);
+        s[static_cast<std::size_t>(axis)] = p > 0.99 ? 1 : (p < -0.99 ? -1 : 0);
+    }
+    return s;
+}
+
+// pi 1..3 after the chain: named, converged, ascending, off the core band,
+// and in the D2h sectors of a2u (+,+,-) and of the e1g pair, one member in
+// (-,+,-) and one in (+,-,-). E / D walk the pi chain; pi 1 holds under
+// real time.
+template <typename ShellT>
+void benzene_pi_leg(ShellT* shell, const char* name) {
+    auto* m = shell->ml();
+    bool named = true;
+    bool conv = true;
+    bool ordered = true;
+    bool window = true;
+    bool on_screen = true;  // the sectors were read off that rung
+    std::array<std::array<int, 3>, kBenzenePiRungs> sec{};
+    std::array<double, kBenzenePiRungs> e{};
+    for (int j = 0; j < kBenzenePiRungs; ++j) {
+        const int k = kBenzenePi + j;
+        const std::size_t at = static_cast<std::size_t>(j);
+        named = named && m->prepared(k) &&
+                std::string{m->orbital_label(k)} == "pi " + std::to_string(j + 1);
+        conv = conv && m->converged(k);
+        e[at] = m->energy(k);
+        window = window && e[at] > -20.0 && e[at] < 0.0;
+        ordered = ordered && (j == 0 || e[at] >= e[at - 1]);
+        m->prepare(k);  // cached: on screen at once
+        on_screen = on_screen && m->shown() == k;
+        sec[at] = benzene_sector(shell);
+    }
+    const std::array<int, 3> a2u{1, 1, -1};
+    const std::array<int, 3> e1g_x{-1, 1, -1};
+    const std::array<int, 3> e1g_y{1, -1, -1};
+    const bool sectors = sec[0] == a2u &&
+                         ((sec[1] == e1g_x && sec[2] == e1g_y) ||
+                          (sec[1] == e1g_y && sec[2] == e1g_x));
+    const bool own_track = !m->prepared(0);  // no sigma rung relaxed first
+    const bool ok = named && conv && ordered && window && on_screen &&
+                    sectors && own_track;
+    std::fprintf(stderr,
+                 "%s: pi 1..3 E = %.4f, %.4f, %.4f Ha (e1g pair split %.2f mHa); "
+                 "sectors (%+d%+d%+d) (%+d%+d%+d) (%+d%+d%+d); named %d, "
+                 "converged %d, ascending %d, off the cores %d, on screen %d, "
+                 "sigma untouched %d  [%s]\n",
+                 name, e[0], e[1], e[2], (e[2] - e[1]) * 1e3, sec[0][0],
+                 sec[0][1], sec[0][2], sec[1][0], sec[1][1], sec[1][2],
+                 sec[2][0], sec[2][1], sec[2][2], named ? 1 : 0, conv ? 1 : 0,
+                 ordered ? 1 : 0, window ? 1 : 0, on_screen ? 1 : 0,
+                 own_track ? 1 : 0, ok ? "PASS" : "FAIL");
+    if (!ok) {
+        shell->request_exit(1);
+        return;
+    }
+    m->prepare(kBenzenePi);
+    const bool up = m->excite(Rung::Up) && m->shown() == kBenzenePi + 1;
+    const bool down = m->excite(Rung::Down) && m->shown() == kBenzenePi;
+    std::fprintf(stderr,
+                 "%s: E on pi 1 shows pi 2 (%d), D shows pi 1 again (%d)  [%s]\n",
+                 name, up ? 1 : 0, down ? 1 : 0, up && down ? "PASS" : "FAIL");
+    if (!(up && down)) {
+        shell->request_exit(1);
+        return;
+    }
+    benzene_hold_real_time(shell, name, kBenzenePi, [shell] {
+        shell->request_exit(0);
+    });
+}
+
+// ---- --selftest-probe-fault ------------------------------------------------
+
+// One probe over a failed read-back: the one-shot begin fault fails the next
+// read-back without latching device loss. The probe must have tried it (the
+// fault is consumed) and report NaN, not a value off the stale CPU copy.
+template <typename ShellT, typename Probe>
+bool probe_fails_closed(ShellT* shell, const char* name, const char* what,
+                        Probe probe) {
+    shell->arm_begin_fault(true);
+    const double v = probe();
+    const bool tried = !shell->begin_fault_armed();
+    shell->arm_begin_fault(false);
+    const bool ok = tried && std::isnan(v);
+    std::fprintf(stderr,
+                 "%s: %s over a failed read-back = %g (read-back tried %d)  "
+                 "[%s]\n",
+                 name, what, v, tried ? 1 : 0, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+// The next read-back works again and the scene kept the GPU path.
+template <typename ShellT, typename Probe>
+bool probe_recovers(ShellT* shell, const char* name, const char* what,
+                    Probe probe) {
+    const double v = probe();
+    const bool gpu = shell->director().gpu_ok();
+    const bool ok = std::isfinite(v) && gpu;
+    std::fprintf(stderr, "%s: %s read back again = %g, GPU path kept %d  [%s]\n",
+                 name, what, v, gpu ? 1 : 0, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+// Hydrogen <x>, <y>, <z>, then the verdict of both scenes.
+template <typename ShellT>
+void probe_fault_hydrogen_leg(ShellT* shell, const char* name, bool h2p_ok) {
+    auto* h = shell->hy();
+    bool ok = probe_fails_closed(shell, name, "hydrogen <x>",
+                                 [h] { return h->mean_x(); });
+    ok = probe_fails_closed(shell, name, "hydrogen <y>",
+                            [h] { return h->mean_y(); }) && ok;
+    ok = probe_fails_closed(shell, name, "hydrogen <z>",
+                            [h] { return h->mean_z(); }) && ok;
+    ok = probe_recovers(shell, name, "hydrogen <z>",
+                        [h] { return h->mean_z(); }) && ok;
+    shell->request_exit(h2p_ok && ok ? 0 : 1);
+}
+
+// The MoleculeApi probes and <H_el> on H2+, then hydrogen.
+template <typename ShellT>
+void probe_fault_h2p_leg(ShellT* shell, const char* name) {
+    auto* m = shell->ml();
+    auto* r = shell->ro();
+    bool ok = probe_fails_closed(shell, name, "containment(6)",
+                                 [m] { return m->containment(6.0); });
+    ok = probe_fails_closed(shell, name, "core_proximity(0.55)",
+                            [m] { return m->core_proximity(0.55); }) && ok;
+    ok = probe_fails_closed(shell, name, "mirror_purity",
+                            [m] { return m->mirror_purity(); }) && ok;
+    ok = probe_fails_closed(shell, name, "mirror_parity(z)",
+                            [m] { return m->mirror_parity(2); }) && ok;
+    ok = probe_fails_closed(shell, name, "H2+ <H_el>",
+                            [r] { return r->electronic_energy(); }) && ok;
+    ok = probe_recovers(shell, name, "H2+ <H_el>",
+                        [r] { return r->electronic_energy(); }) && ok;
+    shell->request_scene("hydrogen");
+    poll_until(
+        shell, 500, 60000,
+        [shell] {
+            return shell->hy() != nullptr && shell->director().sim_time() > 0.2;
+        },
+        [shell, name, ok] { probe_fault_hydrogen_leg(shell, name, ok); },
+        [shell, name] {
+            std::fprintf(stderr, "%s: hydrogen not running  [FAIL]\n", name);
+            shell->request_exit(1);
+        });
+}
+
+// ---- --selftest-project-fault ----------------------------------------------
+
+// The project seam fails the one-shot begin of the first project_psi to reach
+// it, whatever one-shots run before; nothing latches, so the scene keeps the
+// GPU path.
+
+constexpr double kProjectFaultClockTol = 1e-6;  // au
+// Fields set for one act, a relax exit or a real-time switch, and undone in
+// the same callback.
+constexpr double kProjectFaultExitE = 0.002;  // au
+constexpr double kProjectFaultExitB = 0.01;   // au
+// Field-ionizes 2pz within the poll window.
+constexpr double kProjectFaultIonizeField = 0.03;  // au
+// Held before the 2pz trial: 2pz -> 1s at 0.125/au (display), no jump over
+// it exp(-12.5).
+constexpr double kProjectFaultJumpHold = 100.0;  // au
+
+// One half of an even two-state superposition (a collapse gives 0 or 1).
+inline bool project_fault_half(double p) { return p > 0.35 && p < 0.65; }
+
+template <typename ShellT>
+bool project_fault_title_has(ShellT* shell, const char* what) {
+    return shell->director().title_text().find(what) != std::string::npos;
+}
+
+// Something was held at `at`; by `a1` exactly it was dropped and no hold is
+// left: new_state() does dropped += held (the same double op as here),
+// then held = 0.
+inline bool project_fault_dropped_held(const ProjectionAudit& at,
+                                       const ProjectionAudit& a1) {
+    return at.held_time > 0.0 && a1.held_time == 0.0 &&
+           a1.dropped_time == at.dropped_time + at.held_time;
+}
+
+// A measurement over a failed deposit: request() queues it with the seam
+// armed for its deposit; 800 ms later the deposit was tried, the measurement
+// cancelled once, the title says so and still shows `kept` (a control or
+// readout the request found), and the scene RNG drew nothing. The title must
+// not say "cancelled" before. done(ok).
+template <typename ShellT, typename Request, typename Done>
+void project_fault_cancel(ShellT* shell, const char* name, const char* what,
+                          const char* kept, Request request, Done done) {
+    const ProjectionAudit a0 = shell->director().projection_audit();
+    const bool fresh = !project_fault_title_has(shell, "cancelled");
+    request();
+    shell->arm_project_fault(true);  // the measurement's deposit
+    shell->sched().after(800, [shell, name, what, kept, a0, fresh, done] {
+        const bool tried = !shell->project_fault_armed();
+        shell->arm_project_fault(false);
+        const ProjectionAudit a1 = shell->director().projection_audit();
+        const long long cancelled =
+            a1.measures_cancelled - a0.measures_cancelled;
+        const bool said = fresh && project_fault_title_has(shell, "cancelled");
+        const bool left = project_fault_title_has(shell, kept);
+        const bool drew_none = a1.rng_next == a0.rng_next;
+        const bool ok = tried && cancelled == 1 && said && left && drew_none;
+        std::fprintf(stderr,
+                     "%s: %s over a failed deposit: cancelled %lld, title "
+                     "says so %d, '%s' kept %d, drew nothing %d (deposit "
+                     "tried %d)  [%s]\n",
+                     name, what, cancelled, said ? 1 : 0, kept, left ? 1 : 0,
+                     drew_none ? 1 : 0, tried ? 1 : 0, ok ? "PASS" : "FAIL");
+        done(ok);
+    });
+}
+
+// Decay armed just before: wait 1 s, arm the seam, let a title tick's
+// deposit take it, then the next trial, then 1 s more. Exactly one trial
+// skipped; on that tick the whole pending interval held (none tried) and
+// nothing drawn; the next trial tried the hold and all accrued since (right
+// after it: pending and held 0, tried += the hold + the sim time stepped
+// since the skip, nothing dropped); then still nothing dropped and the decay
+// clock (tried + pending + dropped) moved by the sim time stepped (each
+// within kProjectFaultClockTol).
+template <typename ShellT, typename Next>
+void project_fault_skip_window(ShellT* shell, const char* name,
+                               const char* scene, Next next) {
+    const double t0 = shell->director().sim_time();
+    const ProjectionAudit a0 = shell->director().projection_audit();
+    const auto never = [shell, name, scene](const char* what) {
+        std::fprintf(stderr, "%s: %s %s  [FAIL]\n", name, scene, what);
+        shell->request_exit(1);
+    };
+    shell->sched().after(1000, [shell, name, scene, next, t0, a0, never] {
+        const ProjectionAudit armed = shell->director().projection_audit();
+        shell->arm_project_fault(true);
+        poll_until(
+            shell, 1, 5000, [shell] { return !shell->project_fault_armed(); },
+            [shell, name, scene, next, t0, a0, armed, never] {
+                const ProjectionAudit at = shell->director().projection_audit();
+                const double sim_at = shell->director().sim_time();
+                // No trial between arming and the failed tick, none on it;
+                // that tick held all of pending (this 1 ms check runs
+                // before the next batch, the only thing that accrues).
+                const bool held =
+                    at.trials_skipped - armed.trials_skipped == 1 &&
+                    at.tried_time == armed.tried_time && at.pending_time > 0.0 &&
+                    at.held_time == at.pending_time;
+                const bool drew_none = at.rng_next == armed.rng_next;
+                poll_until(
+                    shell, 1, 5000,
+                    [shell, at] {
+                        return shell->director().projection_audit().tried_time !=
+                               at.tried_time;
+                    },
+                    [shell, name, scene, next, t0, a0, at, sim_at, held,
+                     drew_none] {
+                        // Read before the batch after the trial's.
+                        const ProjectionAudit t =
+                            shell->director().projection_audit();
+                        const double since =
+                            shell->director().sim_time() - sim_at;
+                        const bool drew_hold =
+                            at.held_time > 0.0 && t.pending_time == 0.0 &&
+                            t.held_time == 0.0 &&
+                            t.dropped_time == at.dropped_time &&
+                            std::abs(t.tried_time - at.tried_time -
+                                     (at.held_time + since)) <
+                                kProjectFaultClockTol;
+                        shell->sched().after(1000, [shell, name, scene, next, t0,
+                                                    a0, held, drew_none,
+                                                    drew_hold] {
+                            const ProjectionAudit a1 =
+                                shell->director().projection_audit();
+                            const double stepped =
+                                shell->director().sim_time() - t0;
+                            const long long skipped =
+                                a1.trials_skipped - a0.trials_skipped;
+                            const double clock =
+                                (a1.tried_time + a1.pending_time +
+                                 a1.dropped_time) -
+                                (a0.tried_time + a0.pending_time +
+                                 a0.dropped_time);
+                            const bool none_dropped =
+                                a1.dropped_time == a0.dropped_time;
+                            const bool kept = std::abs(clock - stepped) <
+                                              kProjectFaultClockTol;
+                            const bool gpu = shell->director().gpu_ok();
+                            const bool ok = skipped == 1 && held && drew_none &&
+                                            drew_hold && none_dropped && kept &&
+                                            gpu;
+                            std::fprintf(
+                                stderr,
+                                "%s: %s decay trial over a failed deposit: "
+                                "skipped %lld, interval held %d, drew nothing "
+                                "%d, the next trial tried the hold and all "
+                                "since %d, "
+                                "nothing dropped %d, decay clock %.4f au over "
+                                "%.4f au stepped, GPU path kept %d  [%s]\n",
+                                name, scene, skipped, held ? 1 : 0,
+                                drew_none ? 1 : 0, drew_hold ? 1 : 0,
+                                none_dropped ? 1 : 0, clock, stepped,
+                                gpu ? 1 : 0, ok ? "PASS" : "FAIL");
+                            next(ok);
+                        });
+                    },
+                    [never] { never("no trial after the skip"); });
+            },
+            [never] { never("title tick never tried a deposit"); });
+    });
+}
+
+// Decay still armed: a new state (prepare) with nothing held and pending > 0
+// (a batch or more after the last trial) drops nothing and leaves pending as
+// it was (pending -= 0.0). Then two trials skipped in a row, each holding
+// all of pending, none tried or dropped between, the pacing at the top from
+// right after the first: the second's pending is the first's plus the sim
+// time stepped since. x1 again, a new state right after drops that hold (the
+// replaced psi's): none of it tried, the clock (tried + pending + dropped)
+// unmoved. Both clock checks within kProjectFaultClockTol.
+template <typename ShellT, typename Prepare, typename Next>
+void project_fault_drop_window(ShellT* shell, const char* name,
+                               const char* scene, Prepare prepare, Next next) {
+    const auto never = [shell, name, scene] {
+        std::fprintf(stderr,
+                     "%s: %s title tick never tried a deposit  [FAIL]\n",
+                     name, scene);
+        shell->request_exit(1);
+    };
+    const auto skipped_twice = [shell, name, scene, prepare, next, never](
+                                   bool none_held) {
+        shell->arm_project_fault(true);
+        poll_until(
+            shell, 1, 5000, [shell] { return !shell->project_fault_armed(); },
+            [shell, name, scene, prepare, next, never, none_held] {
+                const ProjectionAudit s1 = shell->director().projection_audit();
+                const double sim_s1 = shell->director().sim_time();
+                // x16: the second skip's batch steps 16 dt, so the tie
+                // fails an accrual of one dt per batch.
+                shell->set_time_scale(kTimeScaleMax);
+                shell->arm_project_fault(true);  // the next title tick's too
+                poll_until(
+                    shell, 1, 5000,
+                    [shell] { return !shell->project_fault_armed(); },
+                    [shell, name, scene, prepare, next, none_held, s1,
+                     sim_s1] {
+                        const ProjectionAudit at =
+                            shell->director().projection_audit();
+                        const double sim_at = shell->director().sim_time();
+                        // Nothing held before the first skip (none_held), so
+                        // a hold at s1 is that skip's, with no trial since.
+                        const bool twice =
+                            s1.held_time > 0.0 &&
+                            s1.held_time == s1.pending_time &&
+                            at.trials_skipped == s1.trials_skipped + 1 &&
+                            at.tried_time == s1.tried_time &&
+                            at.dropped_time == s1.dropped_time &&
+                            at.pending_time > s1.pending_time &&
+                            std::abs(at.pending_time - s1.pending_time -
+                                     (sim_at - sim_s1)) <
+                                kProjectFaultClockTol &&
+                            at.held_time == at.pending_time;
+                        shell->set_time_scale(1);
+                        prepare();
+                        const ProjectionAudit a1 =
+                            shell->director().projection_audit();
+                        const double moved =
+                            (a1.tried_time + a1.pending_time +
+                             a1.dropped_time) -
+                            (at.tried_time + at.pending_time + at.dropped_time);
+                        const bool untried = a1.tried_time == at.tried_time;
+                        const bool gone = project_fault_dropped_held(at, a1) &&
+                                          untried &&
+                                          std::abs(moved) < kProjectFaultClockTol;
+                        const bool ok = none_held && twice && gone;
+                        std::fprintf(stderr,
+                                     "%s: %s new state over two skipped "
+                                     "trials in a row: held %.4f of %.4f au "
+                                     "pending (two skips, all held, x16 set "
+                                     "at the first, the second the first's + "
+                                     "all stepped, none tried or dropped "
+                                     "between %d), "
+                                     "dropped %.4f (%.4f "
+                                     "left), tried untouched %d, clock moved "
+                                     "%.1e au; with nothing held dropped "
+                                     "nothing, pending kept %d  [%s]\n",
+                                     name, scene, at.held_time, at.pending_time,
+                                     twice ? 1 : 0,
+                                     a1.dropped_time - at.dropped_time,
+                                     a1.held_time, untried ? 1 : 0, moved,
+                                     none_held ? 1 : 0, ok ? "PASS" : "FAIL");
+                        next(ok);
+                    },
+                    never);
+            },
+            never);
+    };
+    poll_until(
+        shell, 1, 5000,
+        [shell] {
+            const ProjectionAudit a = shell->director().projection_audit();
+            return a.pending_time > 0.0 && a.held_time == 0.0;
+        },
+        [shell, prepare, skipped_twice] {
+            const ProjectionAudit b0 = shell->director().projection_audit();
+            prepare();
+            const ProjectionAudit b1 = shell->director().projection_audit();
+            skipped_twice(b1.dropped_time == b0.dropped_time &&
+                          b1.pending_time == b0.pending_time &&
+                          b1.held_time == 0.0);
+        },
+        [shell, name, scene] {
+            std::fprintf(stderr,
+                         "%s: %s nothing pending, or a hold, before the new "
+                         "state  [FAIL]\n",
+                         name, scene);
+            shell->request_exit(1);
+        });
+}
+
+// Right after a skipped trial: the seam armed again, so a title batch next
+// skips too (held = pending) instead of trying the hold; then() at the poll
+// after the first batch with no title tick (pending > held, no trial
+// since). Each chained skip's frame runs 2+ fewer ticks after its title
+// tick than the skip before it (<= 8 ticks a frame, title ticks 10 apart;
+// the first skip's <= 7), so at most 3 chain.
+template <typename ShellT, typename Then>
+void project_fault_past_hold(ShellT* shell, const char* name,
+                             const char* scene, Then then) {
+    const ProjectionAudit s = shell->director().projection_audit();
+    shell->arm_project_fault(true);
+    poll_until(
+        shell, 1, 5000,
+        [shell, s] {
+            const ProjectionAudit a = shell->director().projection_audit();
+            return a.pending_time != s.pending_time ||
+                   a.tried_time != s.tried_time;
+        },
+        [shell, name, scene, then, s] {
+            const ProjectionAudit a = shell->director().projection_audit();
+            if (a.tried_time != s.tried_time) {
+                std::fprintf(stderr,
+                             "%s: %s: a trial ran with the seam armed  "
+                             "[FAIL]\n",
+                             name, scene);
+                shell->request_exit(1);
+                return;
+            }
+            if (a.trials_skipped != s.trials_skipped) {
+                project_fault_past_hold(shell, name, scene, then);
+                return;
+            }
+            shell->arm_project_fault(false);
+            then();
+        },
+        [shell, name, scene] {
+            std::fprintf(stderr,
+                         "%s: %s: decay clock still after the skip  [FAIL]\n",
+                         name, scene);
+            shell->request_exit(1);
+        });
+}
+
+// Decay still armed: a measurement made a batch after a skipped trial
+// (pending > held, no trial since; a title batch first skips too) is a new
+// state too: the frame that services it drops just the held interval
+// (exactly: a trial first would have cleared the hold, a drop of all pending
+// drops more) and nothing is cancelled. That frame may then try what is
+// pending after the drop (such a trial clears the hold too, so "left" here
+// cannot show the drop cleared it), so the decay clock (tried + pending +
+// dropped) across it must move by the sim time stepped (within
+// kProjectFaultClockTol): a dropped hold also left pending, or tried, moves
+// it by the hold. The rest (pending - held) and the sim time stepped stay
+// pending, or that frame's trial tries all of it (pending 0; a trial runs
+// in a batch, so stepped > 0).
+template <typename ShellT, typename Request, typename Next>
+void project_fault_measure_drop(ShellT* shell, const char* name,
+                                const char* what, Request request, Next next) {
+    shell->arm_project_fault(true);
+    poll_until(
+        shell, 1, 5000, [shell] { return !shell->project_fault_armed(); },
+        [shell, name, what, request, next] {
+            project_fault_past_hold(shell, name, what, [shell, name, what,
+                                                        request, next] {
+                const ProjectionAudit at = shell->director().projection_audit();
+                const double sim_at = shell->director().sim_time();
+                request();
+                const auto report = [shell, name, what, next, at, sim_at] {
+                    const ProjectionAudit a1 =
+                        shell->director().projection_audit();
+                    const double dropped = a1.dropped_time - at.dropped_time;
+                    const double stepped =
+                        shell->director().sim_time() - sim_at;
+                    const double clock =
+                        (a1.tried_time + a1.pending_time + a1.dropped_time) -
+                        (at.tried_time + at.pending_time + at.dropped_time);
+                    const bool kept =
+                        std::abs(clock - stepped) < kProjectFaultClockTol;
+                    const bool none_cancelled =
+                        a1.measures_cancelled == at.measures_cancelled;
+                    const double rest_dt =
+                        at.pending_time - at.held_time + stepped;
+                    const bool rest =
+                        a1.tried_time == at.tried_time
+                            ? std::abs(a1.pending_time - rest_dt) <
+                                  kProjectFaultClockTol
+                            : stepped > 0.0 && a1.pending_time == 0.0 &&
+                                  std::abs(a1.tried_time - at.tried_time -
+                                           rest_dt) < kProjectFaultClockTol;
+                    const bool ok = at.pending_time > at.held_time &&
+                                    none_cancelled &&
+                                    project_fault_dropped_held(at, a1) &&
+                                    rest && kept;
+                    std::fprintf(stderr,
+                                 "%s: %s over a held interval: dropped %.4f "
+                                 "of %.4f au held (%.4f pending, %.4f left), "
+                                 "the rest and all stepped kept pending or "
+                                 "tried %d (%.4f pending), decay clock %.4f "
+                                 "au over %.4f au stepped, none cancelled %d"
+                                 "  [%s]\n",
+                                 name, what, dropped, at.held_time,
+                                 at.pending_time, a1.held_time, rest ? 1 : 0,
+                                 a1.pending_time, clock, stepped,
+                                 none_cancelled ? 1 : 0, ok ? "PASS" : "FAIL");
+                    next(ok);
+                };
+                poll_until(
+                    shell, 1, 2000,
+                    [shell, at] {
+                        return shell->director()
+                                   .projection_audit()
+                                   .dropped_time != at.dropped_time;
+                    },
+                    report, report);
+            });
+        },
+        [shell, name, what] {
+            std::fprintf(stderr,
+                         "%s: %s: title tick never tried a deposit  [FAIL]\n",
+                         name, what);
+            shell->request_exit(1);
+        });
+}
+
+// Decay still armed: a measurement requested a batch after a skipped trial
+// (pending > held, no trial since; a title batch first skips too), with the
+// seam armed again for its deposit (the service runs before the batch, so
+// its project_psi reaches the seam first), is cancelled and is no new state:
+// across the frame that services it one measurement is cancelled, nothing
+// is dropped, and the hold is kept (held as it was, pending + the sim time
+// stepped, within kProjectFaultClockTol) or that frame's trial tries all of
+// pending (held and pending 0).
+template <typename ShellT, typename Request, typename Next>
+void project_fault_cancel_keeps(ShellT* shell, const char* name,
+                                const char* what, Request request, Next next) {
+    shell->arm_project_fault(true);
+    poll_until(
+        shell, 1, 5000, [shell] { return !shell->project_fault_armed(); },
+        [shell, name, what, request, next] {
+            project_fault_past_hold(shell, name, what, [shell, name, what,
+                                                        request, next] {
+                const ProjectionAudit at = shell->director().projection_audit();
+                const double sim_at = shell->director().sim_time();
+                request();
+                shell->arm_project_fault(true);  // the measurement's deposit
+                poll_until(
+                    shell, 1, 2000,
+                    [shell] { return !shell->project_fault_armed(); },
+                    [shell, name, what, next, at, sim_at] {
+                        const ProjectionAudit a1 =
+                            shell->director().projection_audit();
+                        const double stepped =
+                            shell->director().sim_time() - sim_at;
+                        const long long cancelled =
+                            a1.measures_cancelled - at.measures_cancelled;
+                        const bool none_dropped =
+                            a1.dropped_time == at.dropped_time;
+                        const bool kept =
+                            a1.tried_time == at.tried_time
+                                ? a1.held_time == at.held_time &&
+                                      std::abs(a1.pending_time -
+                                               at.pending_time - stepped) <
+                                          kProjectFaultClockTol
+                                : stepped > 0.0 && a1.held_time == 0.0 &&
+                                      a1.pending_time == 0.0 &&
+                                      std::abs(a1.tried_time - at.tried_time -
+                                               (at.pending_time + stepped)) <
+                                          kProjectFaultClockTol;
+                        const bool ok = at.held_time > 0.0 &&
+                                        at.pending_time > at.held_time &&
+                                        cancelled == 1 && none_dropped && kept;
+                        std::fprintf(stderr,
+                                     "%s: %s cancelled over a held interval: "
+                                     "cancelled %lld, nothing dropped %d, "
+                                     "the hold kept or tried with all "
+                                     "pending %d (held %.4f -> %.4f au, "
+                                     "pending %.4f -> %.4f au, %.4f au "
+                                     "stepped)  [%s]\n",
+                                     name, what, cancelled,
+                                     none_dropped ? 1 : 0, kept ? 1 : 0,
+                                     at.held_time, a1.held_time,
+                                     at.pending_time, a1.pending_time, stepped,
+                                     ok ? "PASS" : "FAIL");
+                        next(ok);
+                    },
+                    [shell, name, what] {
+                        shell->arm_project_fault(false);
+                        std::fprintf(stderr,
+                                     "%s: %s: the measurement never tried a "
+                                     "deposit  [FAIL]\n",
+                                     name, what);
+                        shell->request_exit(1);
+                    });
+            });
+        },
+        [shell, name, what] {
+            std::fprintf(stderr,
+                         "%s: %s: title tick never tried a deposit  [FAIL]\n",
+                         name, what);
+            shell->request_exit(1);
+        });
+}
+
+// Decay re-armed a batch after a skipped trial (pending > held, no trial
+// since; a title batch first skips too): the whole pending interval, the
+// held part with it, moves to dropped exactly (restart_decay_clock does
+// dropped += pending, the same double op as here; none of it tried, pending
+// restarts at 0, the clock unmoved); a new state then drops nothing (no
+// hold outlives the re-arm).
+template <typename ShellT, typename Rearm, typename Prepare, typename Next>
+void project_fault_rearm_window(ShellT* shell, const char* name,
+                                const char* scene, Rearm rearm,
+                                Prepare prepare, Next next) {
+    const auto rearmed = [shell, name, scene, rearm, prepare, next] {
+        const ProjectionAudit at = shell->director().projection_audit();
+        rearm();
+        const ProjectionAudit a1 = shell->director().projection_audit();
+        prepare();
+        const ProjectionAudit a2 = shell->director().projection_audit();
+        const double moved =
+            (a1.tried_time + a1.pending_time + a1.dropped_time) -
+            (at.tried_time + at.pending_time + at.dropped_time);
+        const bool untried = a1.tried_time == at.tried_time;
+        const bool restarted =
+            at.held_time > 0.0 && at.pending_time > at.held_time &&
+            a1.pending_time == 0.0 && untried &&
+            a1.dropped_time == at.dropped_time + at.pending_time &&
+            std::abs(moved) < kProjectFaultClockTol;
+        const bool none_left = a2.dropped_time == a1.dropped_time;
+        const bool ok = restarted && none_left;
+        std::fprintf(stderr,
+                     "%s: %s decay re-armed over a held interval: pending "
+                     "%.4f (held %.4f) -> %.4f au, dropped %.4f, tried "
+                     "untouched %d, clock moved %.1e au; a new state then "
+                     "dropped nothing %d  [%s]\n",
+                     name, scene, at.pending_time, at.held_time,
+                     a1.pending_time, a1.dropped_time - at.dropped_time,
+                     untried ? 1 : 0, moved, none_left ? 1 : 0,
+                     ok ? "PASS" : "FAIL");
+        next(ok);
+    };
+    shell->arm_project_fault(true);
+    poll_until(
+        shell, 1, 5000, [shell] { return !shell->project_fault_armed(); },
+        [shell, name, scene, rearmed] {
+            project_fault_past_hold(shell, name, scene, rearmed);
+        },
+        [shell, name, scene] {
+            std::fprintf(stderr,
+                         "%s: %s title tick never tried a deposit  [FAIL]\n",
+                         name, scene);
+            shell->request_exit(1);
+        });
+}
+
+// relax() re-enters the relax; a measurement that is made then ends it.
+template <typename ShellT, typename Relax, typename Request, typename Next>
+void project_fault_made_ends_relax(ShellT* shell, const char* name,
+                                   const char* what, Relax relax,
+                                   Request request, Next next) {
+    relax();
+    const long long c0 =
+        shell->director().projection_audit().measures_cancelled;
+    const bool was = project_fault_title_has(shell, "relaxing");
+    request();
+    shell->sched().after(800, [shell, name, what, next, c0, was] {
+        const bool none_cancelled =
+            shell->director().projection_audit().measures_cancelled == c0;
+        const bool ended = !project_fault_title_has(shell, "relaxing");
+        const bool ok = was && none_cancelled && ended;
+        std::fprintf(stderr,
+                     "%s: %s made while relaxing: relax ended %d (none "
+                     "cancelled %d)  [%s]\n",
+                     name, what, ended ? 1 : 0, none_cancelled ? 1 : 0,
+                     ok ? "PASS" : "FAIL");
+        next(ok);
+    });
+}
+
+// relax() starts a relax and exit() ends it at once: true if the title said
+// "relaxing" before exit() and not after. undo() then clears the control
+// exit() set.
+template <typename ShellT, typename Relax, typename Exit, typename Undo>
+bool project_fault_relax_ended(ShellT* shell, Relax relax, Exit exit,
+                               Undo undo) {
+    relax();
+    const bool was = project_fault_title_has(shell, "relaxing");
+    exit();
+    const bool ended = !project_fault_title_has(shell, "relaxing");
+    undo();
+    return was && ended;
+}
+
+// Pending at `at` was more than the hold, and by `a1` just the hold left it
+// (new_state() does pending -= held, the same double op as here).
+inline bool project_fault_rest_kept(const ProjectionAudit& at,
+                                    const ProjectionAudit& a1) {
+    return at.pending_time > at.held_time &&
+           a1.pending_time == at.pending_time - at.held_time;
+}
+
+// Decay still armed: act() a batch after a skipped trial (pending > held, no
+// trial since; a title batch first skips too) makes a new state in the same
+// callback (false = its own check failed, e.g. a relax exit that did not end
+// the relax): just the held interval is dropped (the rest kept pending),
+// none of it tried, the clock unmoved.
+template <typename ShellT, typename Act, typename Next>
+void project_fault_act_drop(ShellT* shell, const char* name, const char* what,
+                            Act act, Next next) {
+    shell->arm_project_fault(true);
+    poll_until(
+        shell, 1, 5000, [shell] { return !shell->project_fault_armed(); },
+        [shell, name, what, act, next] {
+            project_fault_past_hold(shell, name, what, [shell, name, what, act,
+                                                        next] {
+                const ProjectionAudit at = shell->director().projection_audit();
+                const bool act_ok = act();
+                const ProjectionAudit a1 = shell->director().projection_audit();
+                const double moved =
+                    (a1.tried_time + a1.pending_time + a1.dropped_time) -
+                    (at.tried_time + at.pending_time + at.dropped_time);
+                const bool untried = a1.tried_time == at.tried_time;
+                const bool rest = project_fault_rest_kept(at, a1);
+                const bool ok = act_ok && project_fault_dropped_held(at, a1) &&
+                                rest && untried &&
+                                std::abs(moved) < kProjectFaultClockTol;
+                std::fprintf(stderr,
+                             "%s: %s over a held interval: dropped %.4f of "
+                             "%.4f au held (%.4f left), rest kept pending %d "
+                             "(%.4f of %.4f au), tried untouched %d, clock "
+                             "moved %.1e au, act check %d  [%s]\n",
+                             name, what, a1.dropped_time - at.dropped_time,
+                             at.held_time, a1.held_time, rest ? 1 : 0,
+                             a1.pending_time, at.pending_time, untried ? 1 : 0,
+                             moved, act_ok ? 1 : 0, ok ? "PASS" : "FAIL");
+                // Next poll: act() can run for seconds (trap M, a 256^3 CPU
+                // measurement) and after() counts from this poll's timestamp.
+                shell->sched().after(0, [next, ok] { next(ok); });
+            });
+        },
+        [shell, name, what] {
+            std::fprintf(stderr,
+                         "%s: %s: title tick never tried a deposit  [FAIL]\n",
+                         name, what);
+            shell->request_exit(1);
+        });
+}
+
+// Runs (what, act) pairs as project_fault_act_drop legs in order, then
+// done(ok_in and every leg's verdict).
+template <typename ShellT, typename Done>
+void project_fault_act_chain(ShellT*, const char*, bool ok_in, Done done) {
+    done(ok_in);
+}
+template <typename ShellT, typename Done, typename Act, typename... Rest>
+void project_fault_act_chain(ShellT* shell, const char* name, bool ok_in,
+                             Done done, const char* what, Act act,
+                             Rest... rest) {
+    project_fault_act_drop(shell, name, what, act,
+                           [shell, name, ok_in, done, rest...](bool ok) {
+                               project_fault_act_chain(shell, name, ok_in && ok,
+                                                       done, rest...);
+                           });
+}
+
+// Decay still armed: a relax started a batch after a skipped trial (pending
+// > held, no trial since; a title batch first skips too) runs (at the top
+// pacing) to its plateau and returns to real time on its own; that exit
+// drops just the held interval (the rest kept pending), none of it tried,
+// no sim time stepped (a relax steps none) and the decay clock (tried +
+// pending + dropped) unmoved (within kProjectFaultClockTol).
+template <typename ShellT, typename Relax, typename Next>
+void project_fault_plateau_drop(ShellT* shell, const char* name,
+                                const char* what, Relax relax, Next next) {
+    shell->arm_project_fault(true);
+    poll_until(
+        shell, 1, 5000, [shell] { return !shell->project_fault_armed(); },
+        [shell, name, what, relax, next] {
+            project_fault_past_hold(shell, name, what, [shell, name, what,
+                                                        relax, next] {
+                const ProjectionAudit at = shell->director().projection_audit();
+                const double sim_at = shell->director().sim_time();
+                relax();
+                const bool was = project_fault_title_has(shell, "relaxing");
+                shell->set_time_scale(kTimeScaleMax);
+                const auto report = [shell, name, what, next, at, sim_at,
+                                     was] {
+                    shell->set_time_scale(1);
+                    const ProjectionAudit a1 =
+                        shell->director().projection_audit();
+                    const bool ended =
+                        !project_fault_title_has(shell, "relaxing");
+                    const bool untried = a1.tried_time == at.tried_time;
+                    const bool rest = project_fault_rest_kept(at, a1);
+                    const double stepped =
+                        shell->director().sim_time() - sim_at;
+                    const double clock =
+                        (a1.tried_time + a1.pending_time + a1.dropped_time) -
+                        (at.tried_time + at.pending_time + at.dropped_time);
+                    const bool kept =
+                        std::abs(clock - stepped) < kProjectFaultClockTol;
+                    const bool ok = was && ended && untried && rest &&
+                                    stepped == 0.0 && kept &&
+                                    project_fault_dropped_held(at, a1);
+                    std::fprintf(stderr,
+                                 "%s: %s: relax on %d, ended %d, dropped %.4f "
+                                 "of %.4f au held (%.4f left), rest kept "
+                                 "pending %d (%.4f of %.4f au), tried "
+                                 "untouched %d, decay clock %.4f au over "
+                                 "%.4f au stepped  [%s]\n",
+                                 name, what, was ? 1 : 0, ended ? 1 : 0,
+                                 a1.dropped_time - at.dropped_time,
+                                 at.held_time, a1.held_time, rest ? 1 : 0,
+                                 a1.pending_time, at.pending_time,
+                                 untried ? 1 : 0, clock, stepped,
+                                 ok ? "PASS" : "FAIL");
+                    next(ok);
+                };
+                poll_until(
+                    shell, 1, 60000,
+                    [shell, at] {
+                        return shell->director()
+                                   .projection_audit()
+                                   .dropped_time != at.dropped_time;
+                    },
+                    report, report);
+            });
+        },
+        [shell, name, what] {
+            std::fprintf(stderr,
+                         "%s: %s: title tick never tried a deposit  [FAIL]\n",
+                         name, what);
+            shell->request_exit(1);
+        });
+}
+
+// Real time: set() (key 1; hydrogen also an E or a B field or the laser
+// switched on) is no new state; M then is one; undo() then clears what set()
+// set. set() says if it took: the title shows the E or B field or the laser;
+// key 1 leaves no relax, as none was (then() runs in real time). The act
+// check: that, and tried, pending, held and dropped as they were.
+template <typename ShellT, typename Set, typename Undo>
+bool project_fault_then_m(ShellT* shell, Set set, Undo undo) {
+    const ProjectionAudit b0 = shell->director().projection_audit();
+    const bool took = set();
+    const ProjectionAudit b1 = shell->director().projection_audit();
+    shell->measure_now();
+    undo();
+    return took && b1.tried_time == b0.tried_time &&
+           b1.pending_time == b0.pending_time &&
+           b1.held_time == b0.held_time && b1.dropped_time == b0.dropped_time;
+}
+
+// Key 1 for project_fault_then_m: true if no relax is left (none was: then()
+// runs in real time).
+template <typename ShellT>
+bool project_fault_key1(ShellT* shell) {
+    shell->set_real_time();
+    return !project_fault_title_has(shell, "relaxing");
+}
+
+// Trap, decay armed: a re-arm (D twice) over a held interval. Ends the arc.
+template <typename ShellT>
+void project_fault_trap_rearm(ShellT* shell, const char* name, bool ok_in) {
+    project_fault_rearm_window(
+        shell, name, "trap",
+        [shell] {
+            shell->press('D');
+            shell->press('D');
+        },
+        [shell] { shell->press('5'); },
+        [shell, ok_in](bool rearm_ok) {
+            shell->request_exit(ok_in && rearm_ok ? 0 : 1);
+        });
+}
+
+// Trap, decay armed; each leg acts a batch after a skipped trial: M after
+// key 1 in real time (key 1 no new state: the hold kept until M), R, a relax
+// started then, ended by key 1 or at its plateau. Each new state drops just
+// the held interval. Then the re-arm.
+template <typename ShellT>
+void project_fault_trap_acts(ShellT* shell, const char* name, bool ok_in) {
+    const auto relax = [shell] { shell->press('2'); };
+    project_fault_act_chain(
+        shell, name, ok_in,
+        [shell, name, relax](bool acts_ok) {
+            project_fault_plateau_drop(
+                shell, name, "trap relax plateau", relax,
+                [shell, name, acts_ok](bool plateau_ok) {
+                    project_fault_trap_rearm(shell, name, acts_ok && plateau_ok);
+                });
+        },
+        "trap M after key 1 in real time",
+        [shell] {
+            return project_fault_then_m(
+                shell, [shell] { return project_fault_key1(shell); }, [] {});
+        },
+        "trap R",
+        [shell] {
+            shell->reset_simulation();
+            return true;
+        },
+        "trap relax ended by key 1",
+        [shell, relax] {
+            return project_fault_relax_ended(
+                shell, relax, [shell] { shell->set_real_time(); }, [] {});
+        });
+}
+
+// Trap, decay armed: a skipped trial; key 5 right after two skips drops just
+// their hold; a batch after a skip, a key E made drops just the hold and a
+// key E cancelled keeps it. Then the acts.
+template <typename ShellT>
+void project_fault_trap_decay(ShellT* shell, const char* name, bool ok_in) {
+    project_fault_skip_window(
+        shell, name, "trap", [shell, name, ok_in](bool skip_ok) {
+            project_fault_drop_window(
+                shell, name, "trap", [shell] { shell->press('5'); },
+                [shell, name, ok_in, skip_ok](bool drop_ok) {
+                    project_fault_measure_drop(
+                        shell, name, "trap key E",
+                        [shell] { shell->press('E'); },
+                        [shell, name, ok_in, skip_ok, drop_ok](bool e_ok) {
+                            project_fault_cancel_keeps(
+                                shell, name, "trap key E",
+                                [shell] { shell->press('E'); },
+                                [shell, name, ok_in, skip_ok, drop_ok,
+                                 e_ok](bool cancel_ok) {
+                                    project_fault_trap_acts(
+                                        shell, name,
+                                        ok_in && skip_ok && drop_ok && e_ok &&
+                                            cancel_ok);
+                                });
+                        });
+                });
+        });
+}
+
+// Trap: its key E over a failed deposit, paused mid-relax, is cancelled and
+// leaves the relax on; a made one ends it. Then its decay legs (the same base
+// paths, through the trap's own keys).
+template <typename ShellT>
+void project_fault_trap_leg(ShellT* shell, const char* name, bool ok_in) {
+    shell->request_scene("harmonic");
+    poll_until(
+        shell, 500, 60000,
+        [shell] {
+            return shell->hy() == nullptr && shell->director().sim_time() > 0.2;
+        },
+        [shell, name, ok_in] {
+            shell->press('5');  // builds the ladder, one rung up
+            shell->sched().after(1500, [shell, name, ok_in] {
+                shell->toggle_pause();  // the relax cannot finish under the check
+                shell->press('2');
+                project_fault_cancel(
+                    shell, name, "trap key E while relaxing", "relaxing",
+                    [shell] { shell->press('E'); },
+                    [shell, name, ok_in](bool ok) {
+                        project_fault_made_ends_relax(
+                            shell, name, "trap key E",
+                            [shell] { shell->press('2'); },
+                            [shell] { shell->press('E'); },
+                            [shell, name, ok_in, ok](bool made_ok) {
+                                shell->toggle_pause();
+                                shell->press('D');  // decay on: pending restarts at 0
+                                project_fault_trap_decay(
+                                    shell, name, ok_in && ok && made_ok);
+                            });
+                    });
+            });
+        },
+        [shell, name] {
+            std::fprintf(stderr, "%s: trap not running  [FAIL]\n", name);
+            shell->request_exit(1);
+        });
+}
+
+// Hydrogen, decay still armed: a re-arm over a held interval drops all
+// pending. Then the trap.
+template <typename ShellT>
+void project_fault_hydrogen_rearm(ShellT* shell, const char* name,
+                                  bool ok_in) {
+    project_fault_rearm_window(
+        shell, name, "hydrogen",
+        [shell] {
+            shell->hy()->set_decay(false);
+            shell->hy()->set_decay(true);
+        },
+        [shell] { shell->hy()->excite_n3(); },
+        [shell, name, ok_in](bool rearm_ok) {
+            shell->hy()->set_decay(false);
+            project_fault_trap_leg(shell, name, ok_in && rearm_ok);
+        });
+}
+
+// project_fault_then_m's set(): `on` switches a control on in real time;
+// true if the title then shows `shown`.
+template <typename ShellT, typename On>
+auto project_fault_switch_on(ShellT* shell, On on, const char* shown) {
+    return [shell, on, shown] {
+        on();
+        return project_fault_title_has(shell, shown);
+    };
+}
+
+// Hydrogen, decay still armed; each leg acts a batch after a skipped trial:
+// M after key 1, an E or a B field or the laser switched on in real time
+// (none a new state: the hold kept until M); K, the 2pz and (2s + 2pz)
+// prepares, R; a relax started then, ended by key 1, the laser, an E or a B
+// field, or at its plateau. Each new state drops just the held interval.
+// Then the re-arm.
+template <typename ShellT>
+void project_fault_hydrogen_acts(ShellT* shell, const char* name, bool ok_in) {
+    const auto relax = [shell] { shell->hy()->set_relaxing(); };
+    const auto e_on = [shell] { shell->hy()->set_efield_e0(kProjectFaultExitE); };
+    const auto e_off = [shell] { shell->hy()->set_efield_e0(0.0); };
+    const auto b_on = [shell] { shell->hy()->set_bfield_b(kProjectFaultExitB); };
+    const auto b_off = [shell] { shell->hy()->set_bfield_b(0.0); };
+    const auto laser_on = [shell] {
+        shell->hy()->set_laser_axis(LaserAxis::Z);
+    };
+    const auto laser_off = [shell] {
+        shell->hy()->set_laser_axis(LaserAxis::Off);
+    };
+    project_fault_act_chain(
+        shell, name, ok_in,
+        [shell, name, relax](bool acts_ok) {
+            project_fault_plateau_drop(
+                shell, name, "hydrogen relax plateau", relax,
+                [shell, name, acts_ok](bool plateau_ok) {
+                    project_fault_hydrogen_rearm(shell, name,
+                                                 acts_ok && plateau_ok);
+                });
+        },
+        "hydrogen M after key 1 in real time",
+        [shell] {
+            return project_fault_then_m(
+                shell, [shell] { return project_fault_key1(shell); }, [] {});
+        },
+        "hydrogen M after an E field in real time",
+        [shell, e_on, e_off] {
+            return project_fault_then_m(
+                shell, project_fault_switch_on(shell, e_on, "E-field"), e_off);
+        },
+        "hydrogen M after a B field in real time",
+        [shell, b_on, b_off] {
+            return project_fault_then_m(
+                shell, project_fault_switch_on(shell, b_on, "B-field"), b_off);
+        },
+        "hydrogen M after the laser in real time",
+        [shell, laser_on, laser_off] {
+            return project_fault_then_m(
+                shell, project_fault_switch_on(shell, laser_on, "laser Z"),
+                laser_off);
+        },
+        "hydrogen K",
+        [shell] {
+            shell->hy()->seed_kepler();
+            return true;
+        },
+        "hydrogen prepare 2pz",
+        [shell] {
+            shell->hy()->debug_prepare_state(kP2Z);
+            return true;
+        },
+        "hydrogen prepare (2s + 2pz)",
+        [shell] {
+            shell->hy()->debug_prepare_superposition(kS2, kP2Z);
+            return true;
+        },
+        "hydrogen R",
+        [shell] {
+            shell->reset_simulation();
+            return true;
+        },
+        "hydrogen relax ended by key 1",
+        [shell, relax] {
+            return project_fault_relax_ended(
+                shell, relax, [shell] { shell->set_real_time(); }, [] {});
+        },
+        "hydrogen relax ended by the laser",
+        [shell, relax, laser_on, laser_off] {
+            return project_fault_relax_ended(shell, relax, laser_on,
+                                             laser_off);
+        },
+        "hydrogen relax ended by an E field",
+        [shell, relax, e_on, e_off] {
+            return project_fault_relax_ended(shell, relax, e_on, e_off);
+        },
+        "hydrogen relax ended by a B field",
+        [shell, relax, b_on, b_off] {
+            return project_fault_relax_ended(shell, relax, b_on, b_off);
+        });
+}
+
+// Hydrogen, decay still armed; each leg acts a batch after a skipped trial:
+// a key E and an n-shell made drop just the held interval; a key E and an
+// n-shell cancelled keep it. Then the acts.
+template <typename ShellT>
+void project_fault_hydrogen_drops(ShellT* shell, const char* name,
+                                  bool ok_in) {
+    const auto key_e = [shell] { shell->hy()->measure_energy_now(); };
+    const auto n_shell = [shell] { shell->hy()->measure_n_shell_now(); };
+    project_fault_measure_drop(
+        shell, name, "hydrogen key E", key_e,
+        [shell, name, ok_in, key_e, n_shell](bool e_ok) {
+            project_fault_measure_drop(
+                shell, name, "hydrogen n-shell", n_shell,
+                [shell, name, ok_in, key_e, n_shell, e_ok](bool n_ok) {
+                    project_fault_cancel_keeps(
+                        shell, name, "hydrogen key E", key_e,
+                        [shell, name, ok_in, n_shell, e_ok,
+                         n_ok](bool ce_ok) {
+                            project_fault_cancel_keeps(
+                                shell, name, "hydrogen n-shell", n_shell,
+                                [shell, name, ok_in, e_ok, n_ok,
+                                 ce_ok](bool cn_ok) {
+                                    project_fault_hydrogen_acts(
+                                        shell, name,
+                                        ok_in && e_ok && n_ok && ce_ok &&
+                                            cn_ok);
+                                });
+                        });
+                });
+        });
+}
+
+// Hydrogen 2pz, decay armed (a0, sim0 read at the prepare): trials skipped
+// back to back (the seam armed again in the poll that sees each skip, before
+// the next title batch) at the top pacing until the hold passes
+// kProjectFaultJumpHold, then once more at x1; each skip held all of pending
+// (a0's plus all sim time stepped since, within kProjectFaultClockTol), none
+// tried or dropped. The trial after them tries the hold and all accrued
+// since (one x1 title interval) and jumps: a photon since the last skip,
+// pending and held 0, nothing dropped since the prepare (the trial cleared
+// the hold before the jump's new state).
+template <typename ShellT, typename Next>
+void project_fault_jump_hold(ShellT* shell, const char* name,
+                             ProjectionAudit a0, double sim0, bool last,
+                             Next next) {
+    shell->arm_project_fault(true);
+    poll_until(
+        shell, 1, 15000, [shell] { return !shell->project_fault_armed(); },
+        [shell, name, a0, sim0, last, next] {
+            const ProjectionAudit at = shell->director().projection_audit();
+            const double sim_at = shell->director().sim_time();
+            const bool all_held =
+                at.tried_time == a0.tried_time &&
+                at.dropped_time == a0.dropped_time &&
+                at.held_time == at.pending_time &&
+                std::abs(at.pending_time - a0.pending_time - (sim_at - sim0)) <
+                    kProjectFaultClockTol;
+            if (all_held && !last) {
+                const bool past = at.held_time > kProjectFaultJumpHold;
+                shell->set_time_scale(past ? 1 : kTimeScaleMax);
+                project_fault_jump_hold(shell, name, a0, sim0, past, next);
+                return;
+            }
+            shell->set_time_scale(1);
+            const long long p_at = shell->hy()->photon_count();
+            poll_until(
+                shell, 1, 5000,
+                [shell, at] {
+                    return shell->director().projection_audit().tried_time !=
+                           at.tried_time;
+                },
+                [shell, name, a0, next, at, sim_at, p_at, all_held] {
+                    // Read before the batch after the trial's.
+                    const ProjectionAudit t =
+                        shell->director().projection_audit();
+                    const double since = shell->director().sim_time() - sim_at;
+                    const long long photons =
+                        shell->hy()->photon_count() - p_at;
+                    const bool long_hold =
+                        all_held && at.held_time > kProjectFaultJumpHold;
+                    const bool cleared =
+                        t.pending_time == 0.0 && t.held_time == 0.0;
+                    const bool none_dropped = t.dropped_time == a0.dropped_time;
+                    const bool drew_hold =
+                        std::abs(t.tried_time - at.tried_time -
+                                 (at.held_time + since)) <
+                        kProjectFaultClockTol;
+                    const bool ok = long_hold && photons >= 1 && cleared &&
+                                    none_dropped && drew_hold;
+                    std::fprintf(stderr,
+                                 "%s: hydrogen 2pz trial over a held "
+                                 "interval: %lld skips held %.4f of %.4f au "
+                                 "pending (all held: the prepare's + all "
+                                 "stepped, none tried or dropped %d), the "
+                                 "next trial jumped %d (its photons %lld), "
+                                 "pending and held 0 %d, "
+                                 "nothing dropped since the prepare %d, tried "
+                                 "the hold and all since %d (%.4f au since)  "
+                                 "[%s]\n",
+                                 name, at.trials_skipped - a0.trials_skipped,
+                                 at.held_time, at.pending_time,
+                                 all_held ? 1 : 0, photons >= 1 ? 1 : 0,
+                                 photons, cleared ? 1 : 0,
+                                 none_dropped ? 1 : 0, drew_hold ? 1 : 0,
+                                 since, ok ? "PASS" : "FAIL");
+                    next(ok);
+                },
+                [shell, name] {
+                    std::fprintf(stderr,
+                                 "%s: hydrogen no trial after the hold  "
+                                 "[FAIL]\n",
+                                 name);
+                    shell->request_exit(1);
+                });
+        },
+        [shell, name] {
+            std::fprintf(stderr,
+                         "%s: hydrogen title tick never tried a deposit  "
+                         "[FAIL]\n",
+                         name);
+            shell->request_exit(1);
+        });
+}
+
+// Hydrogen, decay still armed: prepare 2pz (a new state, nothing held), read
+// a0 and sim0, then project_fault_jump_hold from the top pacing.
+template <typename ShellT, typename Next>
+void project_fault_jump_window(ShellT* shell, const char* name, Next next) {
+    shell->hy()->debug_prepare_state(kP2Z);
+    const ProjectionAudit a0 = shell->director().projection_audit();
+    const double sim0 = shell->director().sim_time();
+    shell->set_time_scale(kTimeScaleMax);
+    project_fault_jump_hold(shell, name, a0, sim0, false, next);
+}
+
+// Hydrogen decay from the ground: nothing to emit, only the clock moves; then
+// a 2pz trial over a long hold, which jumps; then a new state (excite_n3) over
+// a held interval, then the other new states, cancelled measurements and
+// real-time switches.
+template <typename ShellT>
+void project_fault_decay_leg(ShellT* shell, const char* name, bool ok_in) {
+    auto* h = shell->hy();
+    h->debug_prepare_state(kS1);
+    h->set_decay(true);  // pending restarts at 0
+    project_fault_skip_window(
+        shell, name, "hydrogen", [shell, name, ok_in](bool skip_ok) {
+            project_fault_jump_window(shell, name, [shell, name, ok_in,
+                                                    skip_ok](bool jump_ok) {
+                project_fault_drop_window(
+                    shell, name, "hydrogen",
+                    [shell] { shell->hy()->excite_n3(); },
+                    [shell, name, ok_in, skip_ok, jump_ok](bool drop_ok) {
+                        project_fault_hydrogen_drops(
+                            shell, name,
+                            ok_in && skip_ok && jump_ok && drop_ok);
+                    });
+            });
+        });
+}
+
+// Laser readouts over a failed title-tick deposit: P(1s) and P(2pz) NaN for
+// that tick, the Rabi peak unchanged; the next ticks read them again.
+template <typename ShellT>
+void project_fault_laser_leg(ShellT* shell, const char* name, bool ok_in) {
+    auto* h = shell->hy();
+    h->debug_prepare_state(kS1);
+    h->set_laser_axis(LaserAxis::Z);
+    shell->sched().after(600, [shell, name, ok_in] {
+        const double peak0 = shell->hy()->peak_excited_population();
+        shell->arm_project_fault(true);  // the next title tick's deposit
+        poll_until(
+            shell, 1, 5000, [shell] { return !shell->project_fault_armed(); },
+            [shell, name, ok_in, peak0] {
+                auto* h = shell->hy();
+                const double g = h->laser_ground_population();
+                const double x = h->laser_excited_population();
+                const double peak = h->peak_excited_population();
+                shell->sched().after(600, [shell, name, ok_in, g, x, peak,
+                                           peak0] {
+                    auto* h = shell->hy();
+                    const double g2 = h->laser_ground_population();
+                    const double x2 = h->laser_excited_population();
+                    const bool unknown =
+                        std::isnan(g) && std::isnan(x) && peak == peak0;
+                    const bool back = g2 > 0.5 && x2 >= 0.0 && x2 < 0.5;
+                    const bool gpu = shell->director().gpu_ok();
+                    const bool ok = unknown && back && gpu;
+                    std::fprintf(stderr,
+                                 "%s: laser P(1s), P(2pz) over a failed "
+                                 "deposit = %g, %g (Rabi peak %g -> %g); next "
+                                 "ticks %.3f, %.3f, GPU path kept %d  [%s]\n",
+                                 name, g, x, peak0, peak, g2, x2, gpu ? 1 : 0,
+                                 ok ? "PASS" : "FAIL");
+                    h->set_laser_axis(LaserAxis::Off);
+                    project_fault_decay_leg(shell, name, ok_in && ok);
+                });
+            },
+            [shell, name] {
+                std::fprintf(stderr,
+                             "%s: laser title tick never tried a deposit  "
+                             "[FAIL]\n",
+                             name);
+                shell->request_exit(1);
+            });
+    });
+}
+
+// Prepare 2pz and field-ionize it until the absorbed-flux tally reads > 1%;
+// then paused (the tally cannot move) and, the batch drained, then().
+template <typename ShellT, typename Then>
+void project_fault_ionize(ShellT* shell, const char* name, Then then) {
+    shell->hy()->debug_prepare_state(kP2Z);
+    shell->hy()->set_efield_e0(kProjectFaultIonizeField);
+    shell->set_time_scale(kTimeScaleMax);
+    poll_until(
+        shell, 200, 60000,
+        [shell] { return shell->hy()->ionized_fraction() > 0.01; },
+        [shell, then] {
+            shell->hy()->set_efield_e0(0.0);
+            shell->set_time_scale(1);
+            shell->toggle_pause();
+            shell->sched().after(200, then);
+        },
+        [shell, name] {
+            std::fprintf(stderr, "%s: 2pz ionized <= 1%% in 60 s  [FAIL]\n",
+                         name);
+            shell->request_exit(1);
+        });
+}
+
+// A decay jump is a new state: over a fresh field-ionized psi, decay armed
+// and MCWF damping off (the no-jump branch would steer the psi onto its 2s
+// part, away from the photon), the first photon restarts the tally. Then
+// the laser leg (decay off, damping back on).
+template <typename ShellT>
+void project_fault_jump_leg(ShellT* shell, const char* name, bool ok_in) {
+    project_fault_ionize(shell, name, [shell, name, ok_in] {
+        auto* h = shell->hy();
+        const double before = h->ionized_fraction();
+        const long long p0 = h->photon_count();
+        h->set_mcwf_damping(false);
+        h->set_decay(true);
+        shell->toggle_pause();
+        shell->set_time_scale(kTimeScaleMax);
+        const auto report = [shell, name, ok_in, before, p0] {
+            auto* h = shell->hy();
+            const bool jumped = h->photon_count() > p0;
+            const double after = h->ionized_fraction();
+            const bool ok = jumped && after == 0.0;
+            std::fprintf(stderr,
+                         "%s: decay armed over a %.2f%% tally: photon %d, "
+                         "tally %.4f%% after it (restarted %d)  [%s]\n",
+                         name, before * 100.0, jumped ? 1 : 0, after * 100.0,
+                         ok ? 1 : 0, ok ? "PASS" : "FAIL");
+            shell->set_time_scale(1);
+            h->set_decay(false);
+            h->set_mcwf_damping(true);
+            project_fault_laser_leg(shell, name, ok_in && ok);
+        };
+        poll_until(
+            shell, 1, 120000,
+            [shell, p0] { return shell->hy()->photon_count() > p0; }, report,
+            report);
+    });
+}
+
+// A made n-shell is a new state in either verdict (a shell; or the deficit,
+// psi <- (1 - P) psi): over an ionized psi, paused, it restarts the tally.
+// Made on the psi found, then on fresh ionizations until the deficit is
+// drawn (a Born draw; at most `tries` in all). Then the jump leg.
+template <typename ShellT>
+void project_fault_deficit_leg(ShellT* shell, const char* name, bool ok_in,
+                               int tries) {
+    const double before = shell->hy()->ionized_fraction();
+    const long long c0 =
+        shell->director().projection_audit().measures_cancelled;
+    shell->hy()->measure_n_shell_now();  // no fault armed: this one measures
+    shell->sched().after(800, [shell, name, ok_in, tries, before, c0] {
+        const int n = shell->hy()->last_partial_outcome();
+        const double after = shell->hy()->ionized_fraction();
+        const bool made =
+            shell->director().projection_audit().measures_cancelled == c0;
+        const bool ok = made && before > 0.0 && after == 0.0;
+        std::fprintf(stderr,
+                     "%s: n-shell made over a %.2f%% tally: outcome %d, "
+                     "tally %.4f%% after it (restarted %d)  [%s]\n",
+                     name, before * 100.0, n, after * 100.0, ok ? 1 : 0,
+                     ok ? "PASS" : "FAIL");
+        shell->toggle_pause();
+        if (n != -1 && tries > 1) {
+            project_fault_ionize(shell, name, [shell, name, ok_in, ok, tries] {
+                project_fault_deficit_leg(shell, name, ok_in && ok, tries - 1);
+            });
+            return;
+        }
+        project_fault_jump_leg(shell, name, ok_in && ok);
+    });
+}
+
+// The absorbed-flux tally survives a cancelled measurement: field-ionize 2pz
+// until it reads > 1%, then, paused (the tally cannot move), key E over a
+// failed deposit leaves it exactly as it was and on the title (an outcome
+// would restart it); then the same for an n-shell after a reset and a fresh
+// ionization (a fresh title: no "cancelled"). Then the deficit leg on that
+// psi.
+template <typename ShellT>
+void project_fault_ionized_leg(ShellT* shell, const char* name, bool ok_in) {
+    shell->director().reset_simulation();  // a fresh title: no "cancelled"
+    project_fault_ionize(shell, name, [shell, name, ok_in] {
+        const double before = shell->hy()->ionized_fraction();
+        project_fault_cancel(
+            shell, name, "key E after ionization", "ionized",
+            [shell] { shell->hy()->measure_energy_now(); },
+            [shell, name, ok_in, before](bool e_ok) {
+                const double after = shell->hy()->ionized_fraction();
+                const bool e_kept = after == before;
+                std::fprintf(stderr,
+                             "%s: ionized %.2f%% -> %.2f%% over the cancelled "
+                             "key E (tally kept %d)  [%s]\n",
+                             name, before * 100.0, after * 100.0,
+                             e_kept ? 1 : 0, e_kept ? "PASS" : "FAIL");
+                shell->toggle_pause();
+                shell->director().reset_simulation();  // a fresh title again
+                project_fault_ionize(shell, name, [shell, name, ok_in, e_ok,
+                                                   e_kept] {
+                    const double before = shell->hy()->ionized_fraction();
+                    project_fault_cancel(
+                        shell, name, "n-shell after ionization", "ionized",
+                        [shell] { shell->hy()->measure_n_shell_now(); },
+                        [shell, name, ok_in, before, e_ok, e_kept](bool n_ok) {
+                            const double after =
+                                shell->hy()->ionized_fraction();
+                            const bool n_kept = after == before;
+                            std::fprintf(stderr,
+                                         "%s: ionized %.2f%% -> %.2f%% over "
+                                         "the cancelled n-shell (tally kept "
+                                         "%d)  [%s]\n",
+                                         name, before * 100.0, after * 100.0,
+                                         n_kept ? 1 : 0,
+                                         n_kept ? "PASS" : "FAIL");
+                            project_fault_deficit_leg(
+                                shell, name,
+                                ok_in && e_ok && e_kept && n_ok && n_kept, 6);
+                        });
+                });
+            });
+    });
+}
+
+// Still paused: an n-shell, then a key E, each made mid-relax, ends the relax;
+// an n-shell made mid key 3 relax (to 2p, deflated) ends that one. Then the
+// ionization leg.
+template <typename ShellT>
+void project_fault_relax_made(ShellT* shell, const char* name, bool ok_in) {
+    const auto relax = [shell] { shell->hy()->set_relaxing(); };
+    project_fault_made_ends_relax(
+        shell, name, "n-shell", relax,
+        [shell] { shell->hy()->measure_n_shell_now(); },
+        [shell, name, ok_in, relax](bool n_ok) {
+            project_fault_made_ends_relax(
+                shell, name, "key E", relax,
+                [shell] { shell->hy()->measure_energy_now(); },
+                [shell, name, ok_in, n_ok](bool e_ok) {
+                    project_fault_made_ends_relax(
+                        shell, name, "n-shell (key 3 relax)",
+                        [shell] { shell->hy()->relax_to_excited(); },
+                        [shell] { shell->hy()->measure_n_shell_now(); },
+                        [shell, name, ok_in, n_ok, e_ok](bool x_ok) {
+                            shell->toggle_pause();
+                            project_fault_ionized_leg(
+                                shell, name, ok_in && n_ok && e_ok && x_ok);
+                        });
+                });
+        });
+}
+
+// Paused (the relax cannot finish under the check): key E, then (after a
+// reset clears the "cancelled" label and the relax is re-entered) an n-shell
+// measurement over a failed deposit leave the relax on.
+template <typename ShellT>
+void project_fault_relax_leg(ShellT* shell, const char* name, bool ok_in) {
+    shell->toggle_pause();
+    shell->hy()->set_relaxing();
+    project_fault_cancel(
+        shell, name, "key E while relaxing", "relaxing",
+        [shell] { shell->hy()->measure_energy_now(); },
+        [shell, name, ok_in](bool e_ok) {
+            shell->director().reset_simulation();
+            shell->hy()->set_relaxing();
+            project_fault_cancel(
+                shell, name, "n-shell while relaxing", "relaxing",
+                [shell] { shell->hy()->measure_n_shell_now(); },
+                [shell, name, ok_in, e_ok](bool n_ok) {
+                    project_fault_relax_made(shell, name,
+                                             ok_in && e_ok && n_ok);
+                });
+        });
+}
+
+// An n-shell measurement over a failed deposit, the laser on: cancelled the
+// same way; (1s + 2pz) / sqrt 2 spans two shells, so both halves staying
+// means psi untouched. The next n-shell measures and cuts the laser.
+template <typename ShellT>
+void project_fault_partial_leg(ShellT* shell, const char* name, bool ok_in) {
+    auto* h = shell->hy();
+    h->debug_prepare_superposition(kS1, kP2Z);
+    h->set_laser_axis(LaserAxis::Z);
+    const int before = h->last_partial_outcome();
+    project_fault_cancel(
+        shell, name, "n-shell", "laser Z:",
+        [shell] { shell->hy()->measure_n_shell_now(); },
+        [shell, name, ok_in, before](bool cancel_ok) {
+            auto* h = shell->hy();
+            const int outcome = h->last_partial_outcome();
+            const double pg = h->probe_population(kS1);
+            const double pz = h->probe_population(kP2Z);
+            const bool untouched = outcome == before &&
+                                   project_fault_half(pg) &&
+                                   project_fault_half(pz);
+            const bool ok = cancel_ok && untouched;
+            std::fprintf(stderr,
+                         "%s: n-shell over a failed deposit: outcome %d -> "
+                         "%d, P(1s)=%.2f P(2pz)=%.2f  [%s]\n",
+                         name, before, outcome, pg, pz,
+                         untouched ? "PASS" : "FAIL");
+            const long long c1 =
+                shell->director().projection_audit().measures_cancelled;
+            h->measure_n_shell_now();  // no fault armed: this one measures
+            shell->sched().after(800, [shell, name, ok_in, ok, c1] {
+                const int n = shell->hy()->last_partial_outcome();
+                const bool none_cancelled =
+                    shell->director().projection_audit().measures_cancelled ==
+                    c1;
+                const bool cut = !project_fault_title_has(shell, "laser");
+                const bool measured = (n == 1 || n == 2) && none_cancelled;
+                std::fprintf(stderr,
+                             "%s: n-shell again: outcome %d, laser cut %d  "
+                             "[%s]\n",
+                             name, n, cut ? 1 : 0,
+                             measured && cut ? "PASS" : "FAIL");
+                project_fault_relax_leg(shell, name,
+                                        ok_in && ok && measured && cut);
+            });
+        });
+}
+
+// Key E over a failed deposit, the laser on: cancelled (no outcome; psi
+// untouched: both halves stay). The next key E measures, cuts the laser and
+// flushes once (the flush runs only with the drive off).
+template <typename ShellT>
+void project_fault_energy_leg(ShellT* shell, const char* name, bool ok_in) {
+    auto* h = shell->hy();
+    h->set_laser_axis(LaserAxis::Z);
+    const int before = h->last_measured_index();
+    project_fault_cancel(
+        shell, name, "key E", "laser Z:",
+        [shell] { shell->hy()->measure_energy_now(); },
+        [shell, name, ok_in, before](bool cancel_ok) {
+            auto* h = shell->hy();
+            const int outcome = h->last_measured_index();
+            const double ps = h->probe_population(kS2);
+            const double pz = h->probe_population(kP2Z);
+            const bool untouched = outcome == before &&
+                                   project_fault_half(ps) &&
+                                   project_fault_half(pz);
+            const bool ok = cancel_ok && untouched;
+            std::fprintf(stderr,
+                         "%s: key E over a failed deposit: outcome %d -> %d, "
+                         "P(2s)=%.2f P(2pz)=%.2f  [%s]\n",
+                         name, before, outcome, ps, pz,
+                         untouched ? "PASS" : "FAIL");
+            const ProjectionAudit b1 = shell->director().projection_audit();
+            h->measure_energy_now();  // no fault armed: this one measures
+            shell->sched().after(800, [shell, name, ok_in, ok, b1] {
+                const int idx = shell->hy()->last_measured_index();
+                const ProjectionAudit a1 = shell->director().projection_audit();
+                const bool none_cancelled =
+                    a1.measures_cancelled == b1.measures_cancelled;
+                const bool cut = !project_fault_title_has(shell, "laser");
+                const long long flushed = a1.flushes - b1.flushes;
+                const bool measured =
+                    (idx == kS2 || idx == kP2Z) && none_cancelled;
+                const bool ok_e = measured && cut && flushed == 1;
+                std::fprintf(stderr,
+                             "%s: key E again: outcome %d, laser cut %d, "
+                             "flushed %lld  [%s]\n",
+                             name, idx, cut ? 1 : 0, flushed,
+                             ok_e ? "PASS" : "FAIL");
+                project_fault_partial_leg(shell, name, ok_in && ok && ok_e);
+            });
+        });
+}
+
+// Hydrogen probe_population over a failed deposit: NaN; the next deposit
+// reads P(2s) of the prepared (2s + 2pz) / sqrt 2, about one half.
+template <typename ShellT>
+void project_fault_probe_leg(ShellT* shell, const char* name) {
+    auto* h = shell->hy();
+    shell->arm_project_fault(true);
+    const double p = h->probe_population(kS2);
+    const bool tried = !shell->project_fault_armed();
+    shell->arm_project_fault(false);
+    const double q = h->probe_population(kS2);
+    const bool gpu = shell->director().gpu_ok();
+    const bool ok = tried && std::isnan(p) && project_fault_half(q) && gpu;
+    std::fprintf(stderr,
+                 "%s: P(2s) over a failed deposit = %g (deposit tried %d), "
+                 "next deposit %.3f, GPU path kept %d  [%s]\n",
+                 name, p, tried ? 1 : 0, q, gpu ? 1 : 0, ok ? "PASS" : "FAIL");
+    project_fault_energy_leg(shell, name, ok);
 }
 
 // Shared arc tail: grab the frame, report, exit.
@@ -2113,11 +3817,16 @@ void register_verification_arcs(ShellT* the_shell) {
                                                    [shell, name](bool ok_t) {
                                 auto* m2 = shell->ml();
                                 const double c = m2->containment(6.0);
-                                const bool pass = ok_t && c > 0.9;
+                                // P is of the prepared state only while it
+                                // is on screen (leaving the GPU path drops it).
+                                const bool held = m2->shown() == 2;
+                                const bool pass = ok_t && held && c > 0.9;
                                 std::fprintf(stderr,
                                              "%s: P(r<6) = %.3f after "
-                                             "5 au real time  [%s]\n",
-                                             name, c, pass ? "PASS" : "FAIL");
+                                             "5 au real time, state on "
+                                             "screen %d  [%s]\n",
+                                             name, c, m2->shown() + 1,
+                                             pass ? "PASS" : "FAIL");
                                 shell->request_exit(pass ? 0 : 1);
                             });
                         },
@@ -2178,6 +3887,104 @@ void register_verification_arcs(ShellT* the_shell) {
                                        [shell, name] {
                         benzene_ring_leg(shell, name);
                     });
+                });
+            });
+        }},
+
+        // Glass shell of the nucleus balls follows the opacity dial down to
+        // nothing (render arc; CONTRACT for marker.frag + the shell stream).
+        {"--selftest-benzene-shell", +[](ShellT* shell, const char* name) {
+            shell->sched().after(1000, [shell, name] {
+                selftest_scene_wait_running(shell, "benzene", 0, [shell, name](
+                                                                     bool runs) {
+                    if (require_api(shell, name, shell->ml(), runs) == nullptr) {
+                        return;
+                    }
+                    shell->toggle_pause();
+                    shell->toggle_view_mode();
+                    if (shell->cloud_view()) {
+                        std::fprintf(stderr, "%s: no Surface view  [FAIL]\n",
+                                     name);
+                        shell->request_exit(1);
+                        return;
+                    }
+                    benzene_shell_step(shell, name, 0,
+                                       std::make_shared<ShellFrames>());
+                });
+            });
+        }},
+
+        // The z-odd chain: pi 3 asked for, pi 1..3 relax in turn, each in its
+        // mirror sector; the lowest one is stationary under real time.
+        {"--selftest-benzene-pi", +[](ShellT* shell, const char* name) {
+            shell->sched().after(1000, [shell, name] {
+                selftest_scene_wait_running(shell, "benzene", 0, [shell, name](
+                                                                     bool runs) {
+                    auto* ml = require_api(shell, name, shell->ml(), runs);
+                    if (ml == nullptr) {
+                        return;
+                    }
+                    const int top = kBenzenePi + kBenzenePiRungs - 1;
+                    shell->set_time_scale(kTimeScaleMax);
+                    ml->prepare(top);
+                    if (ml->pi_count() != 6 || ml->pending() != top) {
+                        std::fprintf(stderr,
+                                     "%s: pi chain of %d rungs, pending %d "
+                                     "(want 6, %d)  [FAIL]\n",
+                                     name, ml->pi_count(), ml->pending() + 1,
+                                     top + 1);
+                        shell->request_exit(1);
+                        return;
+                    }
+                    benzene_wait_state(shell, name, top, 900000, [shell, name] {
+                        benzene_pi_leg(shell, name);
+                    });
+                });
+            });
+        }},
+
+        // Probes fail closed: over a failed read-back (fault seam) the CPU-truth
+        // probes of H2+ (containment, core_proximity, mirror_purity,
+        // mirror_parity, <H_el>) and of hydrogen (<x>, <y>, <z>) give NaN, never
+        // a value off the stale CPU copy; the next read-back works and the GPU
+        // path stays.
+        {"--selftest-probe-fault", +[](ShellT* shell, const char* name) {
+            shell->sched().after(1000, [shell, name] {
+                selftest_scene_wait_running(shell, "h2plus", 0, [shell, name](
+                                                                    bool runs) {
+                    if (require_api(shell, name, shell->ml(), runs) == nullptr ||
+                        require_api(shell, name, shell->ro()) == nullptr) {
+                        return;
+                    }
+                    probe_fault_h2p_leg(shell, name);
+                });
+            });
+        }},
+
+        // A failed state projection (project seam) feeds no stale deposit to
+        // physics: hydrogen probe_population gives NaN; key E and an n-shell
+        // measurement are cancelled (psi, the laser, a relax and the
+        // ionization tally untouched, nothing drawn, the title says so);
+        // made ones end the drive (key E then flushes once) and the relax
+        // (key 2; an n-shell also key 3's), a made n-shell restarts the
+        // tally, as a decay jump does; the laser readouts are NaN for that
+        // title tick; a decay trial is skipped and its interval held for the
+        // next trial (a new state drops it: prepares, made measurements,
+        // resets, relax exits; key 1, an E or a B field or the laser
+        // switched on in real time and a cancelled measurement keep it; a
+        // re-arm drops all pending); then the trap's key E, decay trial and
+        // hold. No device loss: the scene keeps the GPU path.
+        {"--selftest-project-fault", +[](ShellT* shell, const char* name) {
+            run_when_manifold_ready(shell, [shell, name] {
+                auto* h = require_api(shell, name, shell->hy());
+                if (h == nullptr) {
+                    return;
+                }
+                h->set_decay(false);  // no trials, no jumps before the jump leg
+                h->set_laser_axis(LaserAxis::Off);
+                h->debug_prepare_superposition(kS2, kP2Z);
+                shell->sched().after(800, [shell, name] {
+                    project_fault_probe_leg(shell, name);
                 });
             });
         }},

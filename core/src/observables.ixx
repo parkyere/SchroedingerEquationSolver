@@ -349,6 +349,20 @@ inline void project_mirror_sector(Field3D& f, const MirrorSector& s) {
     f.data() = std::move(out);
 }
 
+// f <- (f + sign * f(mirror r)) / 2 along `axis`: its even (sign +1) or odd
+// (-1) part. Not renormalized.
+inline void project_mirror_parity(Field3D& f, int axis, int sign) {
+    const Grid3D& grid = f.grid();
+    const double s = static_cast<double>(sign);
+    std::vector<std::complex<double>> out(f.data().size());
+    parallel_for_each_cell(grid, [&](int i, int j, int k, int flat) {
+        const std::size_t n = static_cast<std::size_t>(flat);
+        out[n] = 0.5 * (f.data()[n] +
+                        s * f.data()[mirror_detail::image(grid, i, j, k, 1 << axis)]);
+    });
+    f.data() = std::move(out);
+}
+
 // Sector whose component has the lowest <H> among those holding at least
 // `floor` of the norm (fewer than two such: the heaviest one). For a level
 // pair split across two sectors that is the lower member when each component

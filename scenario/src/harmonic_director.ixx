@@ -6,6 +6,7 @@ module;
 #include <cmath>
 #include <cstdio>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <vector>
 export module ses.scenario.harmonic_director;
@@ -115,15 +116,19 @@ protected:
             return;
         }
         pending_measure_ = false;
-        const int n = measure_energy_collapse(atom_);
-        if (n >= 0) {
-            flush_collapse_error(n);
-            write_display_texture();
-            last_measure_ = strf("{} (E = {:.2f} eV)", kTrapStates[n].name,
-                                 atom_.state_energy(n) * kHaToEv);
+        if (const std::optional<int> got = measure_energy_collapse(atom_)) {
+            const int n = *got;
+            if (n >= 0) {
+                flush_collapse_error(n);
+                write_display_texture();
+                last_measure_ = strf("{} (E = {:.2f} eV)", kTrapStates[n].name,
+                                     atom_.state_energy(n) * kHaToEv);
+            } else {
+                // Deficit = untracked bound ladder (N > 3), not continuum.
+                last_measure_ = "outside tracked ladder (N > 3)";
+            }
         } else {
-            // Deficit = untracked bound ladder (N > 3), not continuum.
-            last_measure_ = "outside tracked ladder (N > 3)";
+            cancel_measurement();
         }
         title_dirty_ = true;
     }
@@ -144,7 +149,10 @@ protected:
         }
         engine_.wait_async();  // the deposit needs the batch's memory visible
         assert(proj_ready_);   // trials read the project_psi deposit
-        engine_.project_psi();
+        if (!engine_.project_psi()) {
+            skip_decay_trial();
+            return;
+        }
         run_collective_decay_trial(atom_, 0);
     }
 
@@ -210,7 +218,7 @@ private:
             if (!ensure_manifold()) {
                 return;
             }
-            decay_accum_dt_ = 0.0;  // no hazard accrues while off
+            restart_decay_clock();
         }
         decay_on_ = !decay_on_;
         // Flush-table residency ends with decay (atom policy).
@@ -219,12 +227,12 @@ private:
         }
     }
 
+    // The outcome, not the request, ends any relax.
     void measure_energy_now() {
         if (!ensure_manifold()) {
             return;
         }
         pending_measure_ = true;
-        stepping_ = BaseStepping::RealTime;
     }
 
     void excite_next() {
@@ -237,6 +245,7 @@ private:
                                std::size(kCycle)];
         ++excite_cycle_;
         atom_.collapse_onto(engine_, idx);
+        new_state();
         flush_collapse_error(idx);
         cpu_is_truth_ = false;
         stepping_ = BaseStepping::RealTime;

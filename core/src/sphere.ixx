@@ -1,7 +1,9 @@
 module;
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <numbers>
+#include <span>
 #include <vector>
 export module ses.sphere;
 export import ses.marching_cubes;
@@ -61,6 +63,47 @@ inline Mesh sphere_mesh(Vec3d center, double radius, int rings, int segments) {
         emit(at(rings - 1, j + 1));
     }
     return m;
+}
+
+// Marker ball as its glass shell is drawn.
+struct ShellBall {
+    Vec3d center;
+    double radius{};
+    float r{1.0f};
+    float g{1.0f};
+    float b{1.0f};
+    float opacity{1.0f};
+};
+
+inline constexpr int kShellStride = 10;  // xyz, normal, rgb, opacity
+
+// Vertex stream of the shells, list order; a ball of opacity <= 0 has none.
+inline std::vector<float> shell_soup(std::span<const ShellBall> balls, int rings,
+                                     int segments) {
+    const auto lit = [](const ShellBall& b) { return b.opacity > 0.0f; };
+    const auto n_lit =
+        static_cast<std::size_t>(std::ranges::count_if(balls, lit));
+    std::vector<float> out;
+    for (const ShellBall& ball : balls) {
+        if (!lit(ball)) {
+            continue;
+        }
+        const Mesh m = sphere_mesh(ball.center, ball.radius, rings, segments);
+        if (out.empty()) {
+            // same rings x segments for every ball: one allocation
+            out.reserve(n_lit * m.vertices.size() * kShellStride);
+        }
+        for (std::size_t i = 0; i < m.vertices.size(); ++i) {
+            const Vec3d& p = m.vertices[i];
+            const Vec3d& n = m.normals[i];
+            out.insert(out.end(),
+                       {static_cast<float>(p.x), static_cast<float>(p.y),
+                        static_cast<float>(p.z), static_cast<float>(n.x),
+                        static_cast<float>(n.y), static_cast<float>(n.z), ball.r,
+                        ball.g, ball.b, ball.opacity});
+        }
+    }
+    return out;
 }
 
 // Unit OUTWARD normals (shaft radial, base caps -d, cone head); triangles CCW

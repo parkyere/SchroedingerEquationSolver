@@ -48,6 +48,34 @@ constexpr bool ladder_certified(std::span<const bool> met, int k) noexcept {
     return std::all_of(upto.begin(), upto.end(), [](bool b) { return b; });
 }
 
+// Rungs [base, base + count) of a chain (benzene: sigma 0..11, then the
+// z-odd pi chain): walks, chain order and verdicts stay on one track.
+struct LadderTrack {
+    int base = 0;
+    int count = 0;
+    constexpr bool holds(int k) const noexcept {
+        return k >= base && k < base + count;
+    }
+};
+
+// Track of rung k: the first `first` rungs, then the next `second`.
+constexpr LadderTrack ladder_track(int k, int first, int second) noexcept {
+    return k < first ? LadderTrack{0, first} : LadderTrack{first, second};
+}
+
+// ladder_certified over track t's own rungs (k on t).
+constexpr bool track_certified(std::span<const bool> met, LadderTrack t,
+                               int k) noexcept {
+    return ladder_certified(met.subspan(static_cast<std::size_t>(t.base),
+                                        static_cast<std::size_t>(t.count)),
+                            k - t.base);
+}
+
+// Rung k waits on the chain in flight (pending = its top, -1 idle).
+constexpr bool awaits_relax(int k, int pending, LadderTrack t) noexcept {
+    return pending >= 0 && t.holds(k) && t.holds(pending) && k <= pending;
+}
+
 // What psi holds and which relax runs.
 struct LadderCursor {
     int shown = -1;   // ladder state psi was last set to; -1 = none
@@ -90,6 +118,34 @@ struct LadderCursor {
     constexpr LadderStep down() const noexcept {
         return ladder_down(shown, pending());
     }
+    // The walk on track t: a state of another track counts as none.
+    constexpr LadderStep up(LadderTrack t) const noexcept {
+        return from_track(
+            ladder_up(to_track(shown, t), to_track(pending(), t), t.count), t);
+    }
+    constexpr LadderStep down(LadderTrack t) const noexcept {
+        return from_track(ladder_down(to_track(shown, t), to_track(pending(), t)),
+                          t);
+    }
+    // next_relax on track t (prepared covers it); -1 also for a request on
+    // another track.
+    constexpr int next_relax(std::span<const bool> prepared,
+                             LadderTrack t) const noexcept {
+        if (!t.holds(want)) {
+            return -1;
+        }
+        const int next = ladder_next(
+            prepared.subspan(static_cast<std::size_t>(t.base),
+                             static_cast<std::size_t>(t.count)),
+            want - t.base);
+        return next < 0 || next + t.base == target ? -1 : next + t.base;
+    }
+    static constexpr int to_track(int k, LadderTrack t) noexcept {
+        return t.holds(k) ? k - t.base : -1;
+    }
+    static constexpr LadderStep from_track(LadderStep s, LadderTrack t) noexcept {
+        return s.accepted ? LadderStep{true, s.target + t.base} : s;
+    }
 };
 
 // <P_z> of a captured state -> +1 (even, sigma), -1 (odd, pi), 0 (mixed:
@@ -119,6 +175,15 @@ std::string ladder_label(int k, int core_states, int z_parity, bool certified) {
                 break;
         }
     }
+    if (!certified) {
+        s += " ~unconverged";
+    }
+    return s;
+}
+
+// "pi 2"; uncertified as in ladder_label.
+std::string pi_label(int j, bool certified) {
+    std::string s = "pi " + std::to_string(j + 1);
     if (!certified) {
         s += " ~unconverged";
     }

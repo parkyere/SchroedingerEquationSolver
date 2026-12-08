@@ -85,16 +85,20 @@ struct DeviceContext {
     // Set on first engine submit/fence failure; further submits skip and the
     // director falls back to the CPU path.
     bool device_lost = false;
-    // Fault-injection seam for the failure-path selftests (vkcheck): each
-    // flag is ONE-SHOT and consumed at the exact site the real failure would
-    // be detected, so the production error handling is what gets exercised.
-    // Unarmed cost: one bool test per site. The app never arms it.
+    // Fault-injection seam for the failure-path selftests: each flag is
+    // ONE-SHOT and consumed where the real failure would be detected
+    // (`project` re-arms `begin` for the deposit's own begin), so the
+    // production error handling is what gets exercised.
+    // Unarmed cost: one bool test per site. vkcheck arms it; in the app only
+    // the arcs --selftest-probe-fault (begin) and --selftest-project-fault
+    // (project) do.
     struct FaultInjector {
         int submit_fail_after = -1;  // >= 0: the (n+1)-th next submit fails
         bool begin = false;          // next OneShot begin fails
         bool vkfft = false;          // next VkFFTAppend fails
         bool async_begin = false;    // next step_async begin fails
         bool async_end = false;      // next step_async end fails
+        bool project = false;  // the first project_psi to reach its begin fails there
         bool take_submit() noexcept {
             if (submit_fail_after < 0) {
                 return false;

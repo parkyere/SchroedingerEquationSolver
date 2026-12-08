@@ -46,17 +46,29 @@ for any testable logic.
   resize and a minimize/restore.
 
 - **[verify] Leaving the GPU path (2026-11-20/21).** Every director leaves it
-  on the frame after `device_lost` latches, and at the first upload / readback
-  / download that fails (2D scenes: each step loop finishes its batch on the
-  CPU from the last good `psi_`; spins; the 3D base family through
-  `BaseDirector::leave_gpu_path` and its `after_leaving_gpu` hook, which the
-  potential / field-table / state upload failures share; H2+ also returns its
-  rotor to the boot axis, the only one the CPU steps in). On a live device the
-  exit gives back what only the GPU path used -- surface buffers, relax
-  tables, the molecule scenes' cached states, hydrogen's deflation set and
-  jump scratch; on a latched one the handles are forgotten instead. All
-  compile-checked only -- a failure cannot be provoked without a device. The
-  vkcheck fault seam (`ctx.fault`) could drive a director-level check.
+  at the next `run_frame` after `device_lost` latches (the 2D scenes when they
+  next step, the only time they check the latch), and every one but spins at
+  the first failure of an upload / readback / download it cannot run without
+  (2D scenes: each step loop finishes its batch on the CPU from the last good
+  `psi_`; landau2d / doubleslit2d keep the GPU path when the boot upload of
+  `psi_` is refused (`psi_` stays dirty) and leave if the first batch's
+  re-upload fails too; spins only on the latch: its engines' `upload` and step
+  calls return `void`, and a failed `begin` latches no `device_lost`; the 3D
+  base family through `BaseDirector::leave_gpu_path` and its
+  `after_leaving_gpu` hook, which the potential / field-table / state upload
+  failures share; H2+ also returns its rotor to the boot axis, the only one
+  the CPU steps in). On a live device the exit gives back what only the GPU
+  path used -- surface buffers, relax tables, the molecule scenes' cached
+  states, hydrogen's deflation set and jump scratch; on a latched one the
+  handles are forgotten instead. All compile-checked only -- a failure cannot
+  be provoked without a device. The vkcheck fault seam (`ctx.fault`) could
+  drive a director-level check: two arcs (2026-12-07) arm it from the app,
+  `--selftest-probe-fault` its `begin` flag around the 3D psi probes' readback
+  and `--selftest-project-fault` its `project` flag around a state
+  projection's deposit (hydrogen, the trap). A failed `begin` latches no
+  `device_lost`: the caller sees the failure (`ensure_cpu_current` /
+  `project_psi` return false) and the scene keeps the GPU path, so neither
+  exercises an exit.
 
 - **[low] What a scene on the CPU path still holds on the device.** After
   `leave_gpu_path()` the engine's core stays allocated until the scene is
@@ -324,8 +336,10 @@ for any testable logic.
   이 "never wall-clock" 계약과 모순; `--selftest-qdot` 무제한 폴링(행 가능);
   `kArcSpecs`/`kArcs` 두 테이블이 강제되지 않음 → 한 테이블 + `static_assert`.
   프롤로그/에필로그 반복(~20/~38회).
-- **[scenario] HydrogenDirector**: 40개 가상함수 API, `stepping_ = RealTime` 직접
-  대입 13곳(NVI "모든 복귀 경로가 다이얼을 지운다"는 문서 주장과 불일치),
+- **[scenario] HydrogenDirector**: 42개 가상함수 API, NVI `set_real_time()` 밖에서
+  실시간으로 두는 곳 12곳(`stepping_ = RealTime` 직접 대입 6곳, `leave_relax()` 5곳,
+  키 E 결과가 거치는 base `measure_energy_collapse` 1곳;
+  NVI "모든 복귀 경로가 다이얼을 지운다"는 문서 주장과 불일치),
   base 본문 5개 중복. `FieldState/LaserDrive/AtlasBuilder` 추출 + `enter_real_time()`.
   `AtomModel`의 resident-cache API ~70줄과 hydrogen의 fp16 "atlas precision"
   로그는 orbital-free 리팩터 이후 데드 코드.
@@ -539,14 +553,14 @@ for any testable logic.
 
 **빌드·문서·주석**
 - **[build]** `vk_render.ixx` `kAccumCap = 512`가 `viz/CMakeLists.txt` `_ses_viz_accum_cap`의 손 복제(어긋나면 early-out 임계≠셰이더 cap)이고 `-DSES_MAX_MARKERS`는 `volume.frag`에만 전달 → `target_compile_definitions(ses_viz …)`로 호스트 상수를 같은 CMake 변수에서 받고 모든 `viz_ubo` importer에 -D 전달.
-- **[build]** `app/CMakeLists.txt` `SES_ARC_TESTS`가 37개 아크를 `kArcSpecs`와 따로 손으로 나열(대조 없음; 개명 시 po 오류 모달이 ctest를 TIMEOUT(600 s, benzene-ring은 1200 s)까지 막음)하고 `enable_testing()`이 `SES_BUILD_TESTS`에 묶여 OFF면 0개 등록에도 'registered' 출력 → `file(STRINGS)`로 `kArcSpecs`에서 생성, OFF면 `FATAL_ERROR`.
+- **[build]** `app/CMakeLists.txt` `SES_ARC_TESTS`가 41개 아크를 `kArcSpecs`와 따로 손으로 나열(대조 없음; 개명 시 po 오류 모달이 ctest를 TIMEOUT(600 s, benzene-ring·benzene-pi는 1200 s)까지 막음)하고 `enable_testing()`이 `SES_BUILD_TESTS`에 묶여 OFF면 0개 등록에도 'registered' 출력 → `file(STRINGS)`로 `kArcSpecs`에서 생성, OFF면 `FATAL_ERROR`.
 - **[build]** `.vscode/launch.json` F5 구성이 `linux-clang22`(`linux-release` 상속, `CMAKE_BUILD_TYPE=Release`) 바이너리를 gdb로 띄우나 어떤 CMake 파일·프리셋도 `-g`를 넣지 않아 DWARF가 없음 — 소스 중단점·지역 변수를 볼 수 없음 → `RelWithDebInfo` 프리셋(예: `linux-clang22-dbg`)을 추가해 launch/tasks를 그쪽으로.
 - **[build]** `CMakePresets.json` `linux-clang22` description은 AOCC(clang-17 기반)가 constexpr `std::complex` 산술을 못 해 `complex_test`가 실패한다고 하나, `complex_test.cpp`는 clang+libstdc++에서 그 고정값을 `const`(런타임)로 돌려 현재 트리에선 그 실패가 불가 → 실제 사유로 고치거나 그 문장 삭제.
 - **[build]** `vcpkg.json`의 `vulkan-loader`는 어떤 타깃도 링크하지 않음(volk가 런타임에 시스템 로더를 열고 `Vulkan::Vulkan`은 주석으로 금지) → 삭제하거나, 포트가 전이적으로 끌어온다면 남기되 `$comment`로 이유를 적을 것.
 - **[build]** viz 전용 `viz_ubo`·`viz_util`이 `solver/shaders`에 있고 `ses_bake_shader`는 모든 베이크를 모든 모듈에 DEPENDS → viz 모듈 수정이 solver 커널 전부를(`complex` 수정은 viz 전부를) 재베이크하고 `bin2h.cmake`의 무조건 `file(WRITE)`로 `engine_blobs.ixx` importer까지 재컴파일 → 모듈을 계층별로 나누고, 내용이 같으면 헤더 미갱신.
 - **[docs]** `README.md` validation layer 절은 Windows cmd `set` 줄과 `x64-windows-static\bin` 경로뿐(Verification 절도 'as above'로 참조)이라 Linux 레시피가 없음 → vcpkg 포트의 Linux 매니페스트 경로를 확인해 `SES_VK_VALIDATION`·`VK_ADD_LAYER_PATH`·`VK_LOADER_LAYERS_ENABLE` `export` 블록 추가.
 - **[tests]** `emission_test` PhotonSampling 머리말과 `fft_test` `deterministic_signal` 주석이 문서에 없는 "repo no-RNG rule"을 인용하고 PhotonSampling을 유일한 예외라 하나 `mcwf_test`·`spin_test`·`spinlattice_test`도 고정 시드 `std::mt19937`을 쓴다 → 규칙(고정 시드 허용)을 `TDD_RULES.md`에 명문화하거나 두 주석의 인용 삭제.
-- **[viz]** glass-shell `marker_pipe_` 드로우는 `in.cloud` 게이트 없이 Cloud에도 그려지고, Cloud에서는 그 앞에 depth를 쓰는 패스가 없어 안개 없이 raymarch 구 위에 얹힌다(`Marker`·`ensure_marker_vbuf`·`SceneMarker` 주석은 2026-12-05에 이 동작대로 정정). 벤젠 'Atoms opacity' 다이얼은 raymarch 구만 흐리게 하고 껍질은 다이얼을 받지 않는다(`marker.frag`: 알파 0.06 + 0.50·프레넬에 중심 글린트): 다이얼 최소값 0.05에서도 테두리와 글린트가 남는다 → 의도면 유지, 아니면 `!in.cloud`로 게이트하거나(마커가 있는 Cloud 씬 전부에서 껍질이 빠짐) 껍질 알파에 다이얼 값을 곱함(`marker.frag`에 opacity 입력이 없어 정점 속성이나 uniform이 필요).
+- **[viz]** glass-shell `marker_pipe_` 드로우는 `in.cloud` 게이트 없이 Cloud에도 그려지고, Cloud에서는 그 앞에 depth를 쓰는 패스가 없어 안개 없이 raymarch 구 위에 얹힌다(`Marker`·`ensure_marker_vbuf`·`SceneMarker` 주석은 이 동작대로). 껍질 알파와 색은 공의 opacity를 곱한다(정점 속성, `ses::glass_shell`이 `marker.frag`의 거울): 다이얼 0에서 공과 껍질이 함께 사라지고, opacity 1인 마커(벤젠 외 모든 씬)의 껍질은 전과 같다 → Cloud에서 껍질을 뺄지는 시각 판단.
 
 ## 2026-12-05 벤젠 Excite 사다리 — 미해결 항목 (수정분은 git log 참조)
 
@@ -556,16 +570,92 @@ for any testable logic.
 - **[solver/scenario]** `Engine::inner_with_psi`·`add_state_into_psi`·`scale`·`copy_into_psi`는 실패를 반환하지 않는다(one-shot begin 실패는 `device_lost`도 래치하지 않음). `MoleculeDirectorBase::project_out`·`combine_basis`가 그 위에 서 있어 그 실패는 다음 norm 판독까지 조용히 지나가고, 디렉터의 relax 실패 분기(`stop_chain`·`cancel_relax` 복원)는 폴트 계약이 없어 무검증이다(`run_relax_batch` 주석이 이 항목을 가리킴) → 네 연산에 `[[nodiscard]] bool`, 디렉터는 `fail()` 보고, `DeviceContext::fault`로 겨눈 vkcheck 계약.
 - **[scenario]** 사다리 relax 중에는 Surface 뷰를 거부한다(Tab 무시, 패널 버튼 비활성, `--selftest-benzene-ring`이 고정): psi가 대부분 직교화된 작업 벡터이고 표면 버퍼를 relax 테이블에 내주기 때문. 이 변경 전에는 ITP relax 중 Tab을 받았다 → 유지하거나, 재시작 벡터 구간(`!orthogonalized()`)에서만 허용.
 - **[scenario]** 코어 밴드 6상태는 폭 ~1 mHa인데 허용오차 1e-3·블록 τ = 0.5의 분해능은 ~4 mHa라 밴드 안 멤버를 가르지 못한다: 라벨은 `C 1s core k/6`, 순서는 에너지순이 아니라 발견순(거울 섹터 정제가 섹터 사이 혼합은 막지만, 코어가 둘씩 든 두 섹터 (+,+,+)·(−,+,+) 안의 2×2 회전은 통과) → 멤버별로 가르려면 더 긴 블록(격자에서 정확한 대칭은 거울 3개 D2h뿐이라 D6h 섹터 사영은 근사).
-- **[scenario]** `Reset (R)`이 캐시된 사다리 상태를 모두 버린다(`after_reset`→`free_state_buffers`; 12상태를 다시 오르는 데 ~310 s) → Reset은 psi만 되돌리고 캐시는 geometry 변경에서만 버릴지 결단.
+- **[scenario]** `Reset (R)`이 캐시된 사다리 상태를 두 체인 모두 버린다(`after_reset`→`free_state_buffers`, σ 12 + π 6; σ 12상태를 다시 오르는 데 ~310 s, 18상태 전부는 진단 실행 한 번에 997 s(부팅 포함)) → Reset은 psi만 되돌리고 캐시는 geometry 변경에서만 버릴지 결단.
 - **[app]** `main.cpp` `scene_static`(누적 프레임 키)이 마커 필드(위치·반지름·색·opacity)를 하나도 비교하지 않는다. 벤젠은 오버레이 곡선이 있어 누적이 꺼져 있으므로 잠복이나, 오버레이 없는 씬이 opacity 다이얼을 얻으면 누적이 켜진 정지 장면에서 바뀐 마커가 누적 평균에 프레임당 1/n로만 섞이고, 누적이 `kAccumCap`(512)에 이른 뒤에는 프레임을 다시 그리지 않아 화면에 닿지 않는다 → 키에 마커 필드 추가.
-- **[viz/tests]** 반투명 마커 합성(`volume.frag.slang` 레이어 목록 `kMaxLayers = 8`, `marker_col.w`)에 픽셀 수준 계약이 없다: 검증은 `--dump-frame` BMP를 눈으로 본 것뿐 → 오프스크린 프레임에서 구 중심 픽셀의 opacity 1 / 0.5 / 최소값 단언.
+- **[viz/tests]** 반투명 마커 합성(`volume.frag.slang` 레이어 목록 `kMaxLayers = 8`, `marker_col.w`)에 픽셀 수준 계약이 없다: 검증은 `--dump-frame` BMP를 눈으로 본 것뿐이다(`--selftest-benzene-shell`의 프레임 판독은 Surface 뷰의 유리 껍질만 잰다) → 같은 판독(`grab_frame`·`changed_pixels`)으로 Cloud 뷰 구 중심 픽셀의 opacity 1 / 0.5 / 0 단언.
 - **[app]** `--selftest-trapdecay`가 P5000에서 벽시계 경계에 걸려 불안정하다(이 변경과 무관: 변경 전 프로덕션에서 2026-12-04 실패, 2026-12-05 통과, 2026-12-06 4회 중 0회 통과; 같은 날 변경 트리는 8회 중 1회): 아크가 `set_time_scale(kTimeScaleMax)`를 부르지 않고 30 s 벽시계 창에 기대는데 첫 허용 점프가 211번째 추첨이고 실패한 실행의 창 안 추첨은 ~187회 → 명시적 페이싱 + 시뮬레이션 시간 창.
-- **[core/scenario]** 사다리 계단 k의 잔차는 아래 계단들을 디플레이트한 연산자 P U P의 것이다: 아래 계단 하나가 허용오차를 놓쳐 혼합이면, 위 계단의 잔차가 작아도 H의 고유상태라는 보증이 아니다. 지금은 라벨의 판정 상속(`ladder_certified`: 놓친 계단과 그 위 전부가 `~unconverged`)으로 표시만 보수적으로 한다. `MoleculeApi::converged(k)`는 그 계단 자신의 플래그만 읽는다 → 계단마다 디플레이션 없는 탐침 블록(U 한 블록 뒤 ‖(U − θ)ψ‖)으로 직접 재면 상속 없이 계단별 판정이 된다.
-- **[scenario]** 허용오차를 놓친 계단은 다시 이완할 길이 없다: `prepared`로 캐시돼 이후 요청은 `show_cached`만 타고, `Reset (R)`은 12상태를 모두 버린다 → 플래그된 계단에 한해 캐시 상태에서 재시작하는 재이완을 둘지 결단(그 위 계단의 캐시는 함께 버려야 함).
+- **[core/scenario]** 사다리 계단 k의 잔차는 같은 체인의 아래 계단들을 디플레이트한(π 체인은 z-짝수 부분도 덜어낸) 연산자 P U P의 것이다: 아래 계단 하나가 허용오차를 놓쳐 혼합이면, 위 계단의 잔차가 작아도 H의 고유상태라는 보증이 아니다. 지금은 라벨의 판정 상속(`track_certified`: 같은 체인에서 놓친 계단과 그 위 전부가 `~unconverged`; π 체인은 σ 계단을 디플레이트하지 않으므로 σ의 판정을 물려받지 않는다)으로 표시만 보수적으로 한다. `MoleculeApi::converged(k)`는 그 계단 자신의 플래그만 읽는다 → 계단마다 디플레이션 없는 탐침 블록(U 한 블록 뒤 ‖(U − θ)ψ‖)으로 직접 재면 상속 없이 계단별 판정이 된다.
+- **[scenario]** 허용오차를 놓친 계단은 다시 이완할 길이 없다: `prepared`로 캐시돼 이후 요청은 `show_cached`만 타고, `Reset (R)`은 18상태(σ 12 + π 6)를 모두 버린다 → 플래그된 계단에 한해 캐시 상태에서 재시작하는 재이완을 둘지 결단(같은 체인에서 그 위 계단의 캐시는 함께 버려야 함).
 - **[scenario]** `cancel_relax`의 복원 분기(직교화 구간에서 끊기면 psi를 q_0로 되돌리고 `show_device_psi`로 화면을 갱신)는 게이트가 없다: `--selftest-benzene-ring`은 막 시작한 relax(첫 Reduce 전, 복원 없음)를 키 1과 M으로 끊는 경우만 지나고, 아크는 시퀀서 phase를 겨눌 수 없다 → `MoleculeApi`에 작업 벡터 여부 탐침을 두고 직교화 구간에서 키 1 → `shown() == -1`·real time 후 norm 보존·화면 peak 갱신을 단언.
-- **[scenario/tests]** 디렉터가 사다리 판정을 순수 함수에 잇는 배선은 상시 게이트가 없다: 라벨(`orbital_name`)이 `ladder_certified` 대신 그 계단 자신의 플래그만 읽어도(아크는 라벨을 읽지 않음), `complete_relax`가 `converged_`를 늘 참으로 적어도(실제 실행에는 허용오차를 놓친 계단이 없음), `advance_chain()`이 `next_relax` 대신 `ladder_next`로 날고 있는 계단을 다시 시작해도(같은 계단의 재시작은 API로 보이지 않음) 유닛·아크가 모두 통과한다. 아크가 고정하는 것은 계단별 플래그가 `converged(k)`까지 닿는다는 것뿐이다 → 계단 하나를 미수렴으로 끝내는 폴트 심 아크, relax 시작 횟수 탐침.
+- **[scenario/tests]** 디렉터가 사다리 판정을 순수 함수에 잇는 배선은 상시 게이트가 없다: 라벨(`orbital_name`)이 `track_certified` 대신 그 계단 자신의 플래그만 읽어도(다른 벤젠 아크는 라벨을 읽지 않고, `--selftest-benzene-pi`가 읽는 π 1..3 이름은 세 계단 모두 수렴하는 실행이라 상속 판정과 자기 플래그가 같은 이름을 낸다), `complete_relax`가 `converged_`를 늘 참으로 적어도(실제 실행에는 허용오차를 놓친 계단이 없음), `advance_chain()`이 `next_relax`를 거치지 않고 진행 중 제외 없이 트랙의 가장 낮은 미준비 계단을 골라(예: 트랙 구간에 `ladder_next`) 날고 있는 계단을 다시 시작해도(같은 계단의 재시작은 API로 보이지 않음; `next_relax` 안의 제외 `next + t.base == target`을 지우는 변이는 유닛 `LadderTrack.ChainOrderStaysOnTheTrack`이 잡는다) 유닛·아크가 모두 통과한다. 아크가 고정하는 것은 아크가 이완한 계단(σ 1..8, π 1..3)의 `converged(k)`가 참이라는 것(놓친 계단이 없으니 `converged_`를 무시하고 `prepared(k)`만 돌려주는 `converged(k)`도 통과한다), 체인이 트랙 안에서 맨 아래 미준비 계단부터 요청한 계단까지 차례로 오른다는 것과 그 트랙 한정(π 요청이 σ 계단을 이완하지 않음: 트랙을 버린 `next_relax`·`ladder_next`는 `--selftest-benzene-pi`에서 죽는다), 그리고 그 아크가 보는 수렴한 π 1..3의 이름(`pi k`)이다(진행 중 제외는 어느 아크도 겨누지 않는다) → 계단 하나를 미수렴으로 끝내는 폴트 심 아크, relax 시작 횟수 탐침.
 - **[core]** `ritz_energy`·`KrylovSequencer::energy()`·`KrylovPlan::step`·`KrylovSequencer::column()`·`dominant_mirror_sector`는 프로덕션 호출자가 없다(디렉터는 `cmd.column`과 캡처한 상태의 `<H>`를 쓰고, `step`은 `energy()`만 읽는다). 커밋된 유닛 테스트(2902e19)가 계약으로 고정하고 있어 남겼다 → 지우려면 그 단언을 고치는 `test:` 커밋이 먼저(사용자 결정).
 - **[app]** 일시정지 중 Excite나 행 클릭이 relax를 시작하면 seed가 화면에 오르고 relax는 선 채로 남는다: 스텝은 `tick()`만 공급하는데 일시정지는 `tick()`을 건너뛰고, 패널에는 일시정지 표시가 없다(이 변경 전의 `Ground (2)`도 같았다; 재개·키 1로 풀림, De-excite로는 캐시된 계단이 있을 때만) → Pause 버튼 라벨에 상태 표시, 또는 일시정지 중 relax 시작을 거부할지 결단.
-- **[app/scenario]** 패널 행 상태를 ImGui 글루가 정한다(`k <= pending`이면 대기 중인 계단까지 전부 `relaxing...`) → `LadderCursor` 위의 순수 행 상태 질의(cached / relaxing / queued / idle)를 `state_ladder.ixx`에 두고 `MoleculeApi`로 노출, 패널은 출력만.
+- **[app/scenario]** 패널 행 상태를 ImGui 글루가 `MoleculeApi` 판독(`prepared`·`pending`)과 순수 술어 `awaits_relax`(같은 체인에서 `k <= pending`이면 대기 중인 계단까지 전부 `relaxing...`)로 정한다 → `LadderCursor` 위의 순수 행 상태 질의(cached / relaxing / queued / idle)를 `state_ladder.ixx`에 두고 `MoleculeApi`로 노출, 패널은 출력만.
 - **[scenario/core]** 디렉터에 남은 판정 가능한 식 셋: `run_steps`의 log-gain 환산(`-E * dtau`, 엔진 `relax_step`의 `E = -ln(norm^2) / (2 dtau)`의 역), `mirror_purity`(세 축 |parity|의 최소), `core_proximity`의 최대 전하 핵 고르기. 첫째는 아크의 real-time fidelity가 간접으로만 잡는다 → `ses.krylov`·`ses.observables`의 순수 함수로 내리고 유닛 테스트.
-- **[scenario]** 고리 쌍 안의 순서(아래 멤버 먼저)는 측정 결과일 뿐 코드가 보증하지 않는다: `lowest_mirror_sector`는 첫 사이클 Ritz 벡터에서 몫이 `kSectorFloor` 이상인 섹터 중 성분의 <H>가 가장 낮은 섹터를 고르고 그 선택은 이후 바뀌지 않는다. 같은 섹터의 다른 준위가 그 평균을 쌍 간격(16·9.5 mHa)보다 더 올리면 위 멤버가 먼저 나온다(둘 다 고유상태이고 표시 에너지는 참, 목록 순서만 어긋남). 측정된 사다리는 두 쌍 모두 아래 멤버가 먼저다 → 순서가 계약이면 쌍을 다 찾은 뒤 에너지순 재배열, 또는 아크에서 E(8) < E(9) 단언.
+- **[scenario]** 고리 쌍 안의 순서(아래 멤버 먼저)는 측정 결과일 뿐 코드가 보증하지 않는다: `lowest_mirror_sector`는 첫 사이클 Ritz 벡터에서 몫이 `kSectorFloor` 이상인 섹터 중 성분의 <H>가 가장 낮은 섹터를 고르고 그 선택은 이후 바뀌지 않는다. 같은 섹터의 다른 준위가 그 평균을 쌍 간격(σ 16·9.5, π 3.8·4.3 mHa)보다 더 올리면 위 멤버가 먼저 나온다(둘 다 고유상태이고 표시 에너지는 참, 목록 순서만 어긋남). 측정된 사다리는 σ 두 쌍과 π 두 쌍(e1g, e2u) 모두 아래 멤버가 먼저다(2026-12-07 진단); π의 첫 쌍은 `--selftest-benzene-pi`가 오름차순을 단언한다. 스냅을 뺀 진단 실행에서는 π 두 쌍 모두 위 멤버가 먼저 나왔다(17·23 µHa 위; 아래 C6 절 3번) → 순서가 계약이면 쌍을 다 찾은 뒤 에너지순 재배열, 또는 아크에서 아직 단언하지 않은 쌍마다 오름차순 단언(E(8) < E(9), E(10) < E(11), E(π 4) < E(π 5); 실행 시간 증가).
+
+## 2026-12-07 벤젠 π 체인·유리 껍질 다이얼 — 미해결 항목 (수정분은 git log 참조)
+
+유리 껍질을 opacity 다이얼에 잇고(다이얼 [0, 1]) z-홀수 체인(π 6계단)을 넣으며
+측정·검수에서 확인했지만 고치지 않은 항목.
+
+- **[scenario/perf]** π 계단의 Deflate 명령(시드에 한 번, 블록 250 스텝(τ = 0.5)마다, 끝의 FinalDeflate)은 CPU 왕복이다(`keep_z_parity`: 256³ psi 판독 → `project_mirror_parity` → 업로드): z-짝수 부분의 더 깊은 상태(코어 밴드)가 fp32 잡음에서 블록마다 e^{(E_rung − E_deep) τ}로 다시 자라므로 매 블록 덜어내야 한다. `--selftest-benzene-pi`(π 1..3 이완 + real time 유지) 한 번이 207 s(게이트 실행; 테스트 빌드와 겹친 앞선 개발 실행은 269 s), π 1..6 이완은 부팅·프레임 덤프 포함 382 s(그림 진단 실행 한 번, 처음 ~1분은 CPU 검산과 겹침) → 엔진에 z 거울 패리티 커널(psi ← (psi ± psi(x, y, −z)) / 2, 셀 k ↔ (n − k) mod n)을 두면 왕복이 사라진다.
+- **[tests]** `--selftest-benzene-pi`는 π 1..3(a2u, e1g 쌍)만 고정한다. π 4..6은 진단 실행의 측정과 독립 검산뿐이다(e2u 쌍 (−,−,−)·(+,+,−), b2g (−,+,−); 아래 C6 절의 표) → 아크를 π 6까지 늘릴지 결단(실행 시간 증가).
+- **[app/scenario]** E/D는 대기 중인 꼭대기의 체인, 없으면 화면 상태의 체인을 걷고, 둘 다 없으면 σ를 걷는다(`BenzeneDirector::excite`). 숫자 키 2..9는 σ 계단 1..8뿐이라 π 체인에는 패널 목록 클릭으로만 들어간다 → 체인 전환 키를 둘지 결단.
+- **[viz]** `ensure_marker_vbuf`는 업로드가 성공하기 전에 캐시 키(`marker_cached_`·`marker_cached_count_`)와 `marker_vertex_count_`를 적는다(이 변경 전부터): `upload_device_vbuf`가 실패하면 그 프레임은 false지만 다음 프레임은 키가 같아 true이고, 드로우 가드는 버퍼 핸들이 아니라 `marker_vertex_count_ > 0`을 보아 null(`vmaCreateBuffer` 실패) 또는 내용 미정(스테이징 실패, 또는 `device_lost`를 래치하지 않는 one-shot begin 실패) 정점 버퍼로 그린다(one-shot의 end·submit·fence 실패는 `device_lost`를 래치해 다음 `render`가 첫머리에서 돌아간다). `ensure_staging`도 옛 버퍼를 지운 뒤 생성이 실패하면 `staging_bytes_`가 옛 크기로 남아, 다음의 같거나 작은 요청이 true를 받고 null 매핑에 memcpy한다. 다이얼 값이 바뀔 때마다 정점 버퍼를 다시 만들므로 이 경로를 타는 빈도는 늘었다 → 키 기록은 업로드 성공 뒤로(실패면 `marker_cached_count_ = -1`), `ensure_staging`은 destroy 직후 `staging_bytes_ = 0`; 계약은 렌더러(`SceneRenderer`)를 띄우는 하니스에서 `DeviceContext::fault.begin`으로(앱 셸에는 `arm_begin_fault`가 있다; `sesolver_vkcheck`는 `SceneRenderer`가 든 `ses_viz`를 링크하지 않고, `vmaCreateBuffer`·`create_host_buffer` 실패는 `FaultInjector`에 플래그를 새로 둬야 겨눌 수 있다).
+- **[scenario]** 벤젠 핵은 격자점에 스냅된다(`snapped_ring`→`snap_to_grid`): h = 3/32에서 C0·C3는 반지름 2.6250 bohr(28h), 나머지 넷은 2.6048 bohr((±14h, ±24h))라 C–C 결합이 2.6250 둘·2.6048 넷인 D2h 찌그러짐이다(H 반지름 4.6875 대 4.6631). `centers()` 주석의 이유("lattice-snapped for bare-cell regularization")와 패널 상태 줄 장면 제목(`title_suffix`)의 "regularized cells"는 셀 정규화 시절의 것이다: 지금 퍼텐셜은 대역제한 Coulomb(`band_limited_coulomb`; 그 주석은 Z = 1, h = 0.31에서 에그박스 0.27 mHa)이고, `snap_to_grid` 주석이 드는 이유는 격자마다 재현되는 on-point 에너지다(Z = 6, h = 3/32에서 스냅을 빼면 C 1s가 핵의 격자점 어긋남에 따라 16 mHa 갈린다; 아래 C6 절). 같은 제목의 "uniform ring (the X-ray geometry)"는 위 D2h 찌그러짐과 어긋난다. `krylov_plan` 주석은 σ 고리 쌍 분열(16·9.5 mHa)을 스냅 탓으로 적는다: 스냅을 뺀 진단 실행에서 0.70·0.66 mHa로 줄어 맞다 → 주석·제목을 고칠지, 스냅을 뺄지(아래 C6 절 3번)는 사용자 결정.
+
+### 2026-12-07 Gemini의 C6 제안 검토 (사용자 판단 대기)
+
+질문: 지금 상태는 모두 법선축 각운동량이 0인가, 이산 회전 대칭으로 더 넣을 모드가 있는가.
+제안: 키랄 ψ±, z-홀수 π 밴드(이번에 넣음), 중첩 (m = +1)+(m = +2)·(m = 0)+(m = 3),
+B_z(수소 씬의 three-shear), 격자 D2h에 의한 쌍 분열과 맥놀이, π 쌍이 덜 갈라짐.
+
+측정: 진단 실행 한 번(2026-12-07, 18계단 모두 수렴). 섹터 = x→−x, y→−y, z→−z
+거울 패리티, 탄소는 θ = k·60°, C0가 +x 위. 코어 1..6의 섹터는 a1g + e1u + e2g +
+b1u(원자 중심 m = 3)의 합과 같다. 독립 검산: 같은 격자 간격·스냅된 핵·대역제한
+Coulomb를 CPU에서 따로 푼 거울 섹터 LOBPCG(상자만 ±7.5×±7.5×±3.75 bohr)가 π 1..6
+에너지를 11 µHa, 계단 7..11을 51 µHa 안에서 재현했다.
+
+| 계단 | E (Ha) | 섹터 | D6h |
+|---|---|---|---|
+| 7 | −15.557987 | (+,+,+) | a1g |
+| 8, 9 | −15.416558, −15.400306 | (−,+,+), (+,−,+) | e1u, 분열 16.25 mHa |
+| 10, 11 | −15.124310, −15.114810 | (−,−,+), (+,+,+) | e2g, 분열 9.50 mHa |
+| 12 | −14.914203 | (+,−,+) | b2u: m = 3, 결합 중심(sin 3θ) |
+| π 1 | −14.404764 | (+,+,−) | a2u |
+| π 2, 3 | −14.344664, −14.340818 | (−,+,−), (+,−,−) | e1g, 분열 3.85 mHa |
+| π 4, 5 | −14.225322, −14.221015 | (−,−,−), (+,+,−) | e2u, 분열 4.31 mHa |
+| π 6 | −14.159579 | (−,+,−) | b2g: m = 3, 원자 중심(cos 3θ) |
+
+스냅을 뺀 진단 실행 한 번(핵을 정확한 육각형, 반지름 2.63·4.69 bohr에 두고 나머지
+같음, 18계단 모두 수렴): 쌍 분열이 σ e1u 16.25 → 0.70, e2g 9.50 → 0.66, π e1g 3.85 →
+0.017, e2u 4.31 → 0.023 mHa로 준다(독립 검산 π 0.021·0.024 mHa, 어느 멤버가 아래인지도
+같음). 모든 계단이 +58.5..+90.1 mHa 오른다. 코어에서는 그 대부분이 스냅된 고리(반지름
+0.05..0.96% 작음)가 제 크기로 돌아간 몫이다: 다른 11개 핵이 탄소 자리에 만드는 점전하
+퍼텐셜이 C0·C3 자리 +62.5, 나머지 넷 +63.8 mHa 오르고, 격자점에서 0.05h인 C0·C3의 코어
+조합이 스냅된 코어 밴드보다 +63.6..+64.6 mHa 위다(나머지 계단은 고리 크기 몫과 격자점
+어긋남 몫을 가르지 않았다). 코어 밴드 폭은 0.92 → 16.3 mHa로
+벌어진다: 섹터 구성으로 보아 C0·C3의 1s 조합 둘이 나머지 넷보다 16 mHa 깊다(C0·C3는
+격자점에서 x로 0.05h, 나머지 넷은 y로 0.29h 떨어진다; 정확한 육각형에서 여섯 탄소는
+기하로 동등하니 이 차이는 이산화(격자·상자) 몫이다).
+
+판정:
+- ⟨L_z⟩ = 0: 맞다(L_z = 0, 곧 m = 0이라는 뜻은 아니다: 쌍의 멤버는 +m과 −m이 1:1로 섞인 정상파다). 계단은 실수 시드를 실수 연산으로 이완한 실수 상태(fp32 반올림 안에서)라 ⟨L_z⟩ = 0이다. D6h라면 쌍이 축퇴해 ψ± = (ψ_a ± iψ_b)/√2도 정상상태지만, 여기서는 쌍이 갈라져 ψ±의 ⟨L_z⟩가 L₀ cos(ΔE t)로 +L₀과 −L₀ 사이를 오간다(주기 2π/ΔE: e1u 387 au, e2g 661 au, e1g 1634 au, e2u 1459 au). L₀ = |⟨ψ_a|L_z|ψ_b⟩|는 m이 아니다: 독립 검산의 고유상태로 재면 e1u 0.49, e2g 0.58, e1g 0.46, e2u 0.53이다(핵 위치 육각형의 Hückel–London 추정 (2A|β|/3) sin(πm/3)은 π 둘 다 0.63..0.64로 17..37% 크다).
+- 쌍 분열의 원인: Gemini는 격자에서 정확한 대칭이 D2h뿐이라 쌍이 갈라진다고 하며 그 이유로 ±x축 탄소 2개와 대각선 탄소 4개의 스내핑 오차 차이를 들었고, π 쌍이 덜 갈라지는 이유로 '핵 스내핑 오차를 거의 타지 않으므로'를 들었다. 측정은 원인이 스냅이라는 데까지 지지한다: C·H를 함께 격자점에서 빼면 분열이 σ는 1/14 이하, π는 1/170 이하로 준다(위 문단; 탄소 2개 대 4개의 몫만 따로 가르지는 않았다). 남는 몫(σ 0.70·0.66 mHa, π 0.02 mHa 안팎)은 핵을 정확히 두어도 남는 이산화(격자·상자) 몫이다(π는 상자를 바꾼 독립 검산도 같은 크기). π의 이유는 측정과 맞지 않는다: π 분열도 99% 넘게 스냅 몫이고, 같은 m의 σ 스냅 몫(15.5·10.2 mHa)의 1/4·1/2.3이다(몫은 섹터를 고정한 차: m = 2 쌍(e2g·e2u)은 스냅을 빼면 어느 섹터가 아래인지가 바뀌어 남는 몫이 스냅 몫과 반대 방향이다). π가 거의 타지 않는 것은 남는 이산화 몫이다(σ의 2.4·3.5%). h = R/30은 C 고리만 곧게 하고 π 쌍 분열을 줄이지 못한다(독립 검산 3.99·4.25 mHa; H는 반지름 차 0.64%(지금 0.52%), C–H 2.016 대 2.045(차 1.4%, 지금 0.2%)).
+- π 쌍이 덜 갈라짐: 맞다. π 3.85·4.31 mHa는 σ 16.25·9.50 mHa의 1/4.2·1/2.2.
+- π 밴드: 간격 62.0 : 119.6 : 63.6 mHa ≈ Hückel 1 : 2 : 1, 폭 245.2 mHa = 4|β|에서 |β| = 0.0613 Ha, 여섯 준위 평균 α = −14.2827 Ha.
+- σ의 m = 3: Gemini는 b1u(원자 중심)를 예상했으나 계단 12는 섹터 (+,−,+)의 결합 중심 b2u다. 원자 중심 b1u 조합은 코어 밴드에 있다.
+
+결정 대기(추천 순):
+1. 부분격자 맥놀이 (m = 0)+(m = 3): π 1 + π 6(a2u + b2g)의 실수 중첩은 탄소 {C0, C2, C4}와 {C1, C3, C5} 사이를 주기 25.6 au로 오간다. 두 성분 모두 비축퇴라 쌍 분열과 무관하고, 캐시된 두 계단의 선형결합만 있으면 된다(새 관측량 불필요). σ판 7 + 12(a1g + b2u)는 두 결합 집합 사이를 9.76 au로 오간다.
+2. 키랄 ψ±와 ⟨L_z⟩ 표시: 캐시된 쌍의 복소 결합과 L_z 관측량(FFT 미분)이 필요하다. 지금 기하에서는 정상상태가 아니라 ⟨L_z⟩가 위 주기로 +L₀과 −L₀ 사이를 오간다. 스냅을 빼면 주기가 σ 약 8900..9600 au, π 2.6·10⁵ au 이상으로 길어진다 → 3번 뒤가 정직하다.
+3. 기하 정정(스냅 제거): 쌍 분열은 크게 줄고(위 측정), 대가는 코어 밴드가 16.3 mHa로 갈리는 것이다(격자점 어긋남 몫). 모든 계단의 +58.5..+90.1 mHa 상승은 코어에서는 대부분 고리가 제 크기로 돌아간 몫이다(위 문단; 나머지 계단은 가르지 않았다). 스냅을 뺀 실행의 에너지는 벤젠 아크의 에너지 창(`--selftest-benzene`: 코어 계단 1..3 최고 < −8 Ha·폭 < 1 Ha; `--selftest-benzene-ring`: 계단 7 > 계단 1 + 5 Ha·< −10 Ha, 계단 8 − 7 간격 0.05..1 Ha; `--selftest-benzene-pi`: π 1..3 −20..0 Ha)을 모두 지키지만, `--selftest-benzene-pi`의 오름차순 단언(π 1 ≤ π 2 ≤ π 3) 중 π 2 ≤ π 3은 그 실행에서 깨진다(π 2가 17 µHa 위; 쌍 안 순서는 위 [scenario] 고리 쌍 순서 항목의 섹터 선택이 정한다) → 스냅을 빼려면 쌍 안 순서를 코드가 보증해야 한다(쌍을 다 찾은 뒤 에너지순 재배열; 그러면 이 단언은 그대로 둔다).
+4. 회전하는 덩어리 (m = +1)+(m = +2): π에서 e1g와 e2u의 키랄 성분 중첩은 52.5 au에 한 바퀴 돈다. 2번이 전제.
+5. D6h 라벨(a1g, e1u, …): 격자의 정확한 대칭은 D2h뿐이라 섹터만으로는 a1g와 e2g의 한 멤버처럼 같은 섹터를 가르지 못한다. `ladder_label`이 내는 이름을 바꾸면 커밋된 단언(2902e19 `tests/state_ladder_test.cpp`의 `valence 1 (sigma)` 등)을 고치는 일이고, 이완 뒤 `orbital_name`에서 덧붙이기만 하면 커밋된 단언은 그대로다(커밋된 아크는 라벨을 읽지 않고 `benzene_director_test`는 이완 전 이름만 본다; 이번 `--selftest-benzene-pi`는 `pi N`과 정확히 비교하므로 함께 바꿔야 한다) → 사용자 결정.
+6. B_z: 지금 기하에서는 비추천. 쌍 분열을 오비탈 Zeeman 분리 B·L₀이 넘으려면 π 쌍에 B ≳ 0.008 a.u.(약 1890..1950 T: e1g 3.846 mHa / 0.4634, e2u 4.307 mHa / 0.5346)가 들고(σ 쌍은 그 2.0..4.2배), 스냅 찌그러짐에서 온 분열을 장으로 덮는 셈이다. 스냅을 빼면 π 쌍의 문턱이 약 4..5·10⁻⁵ a.u.(9..11 T)로 내려가므로 3번 뒤에 다시 판단.
+
+## 2026-12-07 4f8b4a3 외부 리뷰 후속 — 미해결 항목 (수정분은 git log 참조)
+
+4f8b4a3에 대한 외부 리뷰(Gemini)를 코드와 대조하며 확인했지만 고치지 않은 항목과, `project_psi` 수정 중에 찾은 항목(끝의 여섯). CPU 사본을 읽는 psi 프로브가 readback 실패를 버리던 것(`BaseDirector::probe_psi`, `--selftest-probe-fault`),
+`shell_soup`의 구마다 `reserve`, 그 후속 수정을 검수하다 찾은 `Engine::project_psi`의 실패 은닉과 그 정책(취소된 측정은 레이저·이완·흡수 집계를 그대로 두고, 건너뛴 감쇠 시행의 구간은 다음 시행이 덮되 새 상태나 재무장에서 버린다; `--selftest-project-fault`, vkcheck `fault_project_psi`·`project_psi_invalidate`)은 고쳤다.
+
+- **[scenario/app]** 씬이 GPU 경로를 떠난 뒤에는 `ensure_cpu_current`가 readback 없이 true를 돌려주고(`!gpu_ok_`), `probe_psi`를 거치는 psi 프로브는 CPU 사본을 읽는다. 그 사본은 CPU에 마지막으로 둔 psi(프로브·측정의 readback, 시드, 올리지 못한 상태, 수소 `upload_field_tables`가 실패한 출구가 `leave_gpu_path()` 직전에 하는 readback(장치 psi가 진실일 때 필드·레이저 설정에서; 성공하면 장치가 스텝하던 상태 그대로다. `upload_potential_tables`의 같은 출구는 두 호출처가 먼저 새 `sim_`을 두고 `cpu_is_truth_ = true`로 하므로 readback하지 않는다); H2+는 보이던 아틀라스 오비탈이 있으면 그것을 부팅 축에서 다시 샘플링해 둔다)이고 그때부터 CPU가 스텝한다: 떠나기 직전 장치가 스텝하던 상태와 다를 수 있다. 벤젠 아크는 측정하는 상태가 화면에 있는지(`shown()`)를 같은 콜백에서 단언하고, GPU 경로를 떠나면 `free_state_buffers`가 그것을 −1로 되돌리므로 그 측정은 실패한다. CPU 사본 프로브로 물리를 재는 H2+·수소 아크(`h2p`, `rotor`, `efield`, `kepler`; `probe-fault`는 회복 판독에서 `gpu_ok()`를 본다)와 `probe_population`으로 재는 수소 아크(`rotate`, `magnetic`, `partial`; 이 프로브는 `gpu_ok_`를 보지 않고 `project_psi`로 장치 psi를 투영해, 이탈 뒤에는 더는 스텝되지 않는 장치 psi를 읽고, 장치를 잃었으면 투영이 실패해 NaN을 낸다(매니폴드가 준비되기 전에는 늘 0); `project-fault`는 프로브·레이저·감쇠 레그에서 `gpu_ok()`를 본다)는 `director().gpu_ok()`를 보지 않아, 아크 도중의 이탈은 각 아크의 물리 창으로 걸러진다(`rotor`의 킥 전 이탈은 `kick()`이 GPU 경로 밖에서 거절해 실패한다; 창마다 실패하는지는 확인하지 않았다) → 측정 시점마다 `gpu_ok()` 단언.
+- **[scenario]** 성공한 프로브는 CPU 사본을 진실로 만든다(`ensure_cpu_current`의 `cpu_is_truth_ = true`). 그래서 다음 `run_frame`의 `bridge_cpu_state`가 256³ peak 스캔, psi 전체 업로드(256³에서 134 MB, 방금 읽어 온 것과 비트 단위로 같은 데이터), `display_due()`이면 표시 텍스처 쓰기를 다시 하고, 그 업로드가 실패하면 씬은 GPU 경로를 떠난다: 읽기만 하는 프로브가 실패 지점을 하나 만든다. 호출마다 `pending_gpu_steps_ = 0`이기도 해서, 아크 콜백(`sched_.poll`은 틱 공급과 `run_frame` 사이에 돈다)에서 부르면 그 프레임에 공급된 스텝(한 틱 분량)이 버려진다(시뮬레이션 시간에 아직 더하지 않은 공급이라 물리 손실은 없고 아크의 진행만 그만큼 늦다). 이 프로브들은 아크와 유닛 테스트에서만 불린다. 읽기 전용으로 바꾸려면 프로브마다 새 readback이 필요하다(`readback_buf_`는 `capture_psi`(착지, 그리고 Krylov Store의 기저 열마다)·정화·π 패리티 투영, 수소의 아틀라스 h-audit, `probe_readback`이 함께 쓰고, 정화와 패리티 투영 뒤에는 투영 전 psi가 남는다). 그러면 연이은 프로브를 readback 한 번으로 묶던 것이 사라진다(`--selftest-benzene-pi`의 섹터 판독 readback 3 → 9회) → 비용과 그 실패 지점 모두 이 프로브를 부르는 아크·유닛 테스트에서만 생기므로 보류; 바꾼다면 psi를 바꾸는 모든 장치 쓰기마다 올리는 세대 번호를 키로 한 readback 캐시와 함께(스텝 수만으로는 안 된다: `--selftest-benzene-pi`는 스텝 없이 `show_cached`의 `copy_into_psi`로 π 2·3을 넣고, 업로드·`combine_basis`·`superpose_into_psi`·`scale`도 스텝 없이 psi를 바꾼다).
+- **[tests]** Surface 뷰에서 캐시된 계단으로 옮길 때(De-excite·패널 행 클릭) 메시가 새 psi로 바뀌는지를 보는 아크가 없다. 동작은 맞다: `show_cached`→`show_device_psi`→`write_display_texture`가 Surface에서 `mc_dirty_`를 세우고, `run_frame`은 일시정지 중에도 매 프레임 돌아 그다음 `run_frame`에서 다시 추출한다(D 키·아크 콜백은 `run_frame` 앞이라 같은 프레임, 패널의 De-excite 버튼·행 클릭은 `run_frame` 뒤라 다음 프레임; 2026-12-06 진단 실행: 일시정지·Surface에서 계단 8 → 7 De-excite 뒤 화면이 새로 추출한 계단 7과 디더 ±1 안에서 같았고, 행 클릭 두 번 모두 메시가 바뀌었다). `--selftest-benzene-ring`의 Surface 레그는 Tab을 한 번 누르고, 이어지는 Excite가 relax를 시작하며 Cloud로 되돌리므로 그 아크의 캐시 이동은 모두 Cloud에서 일어난다 → `--selftest-benzene-shell`처럼 프레임 판독(`grab_frame`·`changed_pixels`)으로 Surface에서 캐시 이동 전후 프레임이 바뀌는지 단언.
+- **[scenario]** 감쇠와 레이저가 함께 켜진 타이틀 틱에서 시행이 점프하면(psi 재구성) 같은 틱의 레이저 판독(제목의 P(1s)·P(2pz), `laser_ground_population`·`laser_excited_population`)은 점프 전 deposit을 읽는다: 다음 타이틀 틱까지 이미 없는 상태를 보인다(Rabi 피크는 점프 전 실제 값과의 max라 그대로 맞다). 이 변경 전부터의 순서다 → 점프한 틱은 판독용으로 다시 deposit(실패하면 NaN)하거나 그 틱의 판독을 NaN으로.
+- **[solver]** `project_psi`는 `vmaInvalidateAllocation`의 결과를 보지 않는다(엔진과 vkcheck의 다른 호출도 모두 같다). staging이 호스트 비일관(non-coherent) 메모리에 놓이고 invalidate가 메모리 부족으로 실패하면 이전 deposit의 캐시 라인을 읽고도 성공을 돌려줄 수 있다 → 모든 readback에서 결과를 검사할지 결단.
+- **[scenario/physics]** 건너뛴 시행 뒤의 시행은 보류한 구간 전체를 자기 틱의 진폭으로 한 번에 추첨한다. 대체한 추첨들 사이에 무점프 감쇠(MCWF, 기본 켜짐)가 감쇠율이 섞인 중첩의 점유를 옮겼을 자리에서는 점프 확률이 O((γT)²) 높고(타이틀 구간 6.4 au(×16, 틱마다 제 프레임)의 (2s + 2pz)/√2: 보류 0.551, 정규 두 번 0.477, 정확한 MCWF 0.399; 선행 오차는 정규 주기의 두 배), 구동·정적 장·흡수체가 점유를 옮겼을 자리에서는 어느 쪽으로든 다르다. 그런 것 없는 고유상태 하나와 트랩(무점프 감쇠 없음)에서는 같다 → 정확한 무점프 생존 Σ|c_n|²e^{−Γ_n t}에서 대기 시간을 뽑으면 보류와 정규 주기의 편향이 함께 사라진다.
+- **[scenario/physics]** 새 상태가 들어서도 마지막 시행(또는 건너뛴 틱) 뒤에 쌓인 부분 구간은 버리지 않고 새 psi의 다음 시행이 덮는다(이 변경 전부터; 이 변경은 보류한 구간만 버린다). 이완 배치는 감쇠 시간을 쌓지도 시행하지도 않으므로 이완 전에 쌓인 부분 구간도 이완된 psi로 넘어간다. 거꾸로 감쇠를 끄면 대기 구간은 더 쌓이지 않고, 다시 켤 때 남은 대기 구간이 시행 없이 버려진다: 끄기 전 감쇠가 켜진 채 쌓인 부분 구간의 위험이 사라진다(이 변경 전부터; 이 변경은 버린 양을 기록할 뿐이다) → 새 상태에서 대기 구간 전체를 버릴지, 측정이면 그 측정의 deposit으로 이 구간의 시행을 먼저 치를지(그 구간의 위험은 측정 전 상태의 것), 감쇠를 끌 때 그 구간을 먼저 시행할지 결단.
+- **[app]** 건너뛴 감쇠 시행은 stderr 한 줄과 `projection_audit()` 카운터에만 남고 제목에는 표시가 없다(취소된 측정은 제목에 `cancelled (projection failed)`) → 연속 건너뜀을 제목에 보일지 결단.
+- **[scenario/physics]** 이완 중에 E나 B를 0 아닌 값으로 바꾸거나(슬라이더의 한 번 변경 포함) 레이저를 켜 B가 꺼지면 `upload_field_tables`는 실시간이 아니어서 이완 테이블을 그대로 두고, 이어지는 `leave_relax()`도 버리지 않는다. 옛 퍼텐셜의 테이블이 실시간에 남아, 그 뒤의 붕괴 플러시(감쇠 점프, n ≥ 0인 키 E)와 키 2·3·4 이완이 `ensure_relax_tables()`로 그것을 다시 쓴다(실시간의 장 변경, 실시간에 D로 감쇠 끄기, 키 1, R, 이완의 고원 완료가 버리거나 씬이 GPU 경로를 떠날 때까지; 감쇠가 꺼져 있으면 플러시는 한 번 쓰고 버린다). 이완 중에 E·B를 0으로 돌리거나 켜진 장의 축을 바꾸면 이완은 끝나지 않고 옛 장의 테이블로 계속 식는다. 이 변경 전부터의 순서다(a6be32c도 업로드 뒤 실시간 전환) → 그 장 업로드 전에 이완을 끝내거나(0 아닌 E·B 설정, 레이저의 B 끄기), 이완 중의 `upload_field_tables`가 새 퍼텐셜로 테이블을 다시 짓도록(0으로 돌리기·축 변경까지 덮는다).

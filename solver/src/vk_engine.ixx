@@ -22,6 +22,7 @@ module;
 #include <algorithm>
 #include <cmath>
 #include <complex>
+#include <limits>
 #include <numbers>
 export module ses.vk.engine;
 export import ses.vk.compute;
@@ -2152,6 +2153,7 @@ public:
             return false;
         }
         proj_ok_ = false;  // a failed re-call must not leave the set on freed buffers
+        proj_valid_ = false;  // the last deposit belongs to the old index
         proj_nr_ = n_radial;
         proj_ncomp_ = (l_max + 1) * (l_max + 1);
         proj_h_radial_ = h_radial;
@@ -2200,9 +2202,12 @@ public:
 
     // Deposit psi -> g_lm (ONE grid pass, independent of state count), read
     // back to glm_host_ as double. Then call project_amplitude per state.
-    void project_psi() {
+    // False = no deposit (no index, staging, begin, submit): every amplitude
+    // reads NaN until the next deposit succeeds, never the previous one's.
+    [[nodiscard]] bool project_psi() {
+        proj_valid_ = false;
         if (!proj_ok_) {
-            return;  // set_projection_index failed/absent
+            return false;  // set_projection_index failed/absent
         }
         ProjectParams pp{};
         pp.nx = grid_.x.n;
@@ -2222,11 +2227,15 @@ public:
         const VkDeviceSize glm_bytes =
             2ull * proj_ncomp_ * proj_nr_ * sizeof(float);
         if (!ensure_staging(glm_bytes)) {
-            return;
+            return false;
+        }
+        // Seam: the deposit's own begin takes the injected failure.
+        if (ctx_->fault.take(ctx_->fault.project)) {
+            ctx_->fault.begin = true;
         }
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
-            return;
+            return false;
         }
         barrier_compute_to_compute(shot.cb());  // see norm_and_peak
         project_.bind(shot.cb(), proj_set_);
@@ -2234,7 +2243,7 @@ public:
         record_buffer_readback(shot.cb(), glm_buf_, glm_bytes);
         const bool ok = shot.submit_and_wait(*ctx_);
         if (!ok) {
-            return;
+            return false;
         }
         vmaInvalidateAllocation(ctx_->allocator, staging_.alloc, 0,
                                 VK_WHOLE_SIZE);
@@ -2257,12 +2266,19 @@ public:
                              std::complex<double>{raw[o], raw[o + 1]};
             }
         }
+        proj_valid_ = true;
+        return true;
     }
 
     // <n|psi> raw amplitude = sum_j u_nl[j] g_lm[lm(l,m)][j] (double CPU
-    // finish). Needs a prior project_psi().
+    // finish) of the last project_psi(); NaN unless that one succeeded on the
+    // current index.
     std::complex<double> project_amplitude(const std::vector<double>& u, int l,
                                            int m) const {
+        if (!proj_valid_) {
+            const double nan = std::numeric_limits<double>::quiet_NaN();
+            return {nan, nan};
+        }
         const std::size_t comp = static_cast<std::size_t>(l * l + (l + m));
         if (comp >= glm_host_.size()) {
             return {};
@@ -2483,6 +2499,7 @@ private:
         fused_relax_ok_ = false;
         relax_ready_ = false;
         proj_ok_ = false;
+        proj_valid_ = false;
         flow_vel_ok_ = false;
         mcwf_kernel_ok_ = false;
         mc_kernel_ok_ = false;
@@ -3814,6 +3831,7 @@ private:
     double proj_h_radial_ = 0.0;
     std::vector<std::vector<std::complex<double>>> glm_host_;
     bool proj_ok_ = false;  // the last set_projection_index fully succeeded
+    bool proj_valid_ = false;  // the last project_psi succeeded on this index
 
     Buffer psi_{};
     Buffer v_buf_{};    // scalar potential, R32

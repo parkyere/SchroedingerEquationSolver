@@ -10,6 +10,7 @@ module;
 export module ses.scenario.molecular_seed;
 export import ses.field;
 export import ses.grid;
+import ses.observables;
 import ses.wavepacket;
 
 
@@ -132,6 +133,16 @@ ses::Field3D ladder_seed(const ses::Grid3D& g, int k, double reach) {
         g, ses::Vec3d{rho * std::cos(theta), rho * std::sin(theta), z0},
         ses::Vec3d{kSigmaPlane * reach, kSigmaPlane * reach, kSigmaZ * reach},
         ses::Vec3d{});
+}
+
+// Seed of rung j of the z-odd (pi) chain: the z-odd part of every other
+// ladder_seed (consecutive rungs a quarter turn apart), normalized. Off the
+// in-plane mirrors: the four z-odd sectors populated, the z-even ones empty.
+ses::Field3D pi_seed(const ses::Grid3D& g, int j, double reach) {
+    ses::Field3D f = ladder_seed(g, 2 * j, reach);
+    ses::project_mirror_parity(f, 2, -1);
+    ses::normalize(f);
+    return f;
 }
 
 }  // namespace ses_shell
