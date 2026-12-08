@@ -19,6 +19,11 @@ using ses_shell::ladder_up;
 using ses_shell::LadderCursor;
 using ses_shell::LadderStep;
 using ses_shell::z_parity_class;
+using ses_shell::LadderTrack;
+using ses_shell::ladder_track;
+using ses_shell::awaits_relax;
+using ses_shell::pi_label;
+using ses_shell::track_certified;
 
 constexpr int kCount = 12;
 
@@ -287,6 +292,120 @@ TEST(StateLadder, LabelsNameTheBandAndTheParity) {
 TEST(StateLadder, ARelaxThatMissedItsToleranceIsLabelledSo) {
     EXPECT_EQ(ladder_label(9, 6, 1, false), "valence 4 (sigma) ~unconverged");
     EXPECT_EQ(ladder_label(2, 6, 1, false), "C 1s core 3/6 ~unconverged");
+}
+
+
+// Two tracks of one chain (benzene): sigma rungs 0..11, then the z-odd (pi)
+// rungs 12..17, deflated within their own track.
+constexpr LadderTrack kSigma{0, 12};
+constexpr LadderTrack kPi{12, 6};
+
+TEST(LadderTrack, HoldsItsOwnRungsOnly) {
+    EXPECT_TRUE(kPi.holds(12));
+    EXPECT_TRUE(kPi.holds(17));
+    EXPECT_FALSE(kPi.holds(11));
+    EXPECT_FALSE(kPi.holds(18));
+    EXPECT_TRUE(kSigma.holds(0));
+    EXPECT_FALSE(kSigma.holds(12));
+    EXPECT_FALSE(kSigma.holds(-1));
+    EXPECT_EQ(ladder_track(3, 12, 6).base, 0);
+    EXPECT_EQ(ladder_track(3, 12, 6).count, 12);
+    EXPECT_EQ(ladder_track(12, 12, 6).base, 12);
+    EXPECT_EQ(ladder_track(17, 12, 6).count, 6);
+}
+
+TEST(LadderTrack, UpEntersAtTheFirstRungAndStopsAtTheTop) {
+    LadderCursor c;
+    LadderStep s = c.up(kPi);
+    ASSERT_TRUE(s.accepted);
+    EXPECT_EQ(s.target, 12);
+    c.cached_shown(12);
+    s = c.up(kPi);
+    ASSERT_TRUE(s.accepted);
+    EXPECT_EQ(s.target, 13);
+    c.cached_shown(17);
+    EXPECT_FALSE(c.up(kPi).accepted);
+    // A state of the other track counts as nothing shown.
+    c.cached_shown(11);
+    s = c.up(kPi);
+    ASSERT_TRUE(s.accepted);
+    EXPECT_EQ(s.target, 12);
+    EXPECT_FALSE(c.up(kSigma).accepted);  // the sigma top
+}
+
+TEST(LadderTrack, DownStopsAtTheFirstRungOfTheTrack) {
+    LadderCursor c;
+    c.cached_shown(13);
+    LadderStep s = c.down(kPi);
+    ASSERT_TRUE(s.accepted);
+    EXPECT_EQ(s.target, 12);
+    c.cached_shown(12);
+    EXPECT_FALSE(c.down(kPi).accepted);
+    EXPECT_FALSE(c.down(kSigma).accepted);  // nothing of sigma on screen
+}
+
+TEST(LadderTrack, APendingTopOnTheTrackLeadsTheWalk) {
+    LadderCursor c;
+    c.request(14);
+    c.relax_started(12);
+    LadderStep s = c.up(kPi);
+    ASSERT_TRUE(s.accepted);
+    EXPECT_EQ(s.target, 15);
+    s = c.down(kPi);
+    ASSERT_TRUE(s.accepted);
+    EXPECT_EQ(s.target, 13);
+    s = c.up(kSigma);  // the pi top is no sigma rung
+    ASSERT_TRUE(s.accepted);
+    EXPECT_EQ(s.target, 0);
+}
+
+TEST(LadderTrack, ChainOrderStaysOnTheTrack) {
+    std::array<bool, 18> prepared{};
+    LadderCursor c;
+    c.request(14);
+    EXPECT_EQ(c.next_relax(prepared, kPi), 12);  // no sigma rung first
+    prepared[12] = true;
+    EXPECT_EQ(c.next_relax(prepared, kPi), 13);
+    c.relax_started(13);
+    EXPECT_EQ(c.next_relax(prepared, kPi), -1);  // in flight already
+    prepared[13] = true;
+    prepared[14] = true;
+    c.relax_landed();
+    EXPECT_EQ(c.next_relax(prepared, kPi), -1);  // all of it cached
+    c.request(3);
+    EXPECT_EQ(c.next_relax(prepared, kPi), -1);  // a sigma request
+    EXPECT_EQ(c.next_relax(prepared, kSigma), 0);
+    c.request(14);
+    EXPECT_EQ(c.next_relax(prepared, kSigma), -1);  // a pi request
+}
+
+TEST(LadderTrack, TheVerdictLooksAtTheTrackItself) {
+    std::array<bool, 18> met{};
+    met.fill(true);
+    met[4] = false;  // a sigma core missed its tolerance
+    EXPECT_TRUE(track_certified(met, kPi, 14));
+    EXPECT_FALSE(track_certified(met, kSigma, 6));
+    EXPECT_TRUE(track_certified(met, kSigma, 3));
+    met[13] = false;
+    EXPECT_TRUE(track_certified(met, kPi, 12));
+    EXPECT_FALSE(track_certified(met, kPi, 13));
+    EXPECT_FALSE(track_certified(met, kPi, 17));
+}
+
+TEST(LadderTrack, ARungAwaitsTheRelaxOnlyOnTheTrackOfTheTop) {
+    EXPECT_TRUE(awaits_relax(12, 14, kPi));
+    EXPECT_TRUE(awaits_relax(14, 14, kPi));
+    EXPECT_FALSE(awaits_relax(15, 14, kPi));
+    EXPECT_FALSE(awaits_relax(3, 14, kSigma));
+    EXPECT_FALSE(awaits_relax(13, -1, kPi));  // idle
+    EXPECT_TRUE(awaits_relax(3, 5, kSigma));
+    EXPECT_FALSE(awaits_relax(13, 5, kPi));
+}
+
+TEST(LadderTrack, PiRungsAreNamedByTheirPlaceInTheBand) {
+    EXPECT_EQ(pi_label(0, true), "pi 1");
+    EXPECT_EQ(pi_label(5, true), "pi 6");
+    EXPECT_EQ(pi_label(2, false), "pi 3 ~unconverged");
 }
 
 }  // namespace

@@ -97,14 +97,15 @@ TEST(AccumulateFrame, InFlightOverlaysBreakTheFreeze) {
     EXPECT_FALSE(ses::accumulate_frame(true, false, 16));
 }
 
+// Dial range [0, 1]: 0 = no ball and no shell.
 TEST(MarkerOpacity, ClampsToTheVisibleRange) {
     EXPECT_DOUBLE_EQ(ses::clamp_marker_opacity(0.5), 0.5);
     EXPECT_DOUBLE_EQ(ses::clamp_marker_opacity(1.0), 1.0);
     EXPECT_DOUBLE_EQ(ses::clamp_marker_opacity(7.0), 1.0);
     EXPECT_DOUBLE_EQ(ses::clamp_marker_opacity(0.0), ses::kMarkerOpacityMin);
     EXPECT_DOUBLE_EQ(ses::clamp_marker_opacity(-2.0), ses::kMarkerOpacityMin);
-    EXPECT_GT(ses::kMarkerOpacityMin, 0.0);
-    EXPECT_LT(ses::kMarkerOpacityMin, 0.2);
+    EXPECT_DOUBLE_EQ(ses::kMarkerOpacityMin, 0.0);
+    EXPECT_DOUBLE_EQ(ses::clamp_marker_opacity(0.01), 0.01);
 }
 
 }  // namespace

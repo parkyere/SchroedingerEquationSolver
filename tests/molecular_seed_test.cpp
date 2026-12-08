@@ -226,4 +226,46 @@ TEST(LadderSeed, ConsecutiveStatesGetDifferentSeeds) {
     }
 }
 
+
+// z-odd (pi) chain seed: the z-odd part of ladder_seed, normalized.
+TEST(PiSeed, IsRealZOddAndNormalized) {
+    const Grid3D g = grid();
+    for (int j = 0; j < 6; ++j) {
+        const Field3D f = ses_shell::pi_seed(g, j, 2.63);
+        EXPECT_NEAR(ses::norm_sq(f), 1.0, 1e-12) << j;
+        EXPECT_NEAR(ses::mirror_parity(f, 2), -1.0, 1e-12) << j;
+        for (const std::complex<double>& z : f.data()) {
+            ASSERT_EQ(z.imag(), 0.0);
+        }
+    }
+}
+
+TEST(PiSeed, PopulatesEveryZOddSectorAndNoZEvenOne) {
+    const Grid3D g = grid();
+    for (int j = 0; j < 8; ++j) {
+        const Field3D f = ses_shell::pi_seed(g, j, 2.63);
+        double total = 0.0;
+        for (int sx : {1, -1}) {
+            for (int sy : {1, -1}) {
+                EXPECT_GT(sector_weight(f, sx, sy, -1), 5e-4)
+                    << "j=" << j << " sector " << sx << sy << "-";
+                EXPECT_LT(sector_weight(f, sx, sy, 1), 1e-24)
+                    << "j=" << j << " sector " << sx << sy << "+";
+                total += sector_weight(f, sx, sy, -1);
+            }
+        }
+        EXPECT_NEAR(total, 1.0, 1e-9);
+    }
+}
+
+// A quarter turn apart: overlap <= 0.64 (an eighth of a turn: >= 0.82).
+TEST(PiSeed, ConsecutiveRungsGetDifferentSeeds) {
+    const Grid3D g = grid();
+    for (int j = 0; j < 6; ++j) {
+        const Field3D a = ses_shell::pi_seed(g, j, 2.63);
+        const Field3D b = ses_shell::pi_seed(g, j + 1, 2.63);
+        EXPECT_LT(std::abs(ses::inner_product(a, b)), 0.75) << "j=" << j;
+    }
+}
+
 }  // namespace

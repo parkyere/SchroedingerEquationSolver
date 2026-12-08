@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <numbers>
 #include <vector>
 import ses.vec;
@@ -404,6 +405,79 @@ TEST(CompositeWithLayers, PastTheSaturationCutOnlyLayersStillAdd) {
     EXPECT_DOUBLE_EQ(out.g, 0.0);
     EXPECT_NEAR(out.b, 0.5 * (1.0 - 0.9995), 1e-15);
     EXPECT_NEAR(out.a, 0.9995 + 0.5 * (1.0 - 0.9995), 1e-15);
+}
+
+// Glass shell of a marker ball (marker.frag mirror): premultiplied RGBA at a
+// surface point, facing = |n . view|; the ball's opacity scales all of it.
+TEST(GlassShell, AnOpaqueBallShowsRimAndGlint) {
+    const Rgb c{0.2, 0.4, 0.8};
+    const ses::Rgba rim = ses::glass_shell(0.0, c, 1.0);
+    EXPECT_NEAR(rim.a, 0.56, 1e-12);
+    EXPECT_NEAR(rim.r, 0.2 * 0.56, 1e-12);
+    EXPECT_NEAR(rim.g, 0.4 * 0.56, 1e-12);
+    EXPECT_NEAR(rim.b, 0.8 * 0.56, 1e-12);
+    const ses::Rgba centre = ses::glass_shell(1.0, c, 1.0);
+    EXPECT_NEAR(centre.a, 0.06, 1e-12);
+    EXPECT_NEAR(centre.r, (0.2 * 0.35 + 0.9 * 0.6) * 0.06 + 0.25, 1e-12);
+    EXPECT_NEAR(centre.g, (0.4 * 0.35 + 0.9 * 0.6) * 0.06 + 0.25, 1e-12);
+    EXPECT_NEAR(centre.b, (0.8 * 0.35 + 0.95 * 0.6) * 0.06 + 0.25, 1e-12);
+    const ses::Rgba mid = ses::glass_shell(0.5, c, 1.0);
+    EXPECT_NEAR(mid.a, 0.06 + 0.50 * 0.125, 1e-12);
+    // Glint lobe: facing^48.
+    const double s = std::pow(0.98, 48.0);
+    const double f = std::pow(0.02, 3.0);
+    const ses::Rgba lobe = ses::glass_shell(0.98, c, 1.0);
+    EXPECT_NEAR(lobe.r,
+                (0.2 * (0.35 + 0.65 * f) + 0.9 * 0.6 * s) * (0.06 + 0.50 * f) + 0.25 * s,
+                1e-12);
+}
+
+TEST(GlassShell, FadesInProportionToTheOpacity) {
+    const Rgb c{0.9, 0.5, 0.1};
+    for (const double facing : {0.0, 0.3, 0.8, 1.0}) {
+        const ses::Rgba full = ses::glass_shell(facing, c, 1.0);
+        const ses::Rgba part = ses::glass_shell(facing, c, 0.25);
+        EXPECT_GT(full.a, 0.0) << facing;
+        EXPECT_NEAR(part.r, 0.25 * full.r, 1e-12) << facing;
+        EXPECT_NEAR(part.g, 0.25 * full.g, 1e-12) << facing;
+        EXPECT_NEAR(part.b, 0.25 * full.b, 1e-12) << facing;
+        EXPECT_NEAR(part.a, 0.25 * full.a, 1e-12) << facing;
+    }
+}
+
+TEST(GlassShell, OpacityZeroLeavesNothing) {
+    const Rgb c{0.9, 0.5, 0.1};
+    for (const double facing : {0.0, 0.3, 0.8, 1.0}) {
+        const ses::Rgba none = ses::glass_shell(facing, c, 0.0);
+        EXPECT_EQ(none.r, 0.0) << facing;
+        EXPECT_EQ(none.g, 0.0) << facing;
+        EXPECT_EQ(none.b, 0.0) << facing;
+        EXPECT_EQ(none.a, 0.0) << facing;
+    }
+}
+
+// Render-contract metric over two RGBA8 frames: pixels with a colour channel
+// more than `tol` apart (alpha ignored); -1 = sizes differ or not whole RGBA8
+// pixels (two empty frames: 0).
+TEST(ChangedPixels, CountsPixelsWithAColourChannelPastTheTolerance) {
+    const std::vector<std::uint8_t> a = {10, 10, 10, 255, 10,  10, 10, 255,
+                                         200, 0, 0,  255, 90,  90, 90, 255};
+    const std::vector<std::uint8_t> b = {10, 10, 10, 255, 10,  22, 10, 255,
+                                         200, 0, 13, 255, 90,  90, 90, 0};
+    EXPECT_EQ(ses::changed_pixels(a, b, 12), 1);
+    EXPECT_EQ(ses::changed_pixels(b, a, 12), 1);
+    EXPECT_EQ(ses::changed_pixels(a, b, 11), 2);
+    EXPECT_EQ(ses::changed_pixels(a, b, 13), 0);
+    EXPECT_EQ(ses::changed_pixels(a, a, 0), 0);
+}
+
+TEST(ChangedPixels, FramesOfDifferentSizeDoNotCompare) {
+    const std::vector<std::uint8_t> a(16, 0);
+    const std::vector<std::uint8_t> b(12, 0);
+    const std::vector<std::uint8_t> ragged(15, 0);
+    EXPECT_EQ(ses::changed_pixels(a, b, 0), -1);
+    EXPECT_EQ(ses::changed_pixels(ragged, ragged, 0), -1);
+    EXPECT_EQ(ses::changed_pixels({}, {}, 0), 0);
 }
 
 TEST(PhaseLut, EntriesAreBinCenterPhaseColors) {

@@ -404,4 +404,86 @@ TEST(MirrorSector, AShareBelowTheFloorIsNotACandidate) {
     EXPECT_EQ(ses::lowest_mirror_sector(pure, v, 0.05).sz, -1);
 }
 
+
+// Even (sign +1) or odd (-1) part along one axis: (f + sign f(mirror r)) / 2.
+// sigma 0.6 on +-8: the self-image edge cells hold < 1e-18.
+TEST(MirrorParityPart, KeepsTheEvenOrOddPartAlongOneAxis) {
+    const ses::Grid1D ax{-8.0, 8.0, 32};
+    const ses::Grid3D g{ax, ax, ax};
+    const ses::Field3D even = ses::gaussian_wavepacket(
+        g, ses::Vec3d{}, ses::Vec3d{0.6, 0.6, 0.6}, ses::Vec3d{});
+    ses::Field3D zodd{g};
+    ses::Field3D f{g};
+    for (int k = 0; k < g.z.n; ++k) {
+        for (int j = 0; j < g.y.n; ++j) {
+            for (int i = 0; i < g.x.n; ++i) {
+                zodd(i, j, k) = g.z.coord(k) * even(i, j, k);
+                f(i, j, k) = 0.6 * even(i, j, k) + 0.8 * zodd(i, j, k);
+            }
+        }
+    }
+    ses::Field3D odd_z = f;
+    ses::project_mirror_parity(odd_z, 2, -1);
+    ses::Field3D even_z = f;
+    ses::project_mirror_parity(even_z, 2, 1);
+    for (std::size_t n = 0; n < f.data().size(); ++n) {
+        ASSERT_NEAR(std::abs(odd_z.data()[n] - 0.8 * zodd.data()[n]), 0.0, 1e-15)
+            << n;
+        ASSERT_NEAR(std::abs(even_z.data()[n] - 0.6 * even.data()[n]), 0.0, 1e-15)
+            << n;
+    }
+    // Both parts are even along x: the odd part along x is nothing.
+    ses::Field3D odd_x = f;
+    ses::project_mirror_parity(odd_x, 0, -1);
+    EXPECT_NEAR(ses::norm_sq(odd_x), 0.0, 1e-28);
+    ses::Field3D even_x = f;
+    ses::project_mirror_parity(even_x, 0, 1);
+    EXPECT_NEAR(ses::norm_sq(even_x), ses::norm_sq(f), 1e-14);
+}
+
+TEST(MirrorParityPart, TheTwoPartsAreOrthogonalFixedPointsThatAddUp) {
+    const ses::Grid1D ax{-8.0, 8.0, 32};
+    const ses::Grid3D g{ax, ax, ax};
+    const ses::Field3D f = ses::gaussian_wavepacket(
+        g, ses::Vec3d{0.7, -1.1, 1.3}, ses::Vec3d{1.2, 1.0, 0.9},
+        ses::Vec3d{0.4, 0.0, -0.3});
+    ses::Field3D odd = f;
+    ses::project_mirror_parity(odd, 2, -1);
+    ses::Field3D even = f;
+    ses::project_mirror_parity(even, 2, 1);
+    for (std::size_t n = 0; n < f.data().size(); ++n) {
+        ASSERT_NEAR(std::abs(odd.data()[n] + even.data()[n] - f.data()[n]), 0.0,
+                    1e-15)
+            << n;
+    }
+    EXPECT_NEAR(std::abs(ses::inner_product(odd, even)), 0.0, 1e-14);
+    EXPECT_NEAR(ses::norm_sq(odd) + ses::norm_sq(even), ses::norm_sq(f), 1e-12);
+    EXPECT_GT(ses::norm_sq(odd), 0.05);  // the packet is off the plane
+    EXPECT_NEAR(ses::mirror_parity(odd, 2), -1.0, 1e-12);
+    EXPECT_NEAR(ses::mirror_parity(even, 2), 1.0, 1e-12);
+    ses::Field3D again = odd;
+    ses::project_mirror_parity(again, 2, -1);
+    for (std::size_t n = 0; n < f.data().size(); ++n) {
+        ASSERT_EQ(again.data()[n], odd.data()[n]) << n;
+    }
+}
+
+TEST(MirrorParityPart, TheBoxEdgeCellIsItsOwnImage) {
+    // n = 32 along z: cell 0 (z = -8) maps to itself, cell 5 to cell 27.
+    const ses::Grid1D ax{-8.0, 8.0, 32};
+    const ses::Grid3D g{ax, ax, ax};
+    ses::Field3D f{g};
+    f(3, 4, 0) = {2.0, 0.0};
+    f(3, 4, 5) = {0.0, 1.0};
+    ses::Field3D odd = f;
+    ses::project_mirror_parity(odd, 2, -1);
+    EXPECT_EQ(odd(3, 4, 0), std::complex<double>{});
+    EXPECT_EQ(odd(3, 4, 5), (std::complex<double>{0.0, 0.5}));
+    EXPECT_EQ(odd(3, 4, 27), (std::complex<double>{0.0, -0.5}));
+    ses::Field3D even = f;
+    ses::project_mirror_parity(even, 2, 1);
+    EXPECT_EQ(even(3, 4, 0), (std::complex<double>{2.0, 0.0}));
+    EXPECT_EQ(even(3, 4, 27), (std::complex<double>{0.0, 0.5}));
+}
+
 }  // namespace

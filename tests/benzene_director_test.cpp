@@ -67,6 +67,35 @@ TEST(BenzeneDirector, LadderNamesKeysAndBallsOnTheCpuPath) {
     EXPECT_DOUBLE_EQ(ml->marker_opacity(), ses::kMarkerOpacityMin);
     EXPECT_FLOAT_EQ(d.marker(9).opacity,
                     static_cast<float>(ses::kMarkerOpacityMin));
+    EXPECT_DOUBLE_EQ(ml->marker_opacity(), 0.0);
+    EXPECT_FLOAT_EQ(d.marker(9).opacity, 0.0f);
+    ml->set_marker_opacity(0.5);
+    ml->set_marker_opacity(-1.0);
+    EXPECT_DOUBLE_EQ(ml->marker_opacity(), 0.0);
+    EXPECT_FLOAT_EQ(d.marker(9).opacity, 0.0f);
+}
+
+
+// The pi chain: six z-odd rungs after the twelve sigma ones, with names
+// before they are relaxed; GPU-only like the sigma chain. The parity probe
+// reads the CPU truth (the boot seed is even about the molecular plane).
+TEST(BenzeneDirector, PiChainOnTheCpuPath) {
+    ses_shell::BenzeneDirector d;
+    ses_shell::MoleculeApi* ml = d.molecule();
+    ASSERT_NE(ml, nullptr);
+
+    ASSERT_EQ(ml->state_count(), 12);
+    ASSERT_EQ(ml->pi_count(), 6);
+    EXPECT_STREQ(ml->orbital_label(12), "pi 1");
+    EXPECT_STREQ(ml->orbital_label(17), "pi 6");
+    EXPECT_STREQ(ml->orbital_label(18), "");
+    EXPECT_FALSE(ml->prepared(12));
+    EXPECT_EQ(ml->energy(12), 0.0);
+    EXPECT_FALSE(ml->converged(12));
+    ml->prepare(12);
+    EXPECT_EQ(ml->pending(), -1);
+    EXPECT_EQ(ml->shown(), -1);
+    EXPECT_GT(ml->mirror_parity(2), 0.99);
 }
 
 }  // namespace
