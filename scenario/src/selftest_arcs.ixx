@@ -462,17 +462,20 @@ void benzene_ring_leg(ShellT* shell, const char* name) {
     const double e_ring = m->energy(kBenzeneRing);
     const double near = m->core_proximity(0.55);
     const bool conv = m->converged(kBenzeneRing);
-    int flagged = 0;  // rungs below the ring that missed their tolerance
-    for (int k = 0; k < kBenzeneRing; ++k) {
-        flagged += m->converged(k) ? 0 : 1;
-    }
-    const bool pass = conv && flagged == 0 && e_ring > e_core + 5.0 &&
-                      e_ring < -10.0 && near < 0.3;
+    // Sector-scoped LCAO relax: state 7 (+++) needs only its two (+++) core
+    // prerequisites (states 1 and 5), skipping the four other-sector cores.
+    const bool same_sec = m->prepared(0) && m->converged(0) &&
+                          m->prepared(4) && m->converged(4);
+    const bool skipped_other = !m->prepared(1) && !m->prepared(2) &&
+                               !m->prepared(3) && !m->prepared(5);
+    const bool pass = conv && same_sec && skipped_other &&
+                      e_ring > e_core + 5.0 && e_ring < -10.0 && near < 0.3;
     std::fprintf(stderr,
                  "%s: E(core) = %.3f, E(state %d) = %.3f Ha, P(d_C < 0.55) = "
-                 "%.3f, converged %d, flagged below %d  [%s]\n",
+                 "%.3f, converged %d, sector cores %d, skipped other %d  [%s]\n",
                  name, e_core, kBenzeneRing + 1, e_ring, near, conv ? 1 : 0,
-                 flagged, pass ? "PASS" : "FAIL");
+                 same_sec ? 1 : 0, skipped_other ? 1 : 0,
+                 pass ? "PASS" : "FAIL");
     if (!pass) {
         shell->request_exit(1);
         return;
@@ -3773,9 +3776,10 @@ void register_verification_arcs(ShellT* the_shell) {
             });
         }},
 
-        // Benzene arc: C6H6^41+ first electron over bare nuclei. The three
-        // prepared states must form a DEEP quasi-degenerate carbon-core band
-        // (no ordering claims: the chain does not resolve the band's members).
+        // Benzene arc: C6H6^41+ first electron over bare nuclei. Selecting
+        // core state 3 (+,-,+) relaxes it directly from its 1st-order LCAO seed
+        // without climbing states 1 and 2; preparing 1 and 2 as well confirms
+        // the deep quasi-degenerate carbon-core band and real-time containment.
         {"--selftest-benzene", +[](ShellT* shell, const char* name) {
             shell->sched().after(1000, [shell, name] {
                 selftest_scene_wait_running(shell, "benzene", 0, [shell, name](
@@ -3785,59 +3789,72 @@ void register_verification_arcs(ShellT* the_shell) {
                         return;
                     }
                     shell->set_time_scale(kTimeScaleMax);
-                    ml->prepare(2);  // chain: three carbon-core band members
-                    poll_until(
-                        shell, 2000, 300000,
-                        [shell] { return shell->ml()->prepared(2); },
-                        [shell, name] {
-                            auto* m = shell->ml();
-                            const double e0 = m->energy(0);
-                            const double e1 = m->energy(1);
-                            const double e2 = m->energy(2);
-                            const double lo = std::min(e0, std::min(e1, e2));
-                            const double hi = std::max(e0, std::max(e1, e2));
-                            const bool band_ok = hi < -8.0 && (hi - lo) < 1.0;
+                    ml->prepare(2);
+                    benzene_wait_state(shell, name, 2, 300000, [shell, name] {
+                        auto* m = shell->ml();
+                        if (m->prepared(0) || m->prepared(1)) {
                             std::fprintf(stderr,
-                                         "%s: core band [%.3f, %.3f] "
-                                         "Ha (width %.3f)  [%s]\n",
-                                         name, lo, hi, hi - lo,
-                                         band_ok ? "PASS" : "FAIL");
-                            if (!band_ok) {
-                                shell->request_exit(1);
-                                return;
-                            }
-                            // Real-time containment: a prepared CORE state
-                            // must STAY on the ring under real-time stepping
-                            // -- a dt too coarse for the Z=6 regularized well
-                            // heats the state over the box.
-                            shell->set_real_time();
-                            shell->set_time_scale(kTimeScaleMax);
-                            const double t0 = shell->director().sim_time();
-                            selftest_wait_sim_time(shell, t0 + 5.0, 0,
-                                                   [shell, name](bool ok_t) {
-                                auto* m2 = shell->ml();
-                                const double c = m2->containment(6.0);
-                                // P is of the prepared state only while it
-                                // is on screen (leaving the GPU path drops it).
-                                const bool held = m2->shown() == 2;
-                                const bool pass = ok_t && held && c > 0.9;
-                                std::fprintf(stderr,
-                                             "%s: P(r<6) = %.3f after "
-                                             "5 au real time, state on "
-                                             "screen %d  [%s]\n",
-                                             name, c, m2->shown() + 1,
-                                             pass ? "PASS" : "FAIL");
-                                shell->request_exit(pass ? 0 : 1);
+                                         "%s: direct prepare(3) climbed lower "
+                                         "sectors (%d, %d)  [FAIL]\n",
+                                         name, m->prepared(0) ? 1 : 0,
+                                         m->prepared(1) ? 1 : 0);
+                            shell->request_exit(1);
+                            return;
+                        }
+                        m->prepare(0);
+                        benzene_wait_state(
+                            shell, name, 0, 300000, [shell, name] {
+                                shell->ml()->prepare(1);
+                                benzene_wait_state(
+                                    shell, name, 1, 300000, [shell, name] {
+                                        auto* m1 = shell->ml();
+                                        m1->prepare(2);  // cached: show at once
+                                        const double e0 = m1->energy(0);
+                                        const double e1 = m1->energy(1);
+                                        const double e2 = m1->energy(2);
+                                        const double lo =
+                                            std::min(e0, std::min(e1, e2));
+                                        const double hi =
+                                            std::max(e0, std::max(e1, e2));
+                                        const bool band_ok =
+                                            hi < -8.0 && (hi - lo) < 1.0;
+                                        std::fprintf(
+                                            stderr,
+                                            "%s: core band [%.3f, %.3f] "
+                                            "Ha (width %.3f)  [%s]\n",
+                                            name, lo, hi, hi - lo,
+                                            band_ok ? "PASS" : "FAIL");
+                                        if (!band_ok) {
+                                            shell->request_exit(1);
+                                            return;
+                                        }
+                                        shell->set_real_time();
+                                        shell->set_time_scale(kTimeScaleMax);
+                                        const double t0 =
+                                            shell->director().sim_time();
+                                        selftest_wait_sim_time(
+                                            shell, t0 + 5.0, 0,
+                                            [shell, name](bool ok_t) {
+                                                auto* m2 = shell->ml();
+                                                const double c =
+                                                    m2->containment(6.0);
+                                                const bool held =
+                                                    m2->shown() == 2;
+                                                const bool pass =
+                                                    ok_t && held && c > 0.9;
+                                                std::fprintf(
+                                                    stderr,
+                                                    "%s: P(r<6) = %.3f after "
+                                                    "5 au real time, state on "
+                                                    "screen %d  [%s]\n",
+                                                    name, c, m2->shown() + 1,
+                                                    pass ? "PASS" : "FAIL");
+                                                shell->request_exit(pass ? 0
+                                                                         : 1);
+                                            });
+                                    });
                             });
-                        },
-                        [shell, name] {
-                            if (!shell->ml()->prepared(2)) {
-                                std::fprintf(stderr,
-                                             "%s: chain TIMEOUT  [FAIL]\n",
-                                             name);
-                                shell->request_exit(1);
-                            }
-                        });
+                    });
                 });
             });
         }},
@@ -3914,8 +3931,9 @@ void register_verification_arcs(ShellT* the_shell) {
             });
         }},
 
-        // The z-odd chain: pi 3 asked for, pi 1..3 relax in turn, each in its
-        // mirror sector; the lowest one is stationary under real time.
+        // The z-odd chain: pi 3 (+,-,-) asked for first, relaxing directly from
+        // its LCAO seed without touching pi 1 or pi 2; pi 1 and pi 2 then relax
+        // directly in their own mirror sectors, and pi 1 holds under real time.
         {"--selftest-benzene-pi", +[](ShellT* shell, const char* name) {
             shell->sched().after(1000, [shell, name] {
                 selftest_scene_wait_running(shell, "benzene", 0, [shell, name](
@@ -3937,7 +3955,28 @@ void register_verification_arcs(ShellT* the_shell) {
                         return;
                     }
                     benzene_wait_state(shell, name, top, 900000, [shell, name] {
-                        benzene_pi_leg(shell, name);
+                        auto* m = shell->ml();
+                        if (m->prepared(kBenzenePi) ||
+                            m->prepared(kBenzenePi + 1)) {
+                            std::fprintf(
+                                stderr,
+                                "%s: direct pi 3 climbed pi 1/2 (%d, %d)  "
+                                "[FAIL]\n",
+                                name, m->prepared(kBenzenePi) ? 1 : 0,
+                                m->prepared(kBenzenePi + 1) ? 1 : 0);
+                            shell->request_exit(1);
+                            return;
+                        }
+                        m->prepare(kBenzenePi);
+                        benzene_wait_state(
+                            shell, name, kBenzenePi, 900000, [shell, name] {
+                                shell->ml()->prepare(kBenzenePi + 1);
+                                benzene_wait_state(
+                                    shell, name, kBenzenePi + 1, 900000,
+                                    [shell, name] {
+                                        benzene_pi_leg(shell, name);
+                                    });
+                            });
                     });
                 });
             });

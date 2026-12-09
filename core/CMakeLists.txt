@@ -45,6 +45,7 @@ target_sources(sesolver_core
         src/propagator.ixx
         src/imaginary_time.ixx
         src/krylov.ixx
+        src/lcao.ixx
         src/mcwf1d.ixx
         src/spin.ixx
         src/spinlattice.ixx

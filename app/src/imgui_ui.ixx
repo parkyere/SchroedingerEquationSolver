@@ -11,7 +11,6 @@ module;
 #include <vector>
 export module app.imgui_ui;
 export import ses.scenario;
-import ses.scenario.state_ladder;
 import ses.view_state;
 
 
@@ -690,7 +689,6 @@ void draw_benzene_panel(ShellT& shell, UiState& ui, ses_shell::MoleculeApi& ml) 
         if (!ImGui::BeginListBox(id, ImVec2(-1.0f, height))) {
             return;
         }
-        const ses_shell::LadderTrack track{first, count};
         for (int k = first; k < first + count; ++k) {
             char lbl[96];
             if (ml.prepared(k)) {
@@ -700,9 +698,7 @@ void draw_benzene_panel(ShellT& shell, UiState& ui, ses_shell::MoleculeApi& ml) 
             } else {
                 std::snprintf(lbl, sizeof(lbl), "%2d  %-18s  %s", k - first + 1,
                               ml.orbital_label(k),
-                              ses_shell::awaits_relax(k, pending, track)
-                                  ? "relaxing..."
-                                  : "");
+                              ml.awaits_relax(k) ? "relaxing..." : "");
             }
             if (ImGui::Selectable(lbl, k == shown)) {
                 ml.prepare(k);  // direct: the digit hotkeys stop at state 8
@@ -712,17 +708,17 @@ void draw_benzene_panel(ShellT& shell, UiState& ui, ses_shell::MoleculeApi& ml) 
     };
     rungs("##bz_states", 0, ml.state_count());
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Deflation ladder of the first electron: six carbon "
-                          "1s cores, then the\nvalence band, where the ring "
-                          "shows. A state relaxes once, then shows at once.");
+        ImGui::SetTooltip("1st-order LCAO seed + sector-scoped relaxation: six "
+                          "carbon 1s cores,\nthen the sigma ring valence band. "
+                          "Only same-symmetry prerequisites relax.");
     }
     if (ml.pi_count() > 0) {
         ImGui::TextUnformatted("z-odd chain (pi band):");
         rungs("##bz_pi", ml.state_count(), ml.pi_count());
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("The lowest states odd under z -> -z (the pi "
-                              "band), relaxed with the\neven part projected "
-                              "out every block. E / D walk the chain on screen.");
+            ImGui::SetTooltip("The six pi orbitals (z-odd), each seeded from "
+                              "its 1st-order LCAO\norbital and relaxed in its "
+                              "D2h mirror sector. E / D walk the active track.");
         }
     }
     ImGui::BeginDisabled(pending >= 0);  // a relax keeps the cloud view

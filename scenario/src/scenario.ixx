@@ -208,6 +208,9 @@ struct MoleculeApi {
     // Arc probe: <P_axis> of psi, +1 even / -1 odd under u -> -u; NaN = the
     // readback failed.
     virtual double mirror_parity(int /*axis*/) { return 0.0; }
+    // UI/test query: rung k is currently relaxing or queued as a prerequisite
+    // of pending().
+    virtual bool awaits_relax(int /*k*/) const { return false; }
 };
 
 // Ehrenfest rigid rotor (H2+ rotor scene): classical nuclear axis driven by

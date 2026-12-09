@@ -76,6 +76,69 @@ constexpr bool awaits_relax(int k, int pending, LadderTrack t) noexcept {
     return pending >= 0 && t.holds(k) && t.holds(pending) && k <= pending;
 }
 
+// Bijection from D2h mirror parities (sx, sy, sz in {+1, -1}) to [0, 8).
+constexpr int mirror_sector_id(int sx, int sy, int sz) noexcept {
+    return (sx < 0 ? 1 : 0) | (sy < 0 ? 2 : 0) | (sz < 0 ? 4 : 0);
+}
+
+// Lowest unprepared rung at or below `want` on track `t` sharing `want`'s
+// symmetry sector (-1 = none, or `want` outside `t`). Orthogonal sectors
+// commute with e^{-H tau} and need not relax ahead of `want`.
+constexpr int sector_next(std::span<const bool> prepared,
+                          std::span<const int> sectors, LadderTrack t,
+                          int want) noexcept {
+    if (!t.holds(want) || want < 0 ||
+        static_cast<std::size_t>(want) >= prepared.size() ||
+        static_cast<std::size_t>(want) >= sectors.size()) {
+        return -1;
+    }
+    const int target_sec = sectors[static_cast<std::size_t>(want)];
+    for (int k = t.base; k <= want; ++k) {
+        const std::size_t idx = static_cast<std::size_t>(k);
+        if (sectors[idx] == target_sec && !prepared[idx]) {
+            return k;
+        }
+    }
+    return -1;
+}
+
+// Rung k's residual speaks for H iff k and every lower rung of its own sector
+// on track `t` met its tolerance.
+constexpr bool sector_certified(std::span<const bool> met,
+                                std::span<const int> sectors, LadderTrack t,
+                                int k) noexcept {
+    if (!t.holds(k) || k < 0 ||
+        static_cast<std::size_t>(k) >= met.size() ||
+        static_cast<std::size_t>(k) >= sectors.size()) {
+        return false;
+    }
+    const int target_sec = sectors[static_cast<std::size_t>(k)];
+    for (int i = t.base; i <= k; ++i) {
+        const std::size_t idx = static_cast<std::size_t>(i);
+        if (sectors[idx] == target_sec && !met[idx]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Rung k is either in flight or queued as a same-sector prerequisite of
+// `pending` on track `t`.
+constexpr bool sector_awaits_relax(std::span<const bool> prepared,
+                                   std::span<const int> sectors, LadderTrack t,
+                                   int pending, int k) noexcept {
+    if (pending < 0 || !t.holds(k) || !t.holds(pending) || k > pending) {
+        return false;
+    }
+    const std::size_t ik = static_cast<std::size_t>(k);
+    const std::size_t ip = static_cast<std::size_t>(pending);
+    if (ik >= prepared.size() || ik >= sectors.size() ||
+        ip >= sectors.size()) {
+        return false;
+    }
+    return sectors[ik] == sectors[ip] && !prepared[ik];
+}
+
 // What psi holds and which relax runs.
 struct LadderCursor {
     int shown = -1;   // ladder state psi was last set to; -1 = none
@@ -139,6 +202,12 @@ struct LadderCursor {
                              static_cast<std::size_t>(t.count)),
             want - t.base);
         return next < 0 || next + t.base == target ? -1 : next + t.base;
+    }
+    // Sector-scoped next_relax: climbs only same-sector prerequisites on t.
+    constexpr int next_relax(std::span<const bool> prepared, LadderTrack t,
+                             std::span<const int> sectors) const noexcept {
+        const int next = sector_next(prepared, sectors, t, want);
+        return next < 0 || next == target ? -1 : next;
     }
     static constexpr int to_track(int k, LadderTrack t) noexcept {
         return t.holds(k) ? k - t.base : -1;

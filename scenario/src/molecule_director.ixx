@@ -22,6 +22,7 @@ import ses.wavepacket;
 import ses.scenario.molecular_seed;
 import ses.scenario.state_ladder;
 import ses.krylov;
+import ses.lcao;
 import ses.view_state;
 import ses.spheroidal;
 import ses.h2plus_atlas_loader;
@@ -222,6 +223,27 @@ public:
         return balls_[static_cast<std::size_t>(i)];
     }
 
+    bool awaits_relax(int k) const override {
+        const int pend = cursor_.pending();
+        if (pend < 0 || k < 0 || k >= kStates) {
+            return false;
+        }
+        const LadderTrack track = rung_track(pend);
+        if (rung_sector(pend).has_value()) {
+            const std::array<int, kStates> secs = sector_table();
+            return sector_awaits_relax(prepared_, secs, track, pend, k);
+        }
+        return ses_shell::awaits_relax(k, pend, track) &&
+               !prepared_[static_cast<std::size_t>(k)];
+    }
+
+    // NVI inspection hooks for the initial relaxation wavefunction and D2h
+    // mirror sector of rung k.
+    ses::Field3D orbital_seed(int k) const { return state_seed(k); }
+    std::optional<ses::MirrorSector> orbital_sector(int k) const {
+        return rung_sector(k);
+    }
+
 protected:
     static constexpr int kStates = 18;  // chain capacity; H2+ lists its atlas
     // V*dtau ~ 0.26 at the Z=6 nucleus cell: Strang fixed points = grid
@@ -238,6 +260,9 @@ protected:
     }
     // Deflation-chain seed for state k (H2+ overrides prepare() instead).
     virtual ses::Field3D excited_seed(int /*k*/) const { return ground_seed(); }
+    virtual ses::Field3D state_seed(int k) const {
+        return k == 0 ? ground_seed() : excited_seed(k);
+    }
     virtual double geometry_parameter(int variant) const = 0;
     virtual double clamp_parameter(double p) const = 0;
     virtual void geometry_changed() {}
@@ -250,6 +275,22 @@ protected:
     virtual LadderTrack rung_track(int /*k*/) const { return {0, kStates}; }
     // z parity rung k's relax keeps (-1 odd, +1 even); 0 = none.
     virtual int rung_z_parity(int /*k*/) const { return 0; }
+    // Known D2h mirror sector of rung k (nullopt = full-track deflation).
+    virtual std::optional<ses::MirrorSector> rung_sector(int /*k*/) const {
+        return std::nullopt;
+    }
+
+    std::array<int, kStates> sector_table() const {
+        std::array<int, kStates> out{};
+        for (int i = 0; i < kStates; ++i) {
+            if (const std::optional<ses::MirrorSector> s = rung_sector(i);
+                s.has_value()) {
+                out[static_cast<std::size_t>(i)] =
+                    mirror_sector_id(s->sx, s->sy, s->sz);
+            }
+        }
+        return out;
+    }
 
     // New geometry, fresh electron: rebuild potential, drop state caches,
     // restart the ground relax.
@@ -306,7 +347,11 @@ protected:
     }
 
     void advance_chain() {
-        const int next = cursor_.next_relax(prepared_, rung_track(cursor_.want));
+        const LadderTrack track = rung_track(cursor_.want);
+        const int next = rung_sector(cursor_.want).has_value()
+                             ? cursor_.next_relax(prepared_, track,
+                                                  sector_table())
+                             : cursor_.next_relax(prepared_, track);
         if (next >= 0) {
             start_relax_for(next);
         }
@@ -320,10 +365,23 @@ protected:
             return;
         }
         deflate_.clear();
+        const std::optional<ses::MirrorSector> sec = rung_sector(k);
+        const int target_sec =
+            sec.has_value() ? mirror_sector_id(sec->sx, sec->sy, sec->sz) : 0;
         for (int i = rung_track(k).base; i < k; ++i) {
-            deflate_.push_back(buf_[i]);
+            if (sec.has_value()) {
+                const std::optional<ses::MirrorSector> si = rung_sector(i);
+                if (!si.has_value() ||
+                    mirror_sector_id(si->sx, si->sy, si->sz) != target_sec) {
+                    continue;
+                }
+            }
+            const int h = buf_[static_cast<std::size_t>(i)];
+            if (h >= 0) {
+                deflate_.push_back(h);
+            }
         }
-        sim_.set_psi(k == 0 ? ground_seed() : excited_seed(k));
+        sim_.set_psi(state_seed(k));
         cpu_is_truth_ = true;  // run_frame uploads the seed to the engine
         cursor_.relax_started(k);
         const ses::KrylovPlan plan = krylov_plan();
@@ -444,17 +502,33 @@ protected:
         return norm;
     }
 
-    // Deflate command. A rung of fixed z parity drops the other part first
-    // (CPU round trip): fp32 noise in a deeper state of that part regrows
-    // e^{(E_rung - E_deep) tau} per block (benzene cores: ~700x) and the
-    // Krylov recursion compounds it past the rung. Then the track's lower
-    // rungs.
+    // Deflate command. When a rung's full D2h mirror sector is known, project
+    // onto that sector first so fp32 noise in deeper states of the other seven
+    // sectors cannot regrow inside a block; otherwise project fixed z parity if
+    // requested. Then deflate lower cached states in the active subspace.
     double deflate_work() {
-        const int parity = rung_z_parity(cursor_.target);
-        if (parity != 0 && !keep_z_parity(parity)) {
-            return std::numeric_limits<double>::quiet_NaN();
+        if (const std::optional<ses::MirrorSector> sec =
+                rung_sector(cursor_.target);
+            sec.has_value()) {
+            if (!keep_mirror_sector(*sec)) {
+                return std::numeric_limits<double>::quiet_NaN();
+            }
+        } else {
+            const int parity = rung_z_parity(cursor_.target);
+            if (parity != 0 && !keep_z_parity(parity)) {
+                return std::numeric_limits<double>::quiet_NaN();
+            }
         }
         return project_out(deflate_, nullptr);
+    }
+
+    bool keep_mirror_sector(const ses::MirrorSector& sec) {
+        if (!engine_.readback(readback_buf_)) {
+            return false;
+        }
+        ses::Field3D f = field_from_readback();
+        ses::project_mirror_sector(f, sec);
+        return engine_.upload_state(f.data());
     }
 
     // psi <- its even (+1) or odd (-1) part under z -> -z, not renormalized.
@@ -493,8 +567,23 @@ protected:
             return std::numeric_limits<double>::quiet_NaN();
         }
         ses::Field3D f = field_from_readback();
-        const ses::MirrorSector pick =
-            ses::lowest_mirror_sector(f, sim_.potential(), kSectorFloor);
+        ses::MirrorSector pick;
+        if (const std::optional<ses::MirrorSector> known =
+                rung_sector(cursor_.target);
+            known.has_value()) {
+            const std::array<ses::MirrorSector, 8> all = ses::mirror_sectors(f);
+            pick = *known;
+            pick.weight = 0.0;
+            for (const ses::MirrorSector& s : all) {
+                if (s.sx == known->sx && s.sy == known->sy &&
+                    s.sz == known->sz) {
+                    pick.weight = s.weight;
+                    break;
+                }
+            }
+        } else {
+            pick = ses::lowest_mirror_sector(f, sim_.potential(), kSectorFloor);
+        }
         ses::project_mirror_sector(f, pick);
         ses::normalize(f);
         if (!engine_.upload_state(f.data())) {
@@ -1335,14 +1424,12 @@ public:
     int exposed_states() const override { return kBzStates; }
     int pi_count() const override { return kBzPiStates; }
 
-    // Planar molecule on a lattice with exact D2h mirrors: the e1u / e2g
-    // ring pairs (split 16 and 9.5 mHa by the snapping) sit in different
-    // parity sectors, so purifying resolves them at once. Cores grow
-    // e^{12.4 * 0.5} from the fp32 floor inside a block: deflating at its
-    // end is enough.
+    // Each orbital relaxes directly from its 1st-order symmetry-adapted LCAO
+    // seed inside its exact D2h mirror sector: deflate_work enforces the sector
+    // at every block (and FinalDeflate), so no extra FFT purify scan is needed.
     ses::KrylovPlan krylov_plan() const override {
         ses::KrylovPlan plan = MoleculeDirectorBase::krylov_plan();
-        plan.purify = true;
+        plan.purify = false;
         plan.deflate_every = plan.block_steps;
         plan.tolerance = 1e-3;
         return plan;
@@ -1439,7 +1526,8 @@ protected:
         }
         const std::size_t at = static_cast<std::size_t>(k);
         const bool certified =
-            !prepared_[at] || track_certified(converged_, rung_track(k), k);
+            !prepared_[at] ||
+            sector_certified(converged_, sector_table(), rung_track(k), k);
         label_[at] = k < kBzStates
                          ? ladder_label(k, kBzCoreStates,
                                         prepared_[at] ? parity_[at] : 0,
@@ -1453,23 +1541,21 @@ protected:
     }
     // The pi chain stays z-odd: no sigma rung is deflated under it.
     int rung_z_parity(int k) const override { return k >= kBzStates ? -1 : 0; }
+    std::optional<ses::MirrorSector> rung_sector(int k) const override {
+        if (k < 0 || k >= ses::kBenzeneOrbitals) {
+            return std::nullopt;
+        }
+        return ses::benzene_orbital_spec(k).sector;
+    }
 
-    // k = 1, 2: in-plane displaced (the first core-band members); above:
-    // off every mirror plane, so sigma and pi states are both reachable;
-    // the pi chain: z-odd seeds.
-    ses::Field3D excited_seed(int k) const override {
-        if (k >= kBzStates) {
-            return pi_seed(sim_.grid(), k - kBzStates, kBzRingR);
+    // 1st-order Ritz-Galerkin SALC LCAO seed for every rung 0..17 (core 1s,
+    // valence C-C sigma hybrids, and valence C 2p_z/3p_z pi orbitals).
+    ses::Field3D state_seed(int k) const override {
+        if (k < 0 || k >= ses::kBenzeneOrbitals) {
+            return ground_seed();
         }
-        if (k > 2) {
-            return ladder_seed(sim_.grid(), k, kBzRingR);
-        }
-        const ses::Vec3d at = k == 1
-                                  ? ses::Vec3d{kBzRingR, 0.4, 0.0}
-                                  : ses::Vec3d{-0.5, kBzRingR, 0.0};
-        return ses::gaussian_wavepacket(sim_.grid(), at,
-                                        ses::Vec3d{1.5, 1.5, 1.2},
-                                        ses::Vec3d{});
+        return ses::synthesize_benzene_lcao(
+            sim_.grid(), snapped_ring(sim_.grid(), kBzRingR), kBzZC, k);
     }
     double geometry_parameter(int /*variant*/) const override { return 0.0; }
     double clamp_parameter(double /*p*/) const override { return 0.0; }
