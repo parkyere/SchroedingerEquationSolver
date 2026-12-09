@@ -1,4 +1,5 @@
 module;
+#include <cassert>
 #include <complex>
 #include <algorithm>
 #include <array>
@@ -6,6 +7,7 @@ module;
 #include <cstddef>
 #include <limits>
 #include <span>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 export module ses.observables;
@@ -13,6 +15,7 @@ export import ses.spectral;
 export import ses.vec;
 export import ses.fft;
 export import ses.field;
+import ses.parallel;
 
 
 // Scale-invariant (norm cancels) -> valid on unnormalized fields.
@@ -393,6 +396,186 @@ inline MirrorSector lowest_mirror_sector(const Field3D& f,
         }
     }
     return best;
+}
+
+namespace lz_detail {
+
+inline std::vector<double> derivative_wavenumbers(const Grid1D& g) {
+    std::vector<double> k = wavenumbers(g);
+    if (g.n >= 2 && (g.n % 2 == 0)) {
+        // Even-grid Nyquist mode cos(pi i) = (-1)^i has zero slope at every
+        // lattice point; zeroing it preserves k_{-m} = -k_m so p = -i d/du is
+        // strictly Hermitian and time-reversal odd.
+        k[static_cast<std::size_t>(g.n / 2)] = 0.0;
+    }
+    return k;
+}
+
+}  // namespace lz_detail
+
+// <a | L_z | b> with L_z = x p_y - y p_x (atomic units, hbar = 1), evaluated
+// slab-by-slab via 1D spectral derivatives along x and y (no 3D scratch copy,
+// bitwise deterministic across worker widths).
+inline std::complex<double> matrix_element_lz(const Field3D& a,
+                                              const Field3D& b) {
+    assert(a.size() == b.size());
+    const Grid3D& g = b.grid();
+    const int nx = g.x.n;
+    const int ny = g.y.n;
+    const int nz = g.z.n;
+    if (((nx & (nx - 1)) | (ny & (ny - 1))) != 0) {
+        throw std::invalid_argument(
+            "ses::matrix_element_lz: x and y sizes must be powers of two");
+    }
+    if (nx == 0 || ny == 0 || nz == 0) {
+        return {};
+    }
+
+    const std::vector<double> kx = lz_detail::derivative_wavenumbers(g.x);
+    const std::vector<double> ky = lz_detail::derivative_wavenumbers(g.y);
+    const std::vector<std::complex<double>> wx =
+        fft_twiddles(static_cast<std::size_t>(nx));
+    const std::vector<std::complex<double>> wy =
+        fft_twiddles(static_cast<std::size_t>(ny));
+
+    std::vector<double> slab_re(static_cast<std::size_t>(nz), 0.0);
+    std::vector<double> slab_im(static_cast<std::size_t>(nz), 0.0);
+    const std::size_t slab_cells =
+        static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
+    const std::size_t max_line =
+        static_cast<std::size_t>(std::max(nx, ny));
+
+    parallel_for(nz, [&](int k) {
+        std::vector<std::complex<double>> lz_slab(slab_cells);
+        std::vector<std::complex<double>> line(max_line);
+
+        if (nx >= 2) {
+            const std::size_t unx = static_cast<std::size_t>(nx);
+            for (int j = 0; j < ny; ++j) {
+                const std::size_t row_base =
+                    static_cast<std::size_t>(g.flat(0, j, k));
+                for (std::size_t i = 0; i < unx; ++i) {
+                    line[i] = b.data()[row_base + i];
+                }
+                fft(line.data(), unx, wx.data());
+                for (std::size_t i = 0; i < unx; ++i) {
+                    line[i] *= kx[i];
+                }
+                ifft(line.data(), unx, wx.data());
+                const double neg_y = -g.y.coord(j);
+                const std::size_t srow = static_cast<std::size_t>(j) * unx;
+                for (std::size_t i = 0; i < unx; ++i) {
+                    lz_slab[srow + i] = neg_y * line[i];
+                }
+            }
+        }
+
+        if (ny >= 2) {
+            const std::size_t unx = static_cast<std::size_t>(nx);
+            const std::size_t uny = static_cast<std::size_t>(ny);
+            for (int i = 0; i < nx; ++i) {
+                const std::size_t col_base =
+                    static_cast<std::size_t>(g.flat(i, 0, k));
+                for (std::size_t j = 0; j < uny; ++j) {
+                    line[j] = b.data()[col_base + j * unx];
+                }
+                fft(line.data(), uny, wy.data());
+                for (std::size_t j = 0; j < uny; ++j) {
+                    line[j] *= ky[j];
+                }
+                ifft(line.data(), uny, wy.data());
+                const double x = g.x.coord(i);
+                const std::size_t ui = static_cast<std::size_t>(i);
+                for (std::size_t j = 0; j < uny; ++j) {
+                    lz_slab[j * unx + ui] += x * line[j];
+                }
+            }
+        }
+
+        double re = 0.0;
+        double im = 0.0;
+        const std::size_t unx = static_cast<std::size_t>(nx);
+        for (int j = 0; j < ny; ++j) {
+            const std::size_t row_base =
+                static_cast<std::size_t>(g.flat(0, j, k));
+            const std::size_t srow = static_cast<std::size_t>(j) * unx;
+            double row_re = 0.0;
+            double row_im = 0.0;
+            for (std::size_t i = 0; i < unx; ++i) {
+                const std::complex<double> prod =
+                    std::conj(a.data()[row_base + i]) * lz_slab[srow + i];
+                row_re += prod.real();
+                row_im += prod.imag();
+            }
+            re += row_re;
+            im += row_im;
+        }
+        slab_re[static_cast<std::size_t>(k)] = re;
+        slab_im[static_cast<std::size_t>(k)] = im;
+    });
+
+    double total_re = 0.0;
+    double total_im = 0.0;
+    for (int k = 0; k < nz; ++k) {
+        total_re += slab_re[static_cast<std::size_t>(k)];
+        total_im += slab_im[static_cast<std::size_t>(k)];
+    }
+    const double dv = g.cell_volume();
+    return std::complex<double>{total_re * dv, total_im * dv};
+}
+
+// Scale-invariant orbital angular momentum expectation <L_z> in units of hbar.
+inline double mean_lz(const Field3D& f) {
+    const double den = norm_sq(f);
+    if (!(den > 0.0)) {
+        return 0.0;
+    }
+    return obs_ratio(matrix_element_lz(f, f).real(), den);
+}
+
+// Coupling between two orthogonal real standing-wave partners (a, b):
+//   <a | L_z | b> = -i ell,   L_0 = |ell|.
+// Choosing psi_+- = (a + i * phase_sign_for(+-1) * b) / sqrt(2) sign-locks
+// <psi_+ | L_z | psi_+> = +L_0 and <psi_- | L_z | psi_-> = -L_0 regardless of
+// arbitrary +-1 solver signs on a and b.
+struct ChiralCoupling {
+    double ell = 0.0;        // -Im <a | L_z | b>
+    double magnitude = 0.0;  // L_0 = |ell| >= 0
+
+    constexpr double phase_sign_for(int chirality) const noexcept {
+        if (chirality == 0) {
+            return 0.0;
+        }
+        const double base = ell >= 0.0 ? 1.0 : -1.0;
+        return chirality > 0 ? base : -base;
+    }
+};
+
+inline ChiralCoupling chiral_coupling(const Field3D& a, const Field3D& b) {
+    const double ell = -matrix_element_lz(a, b).imag();
+    return ChiralCoupling{ell, std::abs(ell)};
+}
+
+inline Field3D make_chiral_pair(const Field3D& a, const Field3D& b,
+                                int chirality) {
+    assert(a.size() == b.size() && chirality != 0);
+    const ChiralCoupling coup = chiral_coupling(a, b);
+    const std::complex<double> ib{0.0, coup.phase_sign_for(chirality)};
+    const double inv_sqrt2 = 1.0 / std::sqrt(2.0);
+    Field3D out{a.grid()};
+    for (std::size_t n = 0; n < out.data().size(); ++n) {
+        out.data()[n] = inv_sqrt2 * (a.data()[n] + ib * b.data()[n]);
+    }
+    normalize(out);
+    return out;
+}
+
+// Fast <L_z> for psi = c_a |a> + c_b |b> over real orthonormal partners (a, b)
+// with ell_ab = -Im <a | L_z | b>: <psi | L_z | psi> / <psi | psi>.
+inline double two_state_mean_lz(double ell_ab, std::complex<double> c_a,
+                                std::complex<double> c_b,
+                                double norm_sq_psi) noexcept {
+    return obs_ratio(2.0 * ell_ab * (std::conj(c_a) * c_b).imag(), norm_sq_psi);
 }
 
 }  // namespace ses

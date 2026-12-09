@@ -211,6 +211,25 @@ struct MoleculeApi {
     // UI/test query: rung k is currently relaxing or queued as a prerequisite
     // of pending().
     virtual bool awaits_relax(int /*k*/) const { return false; }
+    // <L_z> (hbar) on the CPU truth; NaN = the readback failed.
+    virtual double mean_lz() { return 0.0; }
+    // Live <L_z> (hbar) readout for UI/title (updated on GPU without volume
+    // readback while evolving an active chiral superposition).
+    virtual double live_lz() const { return 0.0; }
+    // Degenerate pair base rung (7, 9, 13, 15) currently addressable by Chiral
+    // +/- controls, or -1 when on a singlet / core / non-pair state.
+    virtual int chiral_pair_base() const { return -1; }
+    // Active chiral ring-current sign on screen (+1: <Lz> > 0, -1: <Lz> < 0,
+    // 0: standing wave or other state) and pending chiral request during relax.
+    virtual int chiral_sign() const { return 0; }
+    virtual int pending_chiral_sign() const { return 0; }
+    // Assemble or queue chiral superposition (psi_a +- i s psi_b)/sqrt(2) for
+    // the degenerate pair containing rung k; false = refused.
+    virtual bool prepare_chiral(int /*k*/, int /*chirality*/) { return false; }
+    virtual bool set_chiral(int chirality) {
+        const int base = chiral_pair_base();
+        return base >= 0 && prepare_chiral(base, chirality);
+    }
 };
 
 // Ehrenfest rigid rotor (H2+ rotor scene): classical nuclear axis driven by

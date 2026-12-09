@@ -130,6 +130,12 @@ public:
             return purity;
         });
     }
+    // <L_z> (hbar) of psi, CPU truth.
+    double mean_lz() override {
+        return probe_psi([](const ses::Field3D& psi) {
+            return ses::mean_lz(psi);
+        });
+    }
     // A relax in flight keeps the Cloud view: psi is a work vector for most
     // of it, and the surface buffers went to the relax (start_relax_for).
     void toggle_view_mode() override {
@@ -279,11 +285,30 @@ protected:
     virtual std::optional<ses::MirrorSector> rung_sector(int /*k*/) const {
         return std::nullopt;
     }
+    virtual void after_state_captured(int k, const ses::Field3D& /*f*/) {
+        if (k < cursor_.want) {
+            advance_chain();  // keep climbing the requested chain
+        } else {
+            engine_.release_relax_tables();
+        }
+    }
+    virtual void on_relax_cancelled() {}
+
+    // Effective mirror sector of slot i: once captured (and possibly swapped
+    // within an energy-ordered degenerate pair), follows the buffer stored at i.
+    std::optional<ses::MirrorSector> effective_sector(int i) const {
+        if (i >= 0 && i < kStates &&
+            prepared_[static_cast<std::size_t>(i)] &&
+            slot_sector_[static_cast<std::size_t>(i)].has_value()) {
+            return slot_sector_[static_cast<std::size_t>(i)];
+        }
+        return rung_sector(i);
+    }
 
     std::array<int, kStates> sector_table() const {
         std::array<int, kStates> out{};
         for (int i = 0; i < kStates; ++i) {
-            if (const std::optional<ses::MirrorSector> s = rung_sector(i);
+            if (const std::optional<ses::MirrorSector> s = effective_sector(i);
                 s.has_value()) {
                 out[static_cast<std::size_t>(i)] =
                     mirror_sector_id(s->sx, s->sy, s->sz);
@@ -370,7 +395,7 @@ protected:
             sec.has_value() ? mirror_sector_id(sec->sx, sec->sy, sec->sz) : 0;
         for (int i = rung_track(k).base; i < k; ++i) {
             if (sec.has_value()) {
-                const std::optional<ses::MirrorSector> si = rung_sector(i);
+                const std::optional<ses::MirrorSector> si = effective_sector(i);
                 if (!si.has_value() ||
                     mirror_sector_id(si->sx, si->sy, si->sz) != target_sec) {
                     continue;
@@ -637,6 +662,7 @@ protected:
         // Trotter bias of the propagator (25 mHa in a carbon core).
         e_[at] = ses::mean_energy(f, sim_.potential());
         parity_[at] = z_parity_class(ses::mirror_parity(f, 2));
+        slot_sector_[at] = rung_sector(k);
         converged_[at] = converged;
         prepared_[at] = true;
         cursor_.relax_landed();
@@ -646,11 +672,7 @@ protected:
                                  "residual %.2e after %d cycles\n",
                          k + 1, residual, cycles);
         }
-        if (k < cursor_.want) {
-            advance_chain();  // keep climbing the requested chain
-        } else {
-            engine_.release_relax_tables();
-        }
+        after_state_captured(k, f);
     }
 
     // A command could not be executed: real time, nothing shown as a state.
@@ -658,6 +680,7 @@ protected:
         std::fprintf(stderr, "molecule: relax of state %d failed -- relax "
                              "chain stopped\n",
                      cursor_.target + 1);
+        on_relax_cancelled();
         cancel_relax();
         title_dirty_ = true;
     }
@@ -683,6 +706,7 @@ protected:
     // a state: psi goes back to the cycle's restart vector q_0 (the frozen
     // picture was q_0 up to one block of e^{-H tau} later).
     void cancel_relax() {
+        on_relax_cancelled();
         if (!krylov_) {
             return;
         }
@@ -707,6 +731,7 @@ protected:
             converged_[k] = false;
             e_[k] = 0.0;
             parity_[k] = 0;
+            slot_sector_[static_cast<std::size_t>(k)] = std::nullopt;
         }
         deflate_.clear();
         cursor_ = LadderCursor{};
@@ -770,6 +795,7 @@ protected:
     std::array<bool, kStates> prepared_{};
     std::array<int, kStates> parity_{};  // z parity class of a captured state
     std::array<bool, kStates> converged_{};  // its relax met the tolerance
+    std::array<std::optional<ses::MirrorSector>, kStates> slot_sector_{};
     LadderCursor cursor_;  // shown / in flight / requested
     std::optional<ses::KrylovSequencer> krylov_;  // engaged while relaxing
     std::vector<int> basis_;                      // its resident vectors
@@ -1440,6 +1466,92 @@ public:
     bool converged(int k) const override {
         return prepared(k) && converged_[static_cast<std::size_t>(k)];
     }
+    double live_lz() const override { return lz_display_; }
+    int chiral_pair_base() const override {
+        if (active_chiral_pair_ >= 0) {
+            return active_chiral_pair_;
+        }
+        if (pending_chiral_pair_ >= 0) {
+            return pending_chiral_pair_;
+        }
+        const int at =
+            cursor_.pending() >= 0 ? cursor_.pending() : cursor_.shown;
+        const DegeneratePair p = benzene_degenerate_pair(at);
+        return p.valid() ? p.first : -1;
+    }
+    int chiral_sign() const override { return active_chiral_sign_; }
+    int pending_chiral_sign() const override { return pending_chiral_sign_; }
+
+    void prepare(int k) override {
+        if (!gpu_ok_ || k < 0 || k >= kStates) {
+            return;
+        }
+        clear_chiral(true);
+        MoleculeDirectorBase::prepare(k);
+    }
+
+    bool prepare_chiral(int k, int chirality) override {
+        const DegeneratePair pair = benzene_degenerate_pair(k);
+        if (!gpu_ok_ || chirality == 0 || !pair.valid()) {
+            return false;
+        }
+        showing_random_ = false;
+        const int sign = chirality > 0 ? 1 : -1;
+        const bool p1 = prepared_[static_cast<std::size_t>(pair.first)];
+        const bool p2 = prepared_[static_cast<std::size_t>(pair.second)];
+        if (p1 && p2) {
+            release_krylov();
+            engine_.release_relax_tables();
+            clear_chiral(false);
+            return activate_chiral(pair, sign);
+        }
+        active_chiral_pair_ = -1;
+        active_chiral_sign_ = 0;
+        lz_display_ = 0.0;
+        pending_chiral_pair_ = pair.first;
+        pending_chiral_sign_ = sign;
+        const int want = !p1 ? pair.first : pair.second;
+        cursor_.request(want);
+        advance_chain();
+        title_dirty_ = true;
+        return true;
+    }
+
+    bool awaits_relax(int k) const override {
+        if (pending_chiral_pair_ >= 0 && k >= 0 && k < kStates) {
+            const DegeneratePair pair =
+                benzene_degenerate_pair(pending_chiral_pair_);
+            if (pair.valid()) {
+                const LadderTrack track = rung_track(pair.first);
+                const std::array<int, kStates> secs = sector_table();
+                return sector_awaits_relax(prepared_, secs, track, pair.first,
+                                           k) ||
+                       sector_awaits_relax(prepared_, secs, track, pair.second,
+                                           k);
+            }
+        }
+        return MoleculeDirectorBase::awaits_relax(k);
+    }
+
+    void measure_now() override {
+        clear_chiral(true);
+        MoleculeDirectorBase::measure_now();
+        if (cpu_is_truth_) {
+            lz_display_ = ses::mean_lz(sim_.psi());
+        }
+    }
+
+    void seed_random() override {
+        if (!gpu_ok_) {
+            return;
+        }
+        clear_chiral(true);
+        MoleculeDirectorBase::seed_random();
+        if (cpu_is_truth_) {
+            lz_display_ = ses::mean_lz(sim_.psi());
+        }
+    }
+
     // |<state on screen|psi>|^2: 1 while an eigenstate only turns its phase.
     double shown_fidelity() override {
         const int k = cursor_.shown;
@@ -1453,8 +1565,22 @@ public:
     }
 
     // E / D walk the track of the pending top, else of the state on screen
-    // (sigma when neither).
+    // (sigma when neither). From an active or pending chiral pair, Up steps
+    // above pair.second and Down steps below pair.first on the same track.
     bool excite(Rung dir) override {
+        const int ch_base = active_chiral_pair_ >= 0 ? active_chiral_pair_
+                                                     : pending_chiral_pair_;
+        if (ch_base >= 0) {
+            const DegeneratePair pair = benzene_degenerate_pair(ch_base);
+            const LadderTrack t = rung_track(pair.first);
+            const int target =
+                dir == Rung::Up ? pair.second + 1 : pair.first - 1;
+            if (!t.holds(target) || !gpu_ok_) {
+                return false;
+            }
+            prepare(target);
+            return true;
+        }
         const int at = cursor_.pending() >= 0 ? cursor_.pending() : cursor_.shown;
         const LadderTrack t = rung_track(std::max(at, 0));
         const LadderStep s = dir == Rung::Up ? cursor_.up(t) : cursor_.down(t);
@@ -1469,6 +1595,8 @@ public:
         switch (key) {
             case 'E': excite(Rung::Up); return true;
             case 'D': excite(Rung::Down); return true;
+            case 'C': set_chiral(+1); return true;
+            case 'V': set_chiral(-1); return true;
             default: return MoleculeDirectorBase::handle_key(key);
         }
     }
@@ -1504,12 +1632,12 @@ protected:
         return make();
     }
 
-    // Carbons first, then hydrogens (charges() depends on this order); every
-    // center lattice-snapped for bare-cell regularization.
+    // Carbons first, then hydrogens (charges() depends on this order); exact
+    // D6h regular hexagon (no lattice snapping) so degenerate ring pairs keep
+    // quasi-exact degeneracy for chiral ring-current superpositions.
     std::vector<ses::Vec3d> centers() const override {
-        std::vector<ses::Vec3d> c = snapped_ring(sim_.grid(), kBzRingR);
-        const std::vector<ses::Vec3d> h =
-            snapped_ring(sim_.grid(), kBzRingR + kBzCH);
+        std::vector<ses::Vec3d> c = hexagon_ring(kBzRingR);
+        const std::vector<ses::Vec3d> h = hexagon_ring(kBzRingR + kBzCH);
         c.insert(c.end(), h.begin(), h.end());
         return c;
     }
@@ -1555,54 +1683,152 @@ protected:
             return ground_seed();
         }
         return ses::synthesize_benzene_lcao(
-            sim_.grid(), snapped_ring(sim_.grid(), kBzRingR), kBzZC, k);
+            sim_.grid(), hexagon_ring(kBzRingR), kBzZC, k);
     }
     double geometry_parameter(int /*variant*/) const override { return 0.0; }
     double clamp_parameter(double /*p*/) const override { return 0.0; }
     void geometry_changed() override { rebuild_markers(); }
 
+    void on_relax_cancelled() override { clear_chiral(false); }
+
+    void after_reset() override {
+        clear_chiral(true);
+        pair_lz_.fill(0.0);
+        pair_lz_ready_.fill(false);
+        MoleculeDirectorBase::after_reset();
+    }
+
+    void after_leaving_gpu(bool device_alive) override {
+        clear_chiral(true);
+        pair_lz_.fill(0.0);
+        pair_lz_ready_.fill(false);
+        MoleculeDirectorBase::after_leaving_gpu(device_alive);
+    }
+
+    void run_real_time_batch() override {
+        if (gpu_title_due_ && active_chiral_pair_ >= 0) {
+            const DegeneratePair pair =
+                benzene_degenerate_pair(active_chiral_pair_);
+            if (pair.valid()) {
+                const int h1 = buf_[static_cast<std::size_t>(pair.first)];
+                const int h2 = buf_[static_cast<std::size_t>(pair.second)];
+                const double ell =
+                    pair_lz_[static_cast<std::size_t>(pair.index)];
+                const ses_vk::Engine::NormPeak np = engine_.norm_and_peak();
+                if (h1 >= 0 && h2 >= 0 && np.ok && np.sum > 0.0) {
+                    const std::complex<double> c1 = engine_.inner_with_psi(h1);
+                    const std::complex<double> c2 = engine_.inner_with_psi(h2);
+                    lz_display_ = ses::two_state_mean_lz(ell, c1, c2, np.sum);
+                }
+            }
+        }
+        MoleculeDirectorBase::run_real_time_batch();
+    }
+
+    void after_state_captured(int k, const ses::Field3D& f) override {
+        const DegeneratePair pair = benzene_degenerate_pair(k);
+        if (pair.valid() &&
+            prepared_[static_cast<std::size_t>(pair.first)] &&
+            prepared_[static_cast<std::size_t>(pair.second)]) {
+            finalize_degenerate_pair(pair, k, f);
+        }
+        if (pending_chiral_pair_ >= 0) {
+            const DegeneratePair want_pair =
+                benzene_degenerate_pair(pending_chiral_pair_);
+            if (want_pair.valid()) {
+                const bool p1 =
+                    prepared_[static_cast<std::size_t>(want_pair.first)];
+                const bool p2 =
+                    prepared_[static_cast<std::size_t>(want_pair.second)];
+                if (!p1 || !p2) {
+                    const int next_member =
+                        !p1 ? want_pair.first : want_pair.second;
+                    cursor_.request(next_member);
+                    advance_chain();
+                    return;
+                }
+                const int sign = pending_chiral_sign_;
+                clear_chiral(false);
+                engine_.release_relax_tables();
+                activate_chiral(want_pair, sign);
+                return;
+            }
+            clear_chiral(false);
+        }
+        MoleculeDirectorBase::after_state_captured(k, f);
+    }
+
     std::string title_suffix() override {
         std::string s{"  uniform ring (the X-ray geometry)"};
-        if (cursor_.shown >= 0) {
+        if (active_chiral_pair_ >= 0) {
+            const DegeneratePair pair =
+                benzene_degenerate_pair(active_chiral_pair_);
+            if (pair.valid()) {
+                const double e_pair =
+                    0.5 * (e_[static_cast<std::size_t>(pair.first)] +
+                           e_[static_cast<std::size_t>(pair.second)]);
+                s += strf("  chiral {} {}: ({} {} i {}), E = {:.2f} eV, "
+                          "<Lz> = {:+.3f} hbar",
+                          pair.irrep, active_chiral_sign_ > 0 ? "+" : "-",
+                          orbital_name(pair.first),
+                          active_chiral_sign_ > 0 ? "+" : "-",
+                          orbital_name(pair.second), e_pair * kHaToEv,
+                          lz_display_);
+            }
+        } else if (cursor_.shown >= 0) {
             const LadderTrack t = rung_track(cursor_.shown);
-            s += strf("  {} {}/{}: {}, E = {:.2f} eV",
+            s += strf("  {} {}/{}: {}, E = {:.2f} eV, <Lz> = {:+.3f} hbar",
                       t.base == 0 ? "state" : "pi chain",
                       cursor_.shown - t.base + 1, t.count,
                       orbital_name(cursor_.shown),
-                      e_[static_cast<std::size_t>(cursor_.shown)] * kHaToEv);
+                      e_[static_cast<std::size_t>(cursor_.shown)] * kHaToEv,
+                      lz_display_);
         }
         if (cursor_.pending() >= 0) {
-            const LadderTrack t = rung_track(cursor_.want);
-            s += strf("  (relaxing {} {} of {} requested)",
-                      t.base == 0 ? "state" : "pi", cursor_.target - t.base + 1,
-                      cursor_.want - t.base + 1);
+            if (pending_chiral_pair_ >= 0) {
+                const DegeneratePair pair =
+                    benzene_degenerate_pair(pending_chiral_pair_);
+                const LadderTrack t = rung_track(cursor_.target);
+                s += strf("  (relaxing {} {} toward chiral {} {})",
+                          t.base == 0 ? "state" : "pi",
+                          cursor_.target - t.base + 1, pair.irrep,
+                          pending_chiral_sign_ > 0 ? "+" : "-");
+            } else {
+                const LadderTrack t = rung_track(cursor_.want);
+                s += strf("  (relaxing {} {} of {} requested)",
+                          t.base == 0 ? "state" : "pi",
+                          cursor_.target - t.base + 1,
+                          cursor_.want - t.base + 1);
+            }
         }
-        s += "  BARE nuclei: 6 C (Z=6) + 6 H (Z=1), regularized cells, "
-             "lattice-snapped; C6H6^41+ first electron.  keys: E/D excite/"
-             "de-excite (the chain on screen), 2..9 states 1..8";
+        s += "  BARE nuclei: 6 C (Z=6) + 6 H (Z=1), band-limited Coulomb, "
+             "exact D6h hexagon; C6H6^41+ first electron.  keys: E/D excite/"
+             "de-excite, C/V chiral +-, 2..9 states 1..8";
         return s;
     }
 
 private:
-    static std::vector<ses::Vec3d> snapped_ring(const ses::Grid3D& g,
-                                                double radius) {
-        const double kPi = std::numbers::pi;
-        std::vector<ses::Vec3d> c;
-        for (int i = 0; i < 6; ++i) {
-            const double th = kPi / 3.0 * i;
-            c.push_back(ses::snap_to_grid(
-                g, {radius * std::cos(th), radius * std::sin(th), 0.0}));
-        }
-        return c;
+    // Bitwise mirror-symmetric D6h regular hexagon (avoids sin(pi) != 0).
+    static std::vector<ses::Vec3d> hexagon_ring(double radius) {
+        const double half = 0.5 * radius;
+        const double s3 = 0.5 * std::sqrt(3.0) * radius;
+        return {
+            {radius, 0.0, 0.0},
+            {half, s3, 0.0},
+            {-half, s3, 0.0},
+            {-radius, 0.0, 0.0},
+            {-half, -s3, 0.0},
+            {half, -s3, 0.0},
+        };
     }
 
     static ses::WavepacketSimulation make() {
         const ses::Grid1D axis{-kBzBox, kBzBox, kBzPoints};
         const ses::Grid3D grid{axis, axis, axis};
         std::vector<double> v = ses::regularized_coulomb_potential(
-            grid, kBzZC, snapped_ring(grid, kBzRingR));
+            grid, kBzZC, hexagon_ring(kBzRingR));
         const std::vector<double> vh = ses::regularized_coulomb_potential(
-            grid, kBzZH, snapped_ring(grid, kBzRingR + kBzCH));
+            grid, kBzZH, hexagon_ring(kBzRingR + kBzCH));
         for (std::size_t i = 0; i < v.size(); ++i) {
             v[i] += vh[i];
         }
@@ -1616,13 +1842,109 @@ private:
         }};
     }
 
+    void clear_chiral(bool clear_active) {
+        pending_chiral_pair_ = -1;
+        pending_chiral_sign_ = 0;
+        if (clear_active) {
+            active_chiral_pair_ = -1;
+            active_chiral_sign_ = 0;
+            lz_display_ = 0.0;
+        }
+    }
+
+    // Measure off-diagonal <psi_1 | L_z | psi_2> once when both members of a
+    // degenerate pair are cached, enforce ascending energy order (e_[first] <=
+    // e_[second]), and leave psi matching the just-landed slot.
+    void finalize_degenerate_pair(const DegeneratePair& pair, int landed_k,
+                                  const ses::Field3D& f_landed) {
+        const int other = pair.partner(landed_k);
+        const std::size_t i1 = static_cast<std::size_t>(pair.first);
+        const std::size_t i2 = static_cast<std::size_t>(pair.second);
+        const std::size_t io = static_cast<std::size_t>(other);
+        const std::size_t ik = static_cast<std::size_t>(landed_k);
+
+        double ell = 0.0;
+        bool read_ok = false;
+        if (buf_[io] >= 0) {
+            engine_.copy_into_psi(buf_[io]);
+            if (engine_.readback(readback_buf_)) {
+                const ses::Field3D f_other = field_from_readback();
+                const ses::Field3D& f_first =
+                    (landed_k == pair.first) ? f_landed : f_other;
+                const ses::Field3D& f_second =
+                    (landed_k == pair.second) ? f_landed : f_other;
+                ell = ses::chiral_coupling(f_first, f_second).ell;
+                read_ok = true;
+            }
+        }
+
+        if (e_[i1] > e_[i2]) {
+            std::swap(buf_[i1], buf_[i2]);
+            std::swap(e_[i1], e_[i2]);
+            std::swap(parity_[i1], parity_[i2]);
+            std::swap(converged_[i1], converged_[i2]);
+            std::swap(slot_sector_[i1], slot_sector_[i2]);
+            ell = -ell;
+        }
+        if (read_ok) {
+            pair_lz_[static_cast<std::size_t>(pair.index)] = ell;
+            pair_lz_ready_[static_cast<std::size_t>(pair.index)] = true;
+        }
+
+        if (buf_[ik] >= 0) {
+            engine_.copy_into_psi(buf_[ik]);
+            show_device_psi();
+            relax_energy_display_ = e_[ik];
+        }
+    }
+
+    bool activate_chiral(const DegeneratePair& pair, int sign) {
+        const std::size_t i1 = static_cast<std::size_t>(pair.first);
+        const std::size_t i2 = static_cast<std::size_t>(pair.second);
+        const std::size_t ip = static_cast<std::size_t>(pair.index);
+        if (buf_[i1] < 0 || buf_[i2] < 0) {
+            return false;
+        }
+        if (!pair_lz_ready_[ip]) {
+            engine_.copy_into_psi(buf_[i1]);
+            if (!engine_.readback(readback_buf_)) {
+                return false;
+            }
+            const ses::Field3D f1 = field_from_readback();
+            engine_.copy_into_psi(buf_[i2]);
+            if (!engine_.readback(readback_buf_)) {
+                return false;
+            }
+            const ses::Field3D f2 = field_from_readback();
+            pair_lz_[ip] = ses::chiral_coupling(f1, f2).ell;
+            pair_lz_ready_[ip] = true;
+        }
+        const ses::ChiralCoupling coup{pair_lz_[ip], std::abs(pair_lz_[ip])};
+        const double s = coup.phase_sign_for(sign);
+        const double inv_sqrt2 = 1.0 / std::sqrt(2.0);
+        engine_.copy_into_psi(buf_[i1]);
+        engine_.scale(static_cast<float>(inv_sqrt2));
+        engine_.add_state_into_psi(buf_[i2], 0.0, s * inv_sqrt2);
+        const ses_vk::Engine::NormPeak np = engine_.norm_and_peak();
+        if (!np.ok || !(np.sum > 0.0)) {
+            return false;
+        }
+        engine_.scale(static_cast<float>(1.0 / std::sqrt(np.sum)));
+        stepping_ = BaseStepping::RealTime;
+        cursor_.psi_replaced();
+        active_chiral_pair_ = pair.first;
+        active_chiral_sign_ = sign;
+        lz_display_ = static_cast<double>(sign) * coup.magnitude;
+        show_device_psi();
+        title_dirty_ = true;
+        return true;
+    }
+
     // Full skeleton in one overlay curve: hexagon with a C->H spoke drawn and
     // retraced at each vertex.
     void rebuild_markers() {
-        const ses::Grid3D& grid = sim_.grid();
-        const std::vector<ses::Vec3d> c = snapped_ring(grid, kBzRingR);
-        const std::vector<ses::Vec3d> h =
-            snapped_ring(grid, kBzRingR + kBzCH);
+        const std::vector<ses::Vec3d> c = hexagon_ring(kBzRingR);
+        const std::vector<ses::Vec3d> h = hexagon_ring(kBzRingR + kBzCH);
         ring_marker_.clear();
         auto put = [&](const ses::Vec3d& p) {
             ring_marker_.push_back(static_cast<float>(p.x));
@@ -1655,6 +1977,13 @@ private:
     std::vector<float> ring_marker_;
     double ball_opacity_ = kBzBallOpacity;
     mutable std::array<std::string, kBzStates + kBzPiStates> label_;
+    std::array<double, 4> pair_lz_{};
+    std::array<bool, 4> pair_lz_ready_{};
+    int active_chiral_pair_ = -1;
+    int active_chiral_sign_ = 0;
+    int pending_chiral_pair_ = -1;
+    int pending_chiral_sign_ = 0;
+    double lz_display_ = 0.0;
 };
 
 }  // namespace ses_shell

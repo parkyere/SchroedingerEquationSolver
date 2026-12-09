@@ -440,7 +440,7 @@ inline std::vector<std::vector<AtomicTerm>> solve_sector_roots_terms(
         const double rc = length(carbons[j]);
         const Vec3d dir =
             rc > 0.0 ? (1.0 / rc) * carbons[j] : Vec3d{1.0, 0.0, 0.0};
-        hydrogens[j] = snap_to_grid(grid, carbons[j] + kBenzeneCH * dir);
+        hydrogens[j] = carbons[j] + kBenzeneCH * dir;
     }
 
     // Bounding box of all active carbon radial profiles: cells outside vanish

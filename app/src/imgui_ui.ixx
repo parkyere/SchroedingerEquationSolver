@@ -721,6 +721,35 @@ void draw_benzene_panel(ShellT& shell, UiState& ui, ses_shell::MoleculeApi& ml) 
                               "D2h mirror sector. E / D walk the active track.");
         }
     }
+    const int pair_base = ml.chiral_pair_base();
+    const int ch_sign = ml.chiral_sign();
+    const int ch_pend = ml.pending_chiral_sign();
+    ImGui::BeginDisabled(pair_base < 0);
+    if (ImGui::Button(ch_sign > 0 ? "[Chiral +] (C)"
+                                  : (ch_pend > 0 ? "Chiral +... (C)"
+                                                 : "Chiral + (C)"))) {
+        shell.press('C');
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Chiral ring-current state (psi_a + i s psi_b)/sqrt(2) "
+                          "of the active\ndegenerate pair (valence 2/3, 4/5 or "
+                          "pi 2/3, 4/5), sign-locked to <Lz> > 0.\nRelaxes any "
+                          "missing partner automatically.");
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(ch_sign < 0 ? "[Chiral -] (V)"
+                                  : (ch_pend < 0 ? "Chiral -... (V)"
+                                                 : "Chiral - (V)"))) {
+        shell.press('V');
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Opposite-chirality ring current (psi_a - i s psi_b)/"
+                          "sqrt(2),\nsign-locked to <Lz> < 0. Click any orbital "
+                          "row to return to a\nreal standing wave (<Lz> = 0).");
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::Text("<Lz> = %+.3f hbar", ml.live_lz());
     ImGui::BeginDisabled(pending >= 0);  // a relax keeps the cloud view
     if (ImGui::Button("Cloud/Surface (Tab)")) shell.toggle_view_mode();
     ImGui::EndDisabled();

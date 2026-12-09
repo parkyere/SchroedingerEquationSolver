@@ -604,15 +604,19 @@ void benzene_pi_leg(ShellT* shell, const char* name) {
     const bool sectors = sec[0] == a2u &&
                          ((sec[1] == e1g_x && sec[2] == e1g_y) ||
                           (sec[1] == e1g_y && sec[2] == e1g_x));
+    // Exact unsnapped D6h geometry collapses the e1g pair splitting from
+    // ~3.85 mHa down to ~0.02 mHa (< 0.20 mHa ceiling).
+    const double split = e[2] - e[1];
+    const bool degen = split >= 0.0 && split < 2e-4;
     const bool own_track = !m->prepared(0);  // no sigma rung relaxed first
-    const bool ok = named && conv && ordered && window && on_screen &&
+    const bool ok = named && conv && ordered && degen && window && on_screen &&
                     sectors && own_track;
     std::fprintf(stderr,
-                 "%s: pi 1..3 E = %.4f, %.4f, %.4f Ha (e1g pair split %.2f mHa); "
-                 "sectors (%+d%+d%+d) (%+d%+d%+d) (%+d%+d%+d); named %d, "
-                 "converged %d, ascending %d, off the cores %d, on screen %d, "
-                 "sigma untouched %d  [%s]\n",
-                 name, e[0], e[1], e[2], (e[2] - e[1]) * 1e3, sec[0][0],
+                 "%s: pi 1..3 E = %.5f, %.5f, %.5f Ha (e1g pair split %.3f mHa, "
+                 "D6h degen %d); sectors (%+d%+d%+d) (%+d%+d%+d) (%+d%+d%+d); "
+                 "named %d, converged %d, ascending %d, off the cores %d, "
+                 "on screen %d, sigma untouched %d  [%s]\n",
+                 name, e[0], e[1], e[2], split * 1e3, degen ? 1 : 0, sec[0][0],
                  sec[0][1], sec[0][2], sec[1][0], sec[1][1], sec[1][2],
                  sec[2][0], sec[2][1], sec[2][2], named ? 1 : 0, conv ? 1 : 0,
                  ordered ? 1 : 0, window ? 1 : 0, on_screen ? 1 : 0,
@@ -631,9 +635,63 @@ void benzene_pi_leg(ShellT* shell, const char* name) {
         shell->request_exit(1);
         return;
     }
-    benzene_hold_real_time(shell, name, kBenzenePi, [shell] {
-        shell->request_exit(0);
-    });
+
+    // Chiral e1g superpositions on 256^3 GPU: standing wave has <Lz> == 0 and
+    // refuses chiral on singlet pi 1; Chiral + and Chiral - on e1g (pi 2, 3)
+    // yield opposite sign-locked <Lz> (~ +-0.46 hbar) and conserve <Lz> under
+    // real-time propagation.
+    const double lz_standing = m->mean_lz();
+    const bool singlet_refused = !m->prepare_chiral(kBenzenePi, +1);
+    const bool plus_ok = m->prepare_chiral(kBenzenePi + 1, +1) &&
+                         m->chiral_sign() == 1 &&
+                         m->chiral_pair_base() == kBenzenePi + 1;
+    const double live_plus = m->live_lz();
+    const double lz_plus = m->mean_lz();
+    const bool minus_ok = m->prepare_chiral(kBenzenePi + 1, -1) &&
+                          m->chiral_sign() == -1 &&
+                          m->chiral_pair_base() == kBenzenePi + 1;
+    const double live_minus = m->live_lz();
+    const double lz_minus = m->mean_lz();
+    const bool chiral_ok =
+        singlet_refused && std::abs(lz_standing) < 1e-3 && plus_ok &&
+        minus_ok && lz_plus > 0.35 && lz_plus < 0.60 && lz_minus < -0.35 &&
+        lz_minus > -0.60 && std::abs(lz_plus + lz_minus) < 1e-3 &&
+        std::abs(live_plus - lz_plus) < 2e-3 &&
+        std::abs(live_minus - lz_minus) < 2e-3;
+    std::fprintf(stderr,
+                 "%s: <Lz> standing %.4f, chiral+ %.4f (live %.4f), chiral- "
+                 "%.4f (live %.4f), singlet refused %d  [%s]\n",
+                 name, lz_standing, lz_plus, live_plus, lz_minus, live_minus,
+                 singlet_refused ? 1 : 0, chiral_ok ? "PASS" : "FAIL");
+    if (!chiral_ok) {
+        shell->request_exit(1);
+        return;
+    }
+    shell->set_real_time();
+    shell->set_time_scale(kTimeScaleMax);
+    const double t0 = shell->director().sim_time();
+    selftest_wait_sim_time(
+        shell, t0 + 2.0, 0, [shell, name, lz_minus](bool ok_t) {
+            auto* m1 = shell->ml();
+            const double live_after = m1->live_lz();
+            const double lz_after = m1->mean_lz();
+            const bool held = ok_t && std::abs(lz_after - lz_minus) < 2e-3 &&
+                              std::abs(live_after - lz_after) < 2e-3;
+            std::fprintf(stderr,
+                         "%s: chiral- <Lz> after 2 au real time = %.4f "
+                         "(live %.4f, drift %.5f)  [%s]\n",
+                         name, lz_after, live_after,
+                         std::abs(lz_after - lz_minus),
+                         held ? "PASS" : "FAIL");
+            if (!held) {
+                shell->request_exit(1);
+                return;
+            }
+            m1->prepare(kBenzenePi);
+            benzene_hold_real_time(shell, name, kBenzenePi, [shell] {
+                shell->request_exit(0);
+            });
+        });
 }
 
 // ---- --selftest-probe-fault ------------------------------------------------
@@ -696,6 +754,8 @@ void probe_fault_h2p_leg(ShellT* shell, const char* name) {
                             [m] { return m->mirror_purity(); }) && ok;
     ok = probe_fails_closed(shell, name, "mirror_parity(z)",
                             [m] { return m->mirror_parity(2); }) && ok;
+    ok = probe_fails_closed(shell, name, "mean_lz",
+                            [m] { return m->mean_lz(); }) && ok;
     ok = probe_fails_closed(shell, name, "H2+ <H_el>",
                             [r] { return r->electronic_energy(); }) && ok;
     ok = probe_recovers(shell, name, "H2+ <H_el>",

@@ -47,7 +47,7 @@ Pick at boot with `--scene <name>` or live from the panel's scene combo.
 | `ptwell1d` | Pöschl–Teller well (reflectionless family) |
 | `morse1d` | Morse potential: anharmonic ladder |
 | `h2plus` | H₂⁺ molecular ion: exact prolate-spheroidal orbital atlas at the fixed equilibrium bond length, plus random normalized superpositions |
-| `benzene` | Stripped benzene (one electron over the bare C⁶⁺ / H⁺ frame): 1st-order symmetry-adapted LCAO initialization with D₂ₕ sector-scoped Lanczos relaxation across the carbon 1s core band (6), the σ ring band (6), and the z-odd π band (6) |
+| `benzene` | Stripped benzene (one electron over the bare C⁶⁺ / H⁺ exact D₆ₕ hexagonal frame): 1st-order symmetry-adapted LCAO initialization with D₂ₕ sector-scoped Lanczos relaxation across the carbon 1s core band (6), the σ ring band (6), and the z-odd π band (6), plus sign-locked chiral ring-current superpositions (`Chiral +` / `Chiral -`, `⟨L_z⟩ ≠ 0`) |
 | `doubleslit2d` | Real 2D double slit + **Aharonov–Bohm** solenoid: Peierls-lattice propagator, flux as exact link phases, accumulated screen histogram |
 | `landau2d` | Landau levels / cyclotron orbit in a uniform B (predicted circle vs measured trail) |
 | `bloch1d` | sin² lattice: band structure inset + Bloch oscillations under a tilt |

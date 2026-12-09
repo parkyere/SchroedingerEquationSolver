@@ -139,6 +139,47 @@ constexpr bool sector_awaits_relax(std::span<const bool> prepared,
     return sectors[ik] == sectors[ip] && !prepared[ik];
 }
 
+// One of benzene's four doubly-degenerate D6h ring pairs (0-based indices):
+//   0: {7, 8}   sigma e1u (|m| = 1)
+//   1: {9, 10}  sigma e2g (|m| = 2)
+//   2: {13, 14} pi    e1g (|m| = 1)
+//   3: {15, 16} pi    e2u (|m| = 2)
+struct DegeneratePair {
+    int first = -1;
+    int second = -1;
+    int index = -1;
+    const char* irrep = "";
+
+    constexpr bool valid() const noexcept {
+        return first >= 0 && second > first && index >= 0;
+    }
+    constexpr bool holds(int k) const noexcept {
+        return valid() && (k == first || k == second);
+    }
+    constexpr int partner(int k) const noexcept {
+        return k == first ? second : (k == second ? first : -1);
+    }
+};
+
+constexpr DegeneratePair benzene_degenerate_pair(int k) noexcept {
+    switch (k) {
+        case 7:
+        case 8:
+            return {7, 8, 0, "e1u"};
+        case 9:
+        case 10:
+            return {9, 10, 1, "e2g"};
+        case 13:
+        case 14:
+            return {13, 14, 2, "e1g"};
+        case 15:
+        case 16:
+            return {15, 16, 3, "e2u"};
+        default:
+            return {};
+    }
+}
+
 // What psi holds and which relax runs.
 struct LadderCursor {
     int shown = -1;   // ladder state psi was last set to; -1 = none
