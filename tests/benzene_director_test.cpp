@@ -157,4 +157,81 @@ TEST(BenzeneDirector, EveryRungSeedsWithSectorPureFirstOrderLcaoOrbital) {
     }
 }
 
+// Restored exact D6h nuclear hexagon (no lattice snapping) and CPU-path
+// contracts for <Lz> and chiral ring-current superpositions.
+TEST(BenzeneDirector, ExactD6hHexagonGeometryAndChiralControlsOnTheCpuPath) {
+    ses_shell::BenzeneDirector d;
+    ses_shell::MoleculeApi* ml = d.molecule();
+    ASSERT_NE(ml, nullptr);
+    ASSERT_EQ(d.marker_count(), 12);
+
+    constexpr double kRc = 2.63;
+    constexpr double kCh = 2.06;
+    constexpr double kRh = kRc + kCh;
+    const double half = 0.5;
+    const double s3 = 0.5 * std::sqrt(3.0);
+    const ses::Vec3d unit_hex[6] = {
+        {1.0, 0.0, 0.0},   {half, s3, 0.0},   {-half, s3, 0.0},
+        {-1.0, 0.0, 0.0},  {-half, -s3, 0.0}, {half, -s3, 0.0},
+    };
+
+    std::vector<ses::Vec3d> exact_centers;
+    exact_centers.reserve(12);
+    double exact_q[12]{};
+    for (int i = 0; i < 6; ++i) {
+        exact_centers.push_back(kRc * unit_hex[i]);
+        exact_q[i] = 6.0;
+    }
+    for (int i = 0; i < 6; ++i) {
+        exact_centers.push_back(kRh * unit_hex[i]);
+        exact_q[6 + i] = 1.0;
+    }
+
+    // All 6 carbons sit at exact radius 2.63 bohr with uniform 2.63 bohr C-C
+    // bonds; all 6 hydrogens sit at exact radius 4.69 bohr with 2.06 bohr C-H
+    // bonds (lattice snapping previously distorted radii to 2.6048 / 4.6631).
+    for (int i = 0; i < 6; ++i) {
+        const ses_shell::SceneMarker cm = d.marker(i);
+        const ses_shell::SceneMarker cm_next = d.marker((i + 1) % 6);
+        const ses_shell::SceneMarker hm = d.marker(6 + i);
+        EXPECT_FLOAT_EQ(cm.z, 0.0f);
+        EXPECT_FLOAT_EQ(hm.z, 0.0f);
+        EXPECT_NEAR(std::hypot(cm.x, cm.y), kRc, 1e-5) << "C" << i;
+        EXPECT_NEAR(std::hypot(hm.x, hm.y), kRh, 1e-5) << "H" << i;
+        EXPECT_NEAR(std::hypot(cm_next.x - cm.x, cm_next.y - cm.y), kRc, 1e-5)
+            << "C-C " << i;
+        EXPECT_NEAR(std::hypot(hm.x - cm.x, hm.y - cm.y), kCh, 1e-5)
+            << "C-H " << i;
+    }
+
+    // Nuclear repulsion proves the physics potential centers() are exact D6h too.
+    double expected_repulsion = 0.0;
+    for (std::size_t i = 0; i < 12; ++i) {
+        for (std::size_t j = i + 1; j < 12; ++j) {
+            expected_repulsion +=
+                exact_q[i] * exact_q[j] /
+                ses::length(exact_centers[i] - exact_centers[j]);
+        }
+    }
+    EXPECT_NEAR(ml->nuclear_repulsion(), expected_repulsion, 1e-10);
+
+    // Real boot wavepacket has <Lz> == 0 and no active/pending chiral pair.
+    EXPECT_NEAR(ml->mean_lz(), 0.0, 1e-13);
+    EXPECT_DOUBLE_EQ(ml->live_lz(), 0.0);
+    EXPECT_EQ(ml->chiral_pair_base(), -1);
+    EXPECT_EQ(ml->chiral_sign(), 0);
+    EXPECT_EQ(ml->pending_chiral_sign(), 0);
+
+    // Singlets, zero chirality, and CPU-only chiral requests are refused;
+    // hotkeys C and V are claimed by the benzene director.
+    EXPECT_FALSE(ml->prepare_chiral(6, +1));
+    EXPECT_FALSE(ml->prepare_chiral(12, -1));
+    EXPECT_FALSE(ml->prepare_chiral(13, 0));
+    EXPECT_FALSE(ml->prepare_chiral(13, +1));
+    EXPECT_FALSE(ml->set_chiral(+1));
+    EXPECT_FALSE(ml->set_chiral(-1));
+    EXPECT_TRUE(d.handle_key('C'));
+    EXPECT_TRUE(d.handle_key('V'));
+}
+
 }  // namespace

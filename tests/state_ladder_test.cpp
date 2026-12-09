@@ -22,6 +22,8 @@ using ses_shell::z_parity_class;
 using ses_shell::LadderTrack;
 using ses_shell::ladder_track;
 using ses_shell::awaits_relax;
+using ses_shell::benzene_degenerate_pair;
+using ses_shell::DegeneratePair;
 using ses_shell::mirror_sector_id;
 using ses_shell::pi_label;
 using ses_shell::sector_awaits_relax;
@@ -514,6 +516,48 @@ TEST(SectorLadder, CertificationAndAwaitsRelaxAreScopedToTheTargetSector) {
     prepared[13] = true;
     EXPECT_FALSE(sector_awaits_relax(prepared, kBenzeneSectors, kPi, 17, 13));
     EXPECT_TRUE(sector_awaits_relax(prepared, kBenzeneSectors, kPi, 17, 17));
+}
+
+TEST(BenzeneDegeneratePairs, MapsTheFourRingPairsAndRejectsCoresAndSinglets) {
+    struct ExpectedPair {
+        int first;
+        int second;
+        int index;
+        const char* irrep;
+    };
+    constexpr std::array<ExpectedPair, 4> kExpected = {{
+        {7, 8, 0, "e1u"},
+        {9, 10, 1, "e2g"},
+        {13, 14, 2, "e1g"},
+        {15, 16, 3, "e2u"},
+    }};
+
+    for (const ExpectedPair& ep : kExpected) {
+        for (int k : {ep.first, ep.second}) {
+            const DegeneratePair p = benzene_degenerate_pair(k);
+            ASSERT_TRUE(p.valid()) << "k=" << k;
+            EXPECT_EQ(p.first, ep.first);
+            EXPECT_EQ(p.second, ep.second);
+            EXPECT_EQ(p.index, ep.index);
+            EXPECT_STREQ(p.irrep, ep.irrep);
+            EXPECT_TRUE(p.holds(ep.first));
+            EXPECT_TRUE(p.holds(ep.second));
+            EXPECT_FALSE(p.holds(ep.first - 1));
+            EXPECT_EQ(p.partner(ep.first), ep.second);
+            EXPECT_EQ(p.partner(ep.second), ep.first);
+            EXPECT_EQ(p.partner(ep.first - 1), -1);
+        }
+    }
+
+    for (int k : {-1, 0, 1, 2, 3, 4, 5, 6, 11, 12, 17, 18}) {
+        const DegeneratePair p = benzene_degenerate_pair(k);
+        EXPECT_FALSE(p.valid()) << "k=" << k;
+        EXPECT_EQ(p.first, -1);
+        EXPECT_EQ(p.second, -1);
+        EXPECT_EQ(p.index, -1);
+        EXPECT_FALSE(p.holds(k));
+        EXPECT_EQ(p.partner(k), -1);
+    }
 }
 
 }  // namespace

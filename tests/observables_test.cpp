@@ -12,8 +12,11 @@
 
 import ses.field;
 import ses.grid;
+import ses.imaginary_time;
+import ses.lcao;
 import ses.observables;
 import ses.potential;
+import ses.vec;
 import ses.wavepacket;
 import ses.ladder;
 
@@ -484,6 +487,231 @@ TEST(MirrorParityPart, TheBoxEdgeCellIsItsOwnImage) {
     ses::project_mirror_parity(even, 2, 1);
     EXPECT_EQ(even(3, 4, 0), (std::complex<double>{2.0, 0.0}));
     EXPECT_EQ(even(3, 4, 27), (std::complex<double>{0.0, 0.5}));
+}
+
+TEST(AngularMomentumLz, VanishesOnRealFieldsAndMatchesExactVortexEigenvalues) {
+    // [-9, 9)^3 at N = 128 (h = 0.140625), sigma = 0.85: gaussian_wavepacket
+    // amplitude exp(-r^2 / (4 sigma^2)) is < 7e-13 at the periodic boundary
+    // (squared < 4e-23) and machine-zero at the Fourier Nyquist bin.
+    const ses::Grid1D ax{-9.0, 9.0, 128};
+    const ses::Grid3D g{ax, ax, ax};
+    const double sigma = 0.85;
+    const ses::Field3D env = ses::gaussian_wavepacket(
+        g, ses::Vec3d{}, ses::Vec3d{sigma, sigma, sigma}, ses::Vec3d{});
+
+    // Asymmetric off-center real field + Nyquist cell spike: time-reversal
+    // antisymmetry forces <Lz> == 0 for every purely real wavefunction.
+    ses::Field3D real_asym = ses::gaussian_wavepacket(
+        g, ses::Vec3d{1.1, -0.7, 0.4}, ses::Vec3d{0.9, 0.75, 0.85},
+        ses::Vec3d{});
+    real_asym(21, 45, 64) += std::complex<double>{0.25, 0.0};
+    EXPECT_NEAR(ses::mean_lz(real_asym), 0.0, 1e-14);
+    EXPECT_DOUBLE_EQ(ses::mean_lz(ses::Field3D{g}), 0.0);
+
+    // Analytic m = +-1 and m = +-2 Gaussian vortex states.
+    ses::Field3D m_plus1{g};
+    ses::Field3D m_minus1{g};
+    ses::Field3D m_plus2{g};
+    ses::Field3D m_minus2{g};
+    for (int k = 0; k < g.z.n; ++k) {
+        for (int j = 0; j < g.y.n; ++j) {
+            const double y = g.y.coord(j);
+            for (int i = 0; i < g.x.n; ++i) {
+                const double x = g.x.coord(i);
+                const std::complex<double> e = env(i, j, k);
+                const std::complex<double> zp{x, y};
+                const std::complex<double> zm{x, -y};
+                m_plus1(i, j, k) = zp * e;
+                m_minus1(i, j, k) = zm * e;
+                m_plus2(i, j, k) = zp * zp * e;
+                m_minus2(i, j, k) = zm * zm * e;
+            }
+        }
+    }
+
+    // Scale and global-phase invariance on unnormalized vortex fields.
+    EXPECT_NEAR(ses::mean_lz(m_plus1), 1.0, 1e-13);
+    EXPECT_NEAR(ses::mean_lz(m_minus1), -1.0, 1e-13);
+    EXPECT_NEAR(ses::mean_lz(m_plus2), 2.0, 1e-12);
+    EXPECT_NEAR(ses::mean_lz(m_minus2), -2.0, 1e-12);
+
+    ses::Field3D scaled = m_plus2;
+    const std::complex<double> factor =
+        3.7 * std::polar(1.0, 1.23456789);
+    for (std::complex<double>& z : scaled.data()) {
+        z *= factor;
+    }
+    EXPECT_NEAR(ses::mean_lz(scaled), 2.0, 1e-12);
+
+    // Orthogonal mix sqrt(0.75)|+1> + sqrt(0.25)|-2> -> <Lz> = 0.75 - 0.50 = +0.25.
+    ses::normalize(m_plus1);
+    ses::normalize(m_minus2);
+    ses::Field3D mix{g};
+    const double a1 = std::sqrt(0.75);
+    const double a2 = std::sqrt(0.25);
+    for (std::size_t n = 0; n < mix.data().size(); ++n) {
+        mix.data()[n] = a1 * m_plus1.data()[n] + a2 * m_minus2.data()[n];
+    }
+    EXPECT_NEAR(ses::mean_lz(mix), 0.25, 1e-12);
+
+    // Hermiticity: <a | Lz | b> = conj(<b | Lz | a>).
+    const ses::Field3D pkt_a = ses::gaussian_wavepacket(
+        g, ses::Vec3d{0.8, -0.5, 0.2}, ses::Vec3d{0.9, 0.85, 0.95},
+        ses::Vec3d{0.4, 0.9, -0.2});
+    const ses::Field3D pkt_b = ses::gaussian_wavepacket(
+        g, ses::Vec3d{-0.4, 0.9, -0.1}, ses::Vec3d{0.85, 0.95, 0.9},
+        ses::Vec3d{-0.7, 0.3, 0.1});
+    const std::complex<double> ab = ses::matrix_element_lz(pkt_a, pkt_b);
+    const std::complex<double> ba = ses::matrix_element_lz(pkt_b, pkt_a);
+    EXPECT_NEAR(ab.real(), ba.real(), 1e-13);
+    EXPECT_NEAR(ab.imag(), -ba.imag(), 1e-13);
+}
+
+TEST(ChiralSuperposition, SignLocksPlusAndMinusAcrossArbitraryBasisSigns) {
+    const ses::Grid1D ax{-9.0, 9.0, 128};
+    const ses::Grid3D g{ax, ax, ax};
+    const ses::Field3D env = ses::gaussian_wavepacket(
+        g, ses::Vec3d{}, ses::Vec3d{0.85, 0.85, 0.85}, ses::Vec3d{});
+    ses::Field3D px = odd_along(env, 0);
+    ses::Field3D py = odd_along(env, 1);
+
+    for (double sa : {1.0, -1.0}) {
+        for (double sb : {1.0, -1.0}) {
+            ses::Field3D a = px;
+            ses::Field3D b = py;
+            for (std::size_t n = 0; n < a.data().size(); ++n) {
+                a.data()[n] *= sa;
+                b.data()[n] *= sb;
+            }
+            const ses::ChiralCoupling coup = ses::chiral_coupling(a, b);
+            EXPECT_NEAR(coup.magnitude, 1.0, 1e-13);
+
+            const ses::Field3D plus = ses::make_chiral_pair(a, b, +1);
+            const ses::Field3D minus = ses::make_chiral_pair(a, b, -1);
+            EXPECT_NEAR(ses::norm_sq(plus), 1.0, 1e-13);
+            EXPECT_NEAR(ses::norm_sq(minus), 1.0, 1e-13);
+            EXPECT_NEAR(ses::mean_lz(plus), +1.0, 1e-13);
+            EXPECT_NEAR(ses::mean_lz(minus), -1.0, 1e-13);
+            EXPECT_LT(std::abs(ses::inner_product(plus, minus)), 1e-13);
+
+            // Live two-state formula matches full-grid <Lz> during beat evolution.
+            const double phi_a = 0.37;
+            const double phi_b = -0.91;
+            const std::complex<double> ca =
+                (1.0 / std::sqrt(2.0)) * std::polar(1.0, -phi_a);
+            const std::complex<double> cb =
+                std::complex<double>{0.0, coup.phase_sign_for(+1) / std::sqrt(2.0)} *
+                std::polar(1.0, -phi_b);
+            ses::Field3D evolved{g};
+            for (std::size_t n = 0; n < evolved.data().size(); ++n) {
+                evolved.data()[n] = ca * a.data()[n] + cb * b.data()[n];
+            }
+            EXPECT_NEAR(ses::two_state_mean_lz(coup.ell, ca, cb,
+                                               ses::norm_sq(evolved)),
+                        ses::mean_lz(evolved), 1e-13);
+            EXPECT_NEAR(ses::mean_lz(evolved),
+                        coup.magnitude * std::cos(phi_b - phi_a), 1e-13);
+        }
+    }
+}
+
+TEST(ChiralSuperposition, UnsnappedBenzeneRingPairsCarryUniformRingDensityAndLz) {
+    // 128^3 on [-8, 8)^3 (h = 0.125 bohr): resolves Z = 6 carbon cores and C-C
+    // ring bonds near the production 256^3 scene spacing (h = 0.09375 bohr).
+    const ses::Grid1D ax{-8.0, 8.0, 128};
+    const ses::Grid3D g{ax, ax, ax};
+    const double r = 2.63;
+    const double ch = 2.06;
+    const double half = 0.5;
+    const double s3 = 0.5 * std::sqrt(3.0);
+    const ses::Vec3d unit_hex[6] = {
+        {1.0, 0.0, 0.0},   {half, s3, 0.0},   {-half, s3, 0.0},
+        {-1.0, 0.0, 0.0},  {-half, -s3, 0.0}, {half, -s3, 0.0},
+    };
+    std::vector<ses::Vec3d> carbons;
+    std::vector<ses::Vec3d> hydrogens;
+    carbons.reserve(6);
+    hydrogens.reserve(6);
+    for (const ses::Vec3d& u : unit_hex) {
+        carbons.push_back(r * u);
+        hydrogens.push_back((r + ch) * u);
+    }
+
+    // 1. All four 1st-order LCAO ring pairs: real partners have <Lz> == 0 and
+    //    sign-lock Chiral + / Chiral - to +-coup.magnitude.
+    constexpr std::array<std::pair<int, int>, 4> kPairs = {{
+        {7, 8}, {9, 10}, {13, 14}, {15, 16},
+    }};
+    for (const auto [ka, kb] : kPairs) {
+        const ses::Field3D psi_a =
+            ses::synthesize_benzene_lcao(g, carbons, 6.0, ka);
+        const ses::Field3D psi_b =
+            ses::synthesize_benzene_lcao(g, carbons, 6.0, kb);
+        EXPECT_NEAR(ses::mean_lz(psi_a), 0.0, 1e-13) << "ka=" << ka;
+        EXPECT_NEAR(ses::mean_lz(psi_b), 0.0, 1e-13) << "kb=" << kb;
+
+        const ses::ChiralCoupling coup = ses::chiral_coupling(psi_a, psi_b);
+        EXPECT_GT(coup.magnitude, 0.0) << "pair (" << ka << "," << kb << ")";
+        EXPECT_LT(coup.magnitude, 1.0) << "pair (" << ka << "," << kb << ")";
+
+        const ses::Field3D plus = ses::make_chiral_pair(psi_a, psi_b, +1);
+        const ses::Field3D minus = ses::make_chiral_pair(psi_a, psi_b, -1);
+        EXPECT_NEAR(ses::mean_lz(plus), +coup.magnitude, 1e-12)
+            << "pair (" << ka << "," << kb << ")";
+        EXPECT_NEAR(ses::mean_lz(minus), -coup.magnitude, 1e-12)
+            << "pair (" << ka << "," << kb << ")";
+    }
+
+    // 2. Sector-relaxed molecular eigenstates of the pi e1g pair (13, 14) in
+    //    the exact D6h bare-nuclear Coulomb potential: quasi-degenerate pair
+    //    energies, physical ring-current L_0 > 0.35 hbar (~0.46 hbar), and
+    //    nodeless 6-carbon torus density on Chiral + vs nodal break on pi 3.
+    std::vector<double> v = ses::regularized_coulomb_potential(g, 6.0, carbons);
+    const std::vector<double> vh =
+        ses::regularized_coulomb_potential(g, 1.0, hydrogens);
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        v[i] += vh[i];
+    }
+    const ses::ImaginaryTimePropagator3D relaxer{g, v, 0.01};
+    auto relax_pi = [&](int k) {
+        ses::Field3D psi = ses::synthesize_benzene_lcao(g, carbons, 6.0, k);
+        const ses::MirrorSector sec = ses::benzene_orbital_spec(k).sector;
+        for (int b = 0; b < 5; ++b) {
+            relaxer.relax(psi, 20);
+            ses::project_mirror_sector(psi, sec);
+            ses::normalize(psi);
+        }
+        return psi;
+    };
+
+    const ses::Field3D pi2_eq = relax_pi(13);
+    const ses::Field3D pi3_eq = relax_pi(14);
+    EXPECT_LT(std::abs(ses::mean_energy(pi2_eq, v) - ses::mean_energy(pi3_eq, v)),
+              2e-3);
+
+    const ses::ChiralCoupling eq_coup = ses::chiral_coupling(pi2_eq, pi3_eq);
+    EXPECT_GT(eq_coup.magnitude, 0.35);
+    EXPECT_LT(eq_coup.magnitude, 0.65);
+
+    const ses::Field3D pi_plus = ses::make_chiral_pair(pi2_eq, pi3_eq, +1);
+    const ses::Field3D pi_minus = ses::make_chiral_pair(pi2_eq, pi3_eq, -1);
+    EXPECT_NEAR(ses::mean_lz(pi_plus), +eq_coup.magnitude, 1e-12);
+    EXPECT_NEAR(ses::mean_lz(pi_minus), -eq_coup.magnitude, 1e-12);
+
+    const std::array<ses::Vec3d, 1> c0 = {carbons[0]};
+    const std::array<ses::Vec3d, 1> c1 = {carbons[1]};
+    EXPECT_LT(ses::probability_near(pi3_eq, c0, 0.9),
+              0.30 * ses::probability_near(pi3_eq, c1, 0.9));
+
+    double w_min = 1.0;
+    double w_max = 0.0;
+    for (const ses::Vec3d& c : carbons) {
+        const std::array<ses::Vec3d, 1> one = {c};
+        const double w = ses::probability_near(pi_plus, one, 0.9);
+        w_min = std::min(w_min, w);
+        w_max = std::max(w_max, w);
+    }
+    EXPECT_GT(w_min, 0.85 * w_max);
 }
 
 }  // namespace
