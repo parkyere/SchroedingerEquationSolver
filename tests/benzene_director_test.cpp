@@ -4,9 +4,16 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <optional>
 #include <string>
+#include <vector>
 
+import ses.field;
+import ses.lcao;
+import ses.observables;
 import ses.scenario.molecule_director;
+import ses.vec;
 import ses.view_state;
 
 namespace {
@@ -96,6 +103,58 @@ TEST(BenzeneDirector, PiChainOnTheCpuPath) {
     EXPECT_EQ(ml->pending(), -1);
     EXPECT_EQ(ml->shown(), -1);
     EXPECT_GT(ml->mirror_parity(2), 0.99);
+}
+
+// Every rung of stripped benzene is wired to its exact D2h mirror sector and
+// seeds relaxation with its normalized 1st-order LCAO molecular orbital (not a
+// lopsided single-quadrant Gaussian blob).
+TEST(BenzeneDirector, EveryRungSeedsWithSectorPureFirstOrderLcaoOrbital) {
+    ses_shell::BenzeneDirector d;
+    ses_shell::MoleculeApi* ml = d.molecule();
+    ASSERT_NE(ml, nullptr);
+
+    const int total = ml->state_count() + ml->pi_count();
+    ASSERT_EQ(total, ses::kBenzeneOrbitals);
+    for (int k = 0; k < total; ++k) {
+        EXPECT_FALSE(ml->awaits_relax(k)) << "k=" << k;
+        const std::optional<ses::MirrorSector> sec = d.orbital_sector(k);
+        ASSERT_TRUE(sec.has_value()) << "k=" << k;
+        const ses::BenzeneOrbitalSpec spec = ses::benzene_orbital_spec(k);
+        EXPECT_EQ(sec->sx, spec.sector.sx) << "k=" << k;
+        EXPECT_EQ(sec->sy, spec.sector.sy) << "k=" << k;
+        EXPECT_EQ(sec->sz, spec.sector.sz) << "k=" << k;
+    }
+
+    std::vector<ses::Vec3d> carbons;
+    carbons.reserve(6);
+    for (int i = 0; i < 6; ++i) {
+        const ses_shell::SceneMarker m = d.marker(i);
+        carbons.push_back({m.x, m.y, m.z});
+    }
+
+    // Spot-check core 1 (0), sigma a1g (6), sigma b2u (11), pi a2u (12),
+    // and pi e2u (15) on the director's live 256^3 grid.
+    for (int k : {0, 6, 11, 12, 15}) {
+        const ses::BenzeneOrbitalSpec spec = ses::benzene_orbital_spec(k);
+        const ses::Field3D seed = d.orbital_seed(k);
+        EXPECT_NEAR(ses::norm_sq(seed), 1.0, 1e-12) << "k=" << k;
+        EXPECT_NEAR(ses::mirror_parity(seed, 0),
+                    static_cast<double>(spec.sector.sx), 1e-12)
+            << "k=" << k;
+        EXPECT_NEAR(ses::mirror_parity(seed, 1),
+                    static_cast<double>(spec.sector.sy), 1e-12)
+            << "k=" << k;
+        EXPECT_NEAR(ses::mirror_parity(seed, 2),
+                    static_cast<double>(spec.sector.sz), 1e-12)
+            << "k=" << k;
+
+        const double near_c = ses::probability_near(seed, carbons, 0.55);
+        if (k == 0) {
+            EXPECT_GT(near_c, 0.85);
+        } else {
+            EXPECT_LT(near_c, 0.40) << "k=" << k;
+        }
+    }
 }
 
 }  // namespace

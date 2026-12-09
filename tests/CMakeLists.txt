@@ -92,6 +92,7 @@ set(SES_CORE_TESTS
 set(SES_SCENARIO_CORE_TESTS
     field_control_test.cpp
     kepler_test.cpp
+    lcao_test.cpp
     molecular_seed_test.cpp
     scheduler_test.cpp
     state_ladder_test.cpp

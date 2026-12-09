@@ -22,7 +22,11 @@ using ses_shell::z_parity_class;
 using ses_shell::LadderTrack;
 using ses_shell::ladder_track;
 using ses_shell::awaits_relax;
+using ses_shell::mirror_sector_id;
 using ses_shell::pi_label;
+using ses_shell::sector_awaits_relax;
+using ses_shell::sector_certified;
+using ses_shell::sector_next;
 using ses_shell::track_certified;
 
 constexpr int kCount = 12;
@@ -406,6 +410,110 @@ TEST(LadderTrack, PiRungsAreNamedByTheirPlaceInTheBand) {
     EXPECT_EQ(pi_label(0, true), "pi 1");
     EXPECT_EQ(pi_label(5, true), "pi 6");
     EXPECT_EQ(pi_label(2, false), "pi 3 ~unconverged");
+}
+
+// Benzene's 18 D2h mirror-sector IDs:
+//   core 0..5:   +++, -++, +-+, --+, +++, -++
+//   sigma 6..11: +++, -++, +-+, --+, +++, +-+
+//   pi 12..17:   ++-, -+-, +--, ---, ++-, -+-
+constexpr std::array<int, 18> kBenzeneSectors = {
+    mirror_sector_id(1, 1, 1),   mirror_sector_id(-1, 1, 1),
+    mirror_sector_id(1, -1, 1),  mirror_sector_id(-1, -1, 1),
+    mirror_sector_id(1, 1, 1),   mirror_sector_id(-1, 1, 1),
+    mirror_sector_id(1, 1, 1),   mirror_sector_id(-1, 1, 1),
+    mirror_sector_id(1, -1, 1),  mirror_sector_id(-1, -1, 1),
+    mirror_sector_id(1, 1, 1),   mirror_sector_id(1, -1, 1),
+    mirror_sector_id(1, 1, -1),  mirror_sector_id(-1, 1, -1),
+    mirror_sector_id(1, -1, -1), mirror_sector_id(-1, -1, -1),
+    mirror_sector_id(1, 1, -1),  mirror_sector_id(-1, 1, -1),
+};
+
+TEST(SectorLadder, MirrorSectorIdBijectsTheEightParities) {
+    std::array<bool, 8> seen{};
+    for (int sx : {1, -1}) {
+        for (int sy : {1, -1}) {
+            for (int sz : {1, -1}) {
+                const int id = mirror_sector_id(sx, sy, sz);
+                ASSERT_GE(id, 0);
+                ASSERT_LT(id, 8);
+                EXPECT_FALSE(seen[static_cast<std::size_t>(id)]);
+                seen[static_cast<std::size_t>(id)] = true;
+            }
+        }
+    }
+}
+
+TEST(SectorLadder, RelaxesOnlyUnpreparedPrerequisitesInTheSameSector) {
+    std::array<bool, 18> prepared{};
+
+    // pi 4 (k = 15, sector ---) has zero lower states in its sector.
+    EXPECT_EQ(sector_next(prepared, kBenzeneSectors, kPi, 15), 15);
+
+    // pi 6 (k = 17, sector -+-) needs only pi 2 (k = 13), skipping 12,14,15,16.
+    EXPECT_EQ(sector_next(prepared, kBenzeneSectors, kPi, 17), 13);
+    prepared[13] = true;
+    EXPECT_EQ(sector_next(prepared, kBenzeneSectors, kPi, 17), 17);
+    prepared[17] = true;
+    EXPECT_EQ(sector_next(prepared, kBenzeneSectors, kPi, 17), -1);
+
+    // valence 4 (k = 9, sector --+) needs only core 4 (k = 3), not 0..8.
+    EXPECT_EQ(sector_next(prepared, kBenzeneSectors, kSigma, 9), 3);
+    prepared[3] = true;
+    EXPECT_EQ(sector_next(prepared, kBenzeneSectors, kSigma, 9), 9);
+
+    // valence 1 (k = 6, sector +++) walks 0 -> 4 -> 6, skipping 1, 2, 3, 5.
+    EXPECT_EQ(sector_next(prepared, kBenzeneSectors, kSigma, 6), 0);
+    prepared[0] = true;
+    EXPECT_EQ(sector_next(prepared, kBenzeneSectors, kSigma, 6), 4);
+    prepared[4] = true;
+    EXPECT_EQ(sector_next(prepared, kBenzeneSectors, kSigma, 6), 6);
+
+    // valence 6 (k = 11, sector +-+) walks 2 -> 8 -> 11.
+    EXPECT_EQ(sector_next(prepared, kBenzeneSectors, kSigma, 11), 2);
+    prepared[2] = true;
+    EXPECT_EQ(sector_next(prepared, kBenzeneSectors, kSigma, 11), 8);
+    prepared[8] = true;
+    EXPECT_EQ(sector_next(prepared, kBenzeneSectors, kSigma, 11), 11);
+}
+
+TEST(SectorLadder, KeepsSharedInFlightPrerequisiteAndPreemptsUnrelatedSector) {
+    std::array<bool, 18> prepared{};
+    LadderCursor c;
+
+    // Requesting core 5 (4, +++) starts core 1 (0, +++).
+    c.request(4);
+    ASSERT_EQ(c.next_relax(prepared, kSigma, kBenzeneSectors), 0);
+    c.relax_started(0);
+
+    // Escalating to valence 1 (6, +++) shares the in-flight prerequisite 0.
+    c.request(6);
+    EXPECT_EQ(c.next_relax(prepared, kSigma, kBenzeneSectors), -1);
+
+    // Switching to valence 4 (9, --+) preempts 0 in favor of core 4 (3, --+).
+    c.request(9);
+    EXPECT_EQ(c.next_relax(prepared, kSigma, kBenzeneSectors), 3);
+}
+
+TEST(SectorLadder, CertificationAndAwaitsRelaxAreScopedToTheTargetSector) {
+    std::array<bool, 18> met{};
+    // Only sector --+ rungs (3 and 9) converged; other sectors never ran.
+    met[3] = true;
+    met[9] = true;
+    EXPECT_TRUE(sector_certified(met, kBenzeneSectors, kSigma, 9));
+    met[3] = false;  // its own sector's core prerequisite missed tolerance
+    EXPECT_FALSE(sector_certified(met, kBenzeneSectors, kSigma, 9));
+
+    std::array<bool, 18> prepared{};
+    // Pending pi 6 (17, -+-): only 13 and 17 await relaxation.
+    for (int k = 12; k < 18; ++k) {
+        const bool expect = (k == 13 || k == 17);
+        EXPECT_EQ(sector_awaits_relax(prepared, kBenzeneSectors, kPi, 17, k),
+                  expect)
+            << "k=" << k;
+    }
+    prepared[13] = true;
+    EXPECT_FALSE(sector_awaits_relax(prepared, kBenzeneSectors, kPi, 17, 13));
+    EXPECT_TRUE(sector_awaits_relax(prepared, kBenzeneSectors, kPi, 17, 17));
 }
 
 }  // namespace
