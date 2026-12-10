@@ -76,6 +76,20 @@ TEST(TrilinearSample, WorksAtTheLastGridPoint) {
     EXPECT_DOUBLE_EQ(s.imag(), -9.0);
 }
 
+TEST(TrilinearSample, ClampsOutOfBoundsProbesToGridBoundaryWithoutExtrapolation) {
+    Field3D f{integer_grid()};
+    f(0, 0, 0) = std::complex<double>{2.0, -1.0};
+    f(1, 0, 0) = std::complex<double>{5.0, 3.0};
+    f(6, 0, 0) = std::complex<double>{1.0, 0.0};
+    f(7, 0, 0) = std::complex<double>{4.0, -2.0};
+    const std::complex<double> lo = ses::sample_trilinear(f, Vec3d{-2.0, 0.0, 0.0});
+    const std::complex<double> hi = ses::sample_trilinear(f, Vec3d{10.0, 0.0, 0.0});
+    EXPECT_DOUBLE_EQ(lo.real(), 2.0);
+    EXPECT_DOUBLE_EQ(lo.imag(), -1.0);
+    EXPECT_DOUBLE_EQ(hi.real(), 4.0);
+    EXPECT_DOUBLE_EQ(hi.imag(), -2.0);
+}
+
 TEST(PhaseColors, UniformPhaseGivesExactlyUniformColor) {
     // A(r) e^{i phi0}: interp scales amplitude only -> phase = phi0 exact.
     const Grid1D axis{-8.0, 8.0, 16};

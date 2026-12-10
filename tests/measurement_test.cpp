@@ -11,6 +11,7 @@
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <limits>
 #include <vector>
 import ses.simulation;
 import ses.propagator;
@@ -299,6 +300,43 @@ TEST(SimulationMeasure, CollapsesAtTheSampledCellAndKeepsTime) {
     EXPECT_LT(std::abs(r.x - c.x), 1.0);
     EXPECT_LT(std::abs(r.y - c.y), 1.0);
     EXPECT_LT(std::abs(r.z - c.z), 1.0);
+}
+
+// Top-of-distribution rounding (or u == 1.0) must fall back to the LAST
+// POSITIVE-density cell, never d.size() - 1 when trailing cells have zero
+// probability.
+TEST(SampleCollapseIndex, TopOfDistributionRoundingNeverPicksZeroDensityTailCell) {
+    const Grid1D axis{0.0, 4.0, 4};
+    const Grid3D g{axis, axis, axis};
+    {
+        // Subnormal density at cell 0 only: fl(nextafter(1, 0) * DBL_TRUE_MIN)
+        // rounds back up to DBL_TRUE_MIN == total, even though u < 1 strictly.
+        Field3D sub{g};
+        sub(0, 0, 0) = std::complex<double>{
+            std::sqrt(std::numeric_limits<double>::denorm_min()), 0.0};
+        EXPECT_EQ(ses::sample_collapse_index(sub, std::nextafter(1.0, 0.0)), 0);
+    }
+    {
+        Field3D psi{g};
+        psi(1, 0, 0) = std::complex<double>{0.6, 0.0};
+        psi(2, 0, 0) = std::complex<double>{0.8, 0.0};
+        EXPECT_EQ(ses::sample_collapse_index(psi, 1.0), 2);
+    }
+}
+
+TEST(PovmOutcomeDensity, ZeroKrausWidthAndCollapseAtGridPointStayFinite) {
+    const Grid1D axis{-4.0, 4.0, 8};
+    const Grid3D g{axis, axis, axis};
+    Field3D psi = ses::gaussian_wavepacket(g, Vec3d{}, Vec3d{1.5, 1.5, 1.5}, Vec3d{});
+    const std::vector<double> d0 = ses::povm_outcome_density(psi, 0.0);
+    ASSERT_EQ(d0.size(), psi.data().size());
+    for (std::size_t i = 0; i < d0.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(d0[i]));
+        EXPECT_NEAR(d0[i], std::norm(psi.data()[i]), 1e-15);
+    }
+    ses::collapse_wavepacket(psi, Vec3d{g.x.coord(4), g.y.coord(4), g.z.coord(4)},
+                             0.0);
+    EXPECT_NEAR(ses::norm_sq(psi), 1.0, 1e-12);
 }
 
 }  // namespace

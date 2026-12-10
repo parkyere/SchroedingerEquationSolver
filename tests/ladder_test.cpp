@@ -560,4 +560,33 @@ TEST(Ladder, LowerOnSuperpositionKeepsTheReachablePart) {
     EXPECT_NEAR(overlap_sq(psi, ground), 1.0, 1e-9);
 }
 
+TEST(LadderRungStable, MisclassifiedLowerFromZeroKeepsTheRawResult) {
+    // Caller misclassified sqrt(0.8)|1> + sqrt(0.2)|2> as n_from = 0 and lowers:
+    // target = -1 has no eigenstate oracle, so the honest raw lowered state must
+    // stand instead of silently querying ho_eigenstate(..., -1) -> |0>.
+    const ses::Field1D e1 = ses::ho_eigenstate(kGrid, kOmega, 1);
+    const ses::Field1D e2 = ses::ho_eigenstate(kGrid, kOmega, 2);
+    ses::Field1D psi{kGrid};
+    for (int i = 0; i < psi.size(); ++i) {
+        psi[i] = std::sqrt(0.8) * e1[i] + std::sqrt(0.2) * e2[i];
+    }
+    ses::normalize(psi);
+    ses::Field1D raw = psi;
+    const double raw_n2 = ses::ladder_lower(raw, kOmega);
+    const double n2 =
+        ses::ladder_rung_stable(psi, kOmega, 0, ses::Rung::Lower);
+    EXPECT_NEAR(n2, raw_n2, 1e-12);
+    EXPECT_NEAR(overlap_sq(psi, raw), 1.0, 1e-12);
+}
+
+TEST(Ladder, RaiseOnZeroFieldLeavesZeroWithoutNan) {
+    ses::Field1D zero{kGrid};
+    const double n2 = ses::ladder_raise(zero, kOmega);
+    EXPECT_DOUBLE_EQ(n2, 0.0);
+    for (int i = 0; i < zero.size(); ++i) {
+        ASSERT_FALSE(std::isnan(zero[i].real()));
+        ASSERT_FALSE(std::isnan(zero[i].imag()));
+    }
+}
+
 }  // namespace

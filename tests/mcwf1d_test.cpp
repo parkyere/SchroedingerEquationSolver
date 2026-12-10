@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <vector>
 
+import ses.ladder;
 import ses.mcwf1d;
 import ses.observables;
 import ses.potential;
@@ -109,5 +110,23 @@ TEST_P(Mcwf1dOmega, NoJumpDampingBleedsNAtKappa) {
 
 INSTANTIATE_TEST_SUITE_P(TrapFrequency, Mcwf1dOmega,
                          ::testing::Values(0.25, 1.0, 2.0));
+
+// When <n> is tiny (< ladder_lower's vanish_eps = 1e-6), ladder_lower refuses
+// to overwrite psi; photon_loss_step must NOT report a jump that never fired.
+TEST(Mcwf1d, TinyExcitationBelowVanishEpsRelaxesWithoutFalseJump) {
+    const ses::Grid1D g{-12.0, 12.0, 256};
+    const double omega = 1.0;
+    const std::vector<double> v = ses::harmonic_potential(g, omega, 0.0);
+    const ses::PhotonLossDamper damp{g, v, omega, 0.5, 0.01};
+    const ses::Field1D e0 = ses::ho_eigenstate(g, omega, 0);
+    const ses::Field1D e1 = ses::ho_eigenstate(g, omega, 1);
+    ses::Field1D psi{g};
+    for (int i = 0; i < g.n; ++i) {
+        psi[i] = e0[i] + 1.0e-4 * e1[i];  // <n> ~ 1e-8 < vanish_eps (1e-6)
+    }
+    ses::normalize(psi);
+    EXPECT_FALSE(ses::photon_loss_step(psi, 0.0, damp));
+    EXPECT_NEAR(ses::norm_sq(psi), 1.0, 1e-12);
+}
 
 }  // namespace

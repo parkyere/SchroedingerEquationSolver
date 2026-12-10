@@ -36,6 +36,11 @@ TEST(Wavenumbers, SingleBinAxisIsDc) {
     const std::vector<double> k = ses::wavenumbers(g);
     ASSERT_EQ(k.size(), 1u);
     EXPECT_DOUBLE_EQ(k[0], 0.0);
+
+    const Grid1D zero_span{0.0, 0.0, 1};
+    const std::vector<double> kz = ses::wavenumbers(zero_span);
+    ASSERT_EQ(kz.size(), 1u);
+    EXPECT_DOUBLE_EQ(kz[0], 0.0);
 }
 
 TEST(Wavenumbers, SpacingIsIndependentOfOffset) {

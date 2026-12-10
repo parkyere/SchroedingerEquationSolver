@@ -288,4 +288,31 @@ TEST(SpinExact, MeasurementThresholdIsTheSiteBornProbability) {
     }
 }
 
+TEST(SpinExact, MeasureZNeverCollapsesPureStateOntoZeroProbabilityOutcome) {
+    // Minor norm deficit (e.g. fp32 drift): p_up < 1 while p_dn == 0 exactly.
+    // A draw u in [p_up, 1) must still pick +1 and renormalize, never wipe psi.
+    ses::SpinState16 up = ses::exact_from_product(product_updown(-1));
+    for (auto& z : up.c) {
+        z *= (1.0 - 1e-7);
+    }
+    EXPECT_EQ(ses::exact_measure_z(up, 0, 1.0 - 1e-8), +1);
+    EXPECT_NEAR(norm2(up), 1.0, 1e-12);
+
+    ses::SpinState16 dn = ses::exact_from_product(product_updown(0));
+    for (auto& z : dn.c) {
+        z *= (1.0 - 1e-7);
+    }
+    EXPECT_EQ(ses::exact_measure_z(dn, 0, 0.0), -1);
+    EXPECT_NEAR(norm2(dn), 1.0, 1e-12);
+}
+
+TEST(SpinCheby, NegativeTimeStepInvertsForwardEvolution) {
+    const double bx = 0.2, by = -0.1, bz = 0.3, jj = 0.4, dt = 0.25;
+    const ses::SpinState16 s0 = seed_tilted();
+    ses::SpinState16 s = s0;
+    ses::chebyshev_evolve(s, bx, by, bz, jj, dt);
+    ASSERT_NO_THROW(ses::chebyshev_evolve(s, bx, by, bz, jj, -dt));
+    EXPECT_LT(max_amp_diff(s, s0), 1e-12);
+}
+
 }  // namespace

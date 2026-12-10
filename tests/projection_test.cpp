@@ -349,4 +349,17 @@ TEST(RadialAngularProjection, Fp32PerBinAccumulationHoldsTolerance) {
     EXPECT_LT(e_continuum, 1e-4);
 }
 
+// Near-rmax fp32 straddler: when h = fl(rmax / (n + 1)) rounds down, a cell
+// with r < rmaxf can still have int(r / hf - 1) == n (at or beyond the pinned
+// outer boundary u(rmax) = 0). radial_bin_key must reject it (-1), never alias
+// it into the last interior bin n - 1 with spurious primary weight 1 / r.
+TEST(RadialAngularProjection, NearRmaxStraddlerIsOutsideOuterBin) {
+    const double x_straddle = static_cast<double>(std::nextafter(8.0f, 0.0f));
+    const Grid1D gx{x_straddle, x_straddle + 1.0, 1};
+    const Grid1D gz{0.0, 1.0, 1};
+    const Grid3D g{gx, gz, gz};
+    const ses::RadialGrid rg{8.0, 72};  // fl32(r / fl32(8 / 73)) - 1 == 72
+    EXPECT_EQ(ses::radial_bin_key(g, rg, 0, 0, 0), -1);
+}
+
 }  // namespace

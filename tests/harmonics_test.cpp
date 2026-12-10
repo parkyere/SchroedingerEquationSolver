@@ -244,4 +244,27 @@ TEST(RealSphericalHarmonic, CosSinPairsCombineToLzEigenfunctions) {
     }
 }
 
+// Near-rmax fp64 straddler: when h = fl(rmax / (n + 1)) rounds down (e.g. 8/81),
+// r = nextafter(rmax, 0) satisfies r < rmax yet int(r / h - 1) == n. fill_orbital
+// must treat i0 >= rg.n as the Dirichlet boundary u(rmax) = 0 and never read past
+// the n interior radial samples.
+TEST(SynthesizeOrbital, NearRmaxStraddlerVanishesAndNeverReadsPastRadialGrid) {
+    const RadialGrid rg{8.0, 80};
+    const double r_straddle = std::nextafter(8.0, 0.0);
+    ASSERT_LT(r_straddle, rg.rmax);
+    ASSERT_EQ(static_cast<int>(r_straddle / rg.h() - 1.0), rg.n);
+
+    const Grid1D gx{r_straddle, r_straddle + 1.0, 1};
+    const Grid1D gz{0.0, 1.0, 1};
+    const Grid3D g{gx, gz, gz};
+    // Sentinel at index rg.n detects an out-of-range read without heap UB.
+    std::vector<double> u_padded(static_cast<std::size_t>(rg.n + 1), 1.0);
+    u_padded[static_cast<std::size_t>(rg.n)] = 9999.0;
+
+    Field3D psi{g};
+    ses::fill_orbital(psi, g, rg, u_padded, 0, 0);
+    EXPECT_DOUBLE_EQ(psi(0, 0, 0).real(), 0.0);
+    EXPECT_DOUBLE_EQ(psi(0, 0, 0).imag(), 0.0);
+}
+
 }  // namespace

@@ -549,4 +549,25 @@ TEST(CoulombMeanForce, IsMinusTheGradientOfTheLatticeEnergy) {
     EXPECT_GT(scale, 0.05);  // the cloud is off-center: a real pull
 }
 
+TEST(QuadraticCapMask, PopulatesEveryZSlabOfAMultiSliceGrid) {
+    const ses::Grid3D g{ses::Grid1D{-8.0, 8.0, 8},
+                        ses::Grid1D{-8.0, 8.0, 8},
+                        ses::Grid1D{-2.0, 2.0, 4}};
+    const std::vector<double> m = ses::quadratic_cap_mask(g, 2.0, 4.0, 0.01);
+    ASSERT_EQ(m.size(), static_cast<std::size_t>(g.size()));
+    for (int k = 0; k < g.z.n; ++k) {
+        EXPECT_DOUBLE_EQ(m[static_cast<std::size_t>(g.flat(4, 4, k))], 1.0)
+            << "k=" << k;
+        EXPECT_DOUBLE_EQ(m[static_cast<std::size_t>(g.flat(0, 4, k))],
+                         m[static_cast<std::size_t>(g.flat(0, 4, 0))])
+            << "k=" << k;
+    }
+}
+
+TEST(ClampTrotterPhase, ZeroDtLeavesPotentialFiniteAndUnchanged) {
+    const std::vector<double> v = {-10.0, 0.0, 25.0};
+    const std::vector<double> c = ses::clamp_trotter_phase(v, 0.0, 0.0);
+    EXPECT_EQ(c, v);
+}
+
 }  // namespace
