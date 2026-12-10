@@ -473,4 +473,14 @@ TEST(PeierlsLattice2D, DegenerateZeroFieldAndNonPositiveFrequenciesStaySafe) {
     }
 }
 
+TEST(PeierlsLattice2D, FockDarwinNearZeroConfinementCapsRungEnumeration) {
+    const Grid3D g = plane_grid(4.0, 8, 4.0, 8);
+    const Field3D pkt = plane_packet(g, 0.0, 0.0, 1.2, 0.0);
+    // Tiny positive omega0: w_r ~ omega0^2 / b = 1e-10 > 0 does not underflow,
+    // so rung enumeration must hit a finite cap instead of spinning without bound.
+    const auto lines = ses::fock_darwin_spectrum(pkt, 1.0e-5, 1.0, 0.500002);
+    EXPECT_FALSE(lines.empty());
+    EXPECT_LE(lines.size(), 512u);
+}
+
 }  // namespace

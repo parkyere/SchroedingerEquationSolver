@@ -644,6 +644,16 @@ TEST(Spheroidal, BakedAtlasProfileSignsMatchTheLiveSolve) {
                   0.99)
             << "orbital " << k << " lambda sign/profile mismatch";
     }
+    // Pin the 7 odd-n_eta orbitals whose baked sign follows the baseline
+    // 3-iteration uniform-seed solve rather than an antisymmetric ramp seed.
+    for (const std::size_t odd_k : {14u, 24u, 25u, 38u, 40u, 44u, 56u}) {
+        ASSERT_LT(odd_k, baked.size());
+        EXPECT_GT(cos_similarity_on_baked_grid(
+                      baked[odd_k].eta, baked[odd_k].M, live[odd_k].eta,
+                      live[odd_k].M, false),
+                  0.99)
+            << "odd-M orbital " << odd_k << " sign flipped against baked atlas";
+    }
 }
 
 }  // namespace

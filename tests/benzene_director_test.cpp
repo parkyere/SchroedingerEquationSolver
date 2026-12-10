@@ -4,17 +4,24 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdio>
 #include <optional>
 #include <string>
 #include <vector>
 
 import ses.field;
+import ses.grid;
+import ses.krylov;
 import ses.lcao;
 import ses.observables;
+import ses.potential;
 import ses.scenario.molecule_director;
 import ses.vec;
 import ses.view_state;
+import ses.vk.device;
 
 namespace {
 
@@ -232,6 +239,264 @@ TEST(BenzeneDirector, ExactD6hHexagonGeometryAndChiralControlsOnTheCpuPath) {
     EXPECT_FALSE(ml->set_chiral(-1));
     EXPECT_TRUE(d.handle_key('C'));
     EXPECT_TRUE(d.handle_key('V'));
+
+    // live_lz contract (CPU path): numeric right after boot seed and right
+    // after position measurement; fail-closed NaN after any real-time step.
+    EXPECT_TRUE(std::isfinite(ml->live_lz()));
+    d.tick();
+    EXPECT_TRUE(std::isnan(ml->live_lz()));
+
+    d.measure_now();
+    EXPECT_TRUE(std::isfinite(ml->live_lz()));
+    d.tick();
+    EXPECT_TRUE(std::isnan(ml->live_lz()));
 }
+
+// GPU live_lz contract + measure_now readback-failure safety:
+//  1. Numeric right after boot seed, seed_random, and measure_now.
+//  2. Fail-closed NaN once real-time evolution advances on an untracked state.
+//  3. Numeric throughout real-time evolution on an active chiral pair.
+//  4. Readback failure during measure_now aborts before touching the active
+//     chiral pair or its live_lz readout.
+TEST(BenzeneDirector, GpuLiveLzLifecycleAndMeasureReadbackFailureKeepsChiral) {
+    ses_vk::DeviceContext ctx;
+    const ses_vk::Boot boot = ctx.create(false);
+    if (boot == ses_vk::Boot::no_driver) {
+        GTEST_SKIP() << "no Vulkan driver";
+    }
+    ASSERT_EQ(boot, ses_vk::Boot::ok);
+
+    ses_shell::BenzeneDirector d;
+    ses_shell::MoleculeApi* ml = d.molecule();
+    ASSERT_NE(ml, nullptr);
+    d.init_compute(ctx, true, 0);
+    if (!d.gpu_ok()) {
+        d.release_gpu();
+        GTEST_SKIP() << "256^3 GPU engine unavailable";
+    }
+
+    // Boot seed: numeric before stepping, NaN after one real-time batch.
+    d.run_frame();
+    EXPECT_TRUE(std::isfinite(ml->live_lz()));
+    d.tick();
+    d.run_frame();
+    EXPECT_TRUE(std::isnan(ml->live_lz()));
+
+    // Random seed: numeric right after seed, NaN after one real-time batch.
+    ml->seed_random();
+    EXPECT_TRUE(std::isfinite(ml->live_lz()));
+    d.tick();
+    d.run_frame();
+    EXPECT_TRUE(std::isnan(ml->live_lz()));
+
+    // Position measurement: numeric right after collapse, NaN after stepping.
+    d.measure_now();
+    EXPECT_TRUE(std::isfinite(ml->live_lz()));
+    d.tick();
+    d.run_frame();
+    EXPECT_TRUE(std::isnan(ml->live_lz()));
+
+    // Chiral pair (e1g: pi 2 & pi 3, k = 13, 14): zero lower prerequisites.
+    ASSERT_TRUE(ml->prepare_chiral(13, +1));
+    d.set_time_scale(10);
+    for (int frame = 0; frame < 4000 && ml->chiral_sign() != 1; ++frame) {
+        d.tick();
+        d.run_frame();
+    }
+    ASSERT_EQ(ml->chiral_sign(), 1);
+    ASSERT_EQ(ml->chiral_pair_base(), 13);
+    EXPECT_TRUE(std::isfinite(ml->live_lz()));
+    EXPECT_GT(ml->live_lz(), 0.35);
+
+    // Chiral pair stays numeric across real-time evolution (including title
+    // cadence every 10 ticks).
+    for (int frame = 0; frame < 12; ++frame) {
+        d.tick();
+        d.run_frame();
+        EXPECT_TRUE(std::isfinite(ml->live_lz())) << "frame " << frame;
+        EXPECT_GT(ml->live_lz(), 0.35) << "frame " << frame;
+    }
+
+    // Readback failure during measure_now must abort cleanly and keep the
+    // active chiral state and live_lz intact.
+    const double lz_before_fault = ml->live_lz();
+    ctx.fault.begin = true;
+    d.measure_now();
+    EXPECT_FALSE(ctx.fault.begin) << "measure_now must attempt GPU readback";
+    ctx.fault.begin = false;
+    EXPECT_EQ(ml->chiral_sign(), 1);
+    EXPECT_EQ(ml->chiral_pair_base(), 13);
+    EXPECT_DOUBLE_EQ(ml->live_lz(), lz_before_fault);
+
+    // Cached standing-wave orbital (pi 2, k = 13): numeric on show, then n/a
+    // once real-time evolution advances without tracking <Lz>.
+    ml->prepare(13);
+    EXPECT_TRUE(std::isfinite(ml->live_lz()));
+    d.tick();
+    d.run_frame();
+    EXPECT_TRUE(std::isnan(ml->live_lz()));
+    const std::string title = d.title_text();
+    EXPECT_NE(title.find("<Lz> = n/a"), std::string::npos) << title;
+
+    d.release_gpu();
+}
+
+// Slow 256^3 app-constant audit (run via --gtest_also_run_disabled_tests):
+// checks every active D2h mirror sector on BenzeneDirector's real 256^3 grid,
+// +-12 bohr box, R = 2.63 bohr carbon ring, and SALC basis, verifying that
+// kept overlap eigenvalues exceed the highest required root and clear floor by
+// orders of magnitude.
+TEST(BenzeneDirector, DISABLED_AppGridAllSectorsHaveWellConditionedLcaoOverlap) {
+    ses_shell::BenzeneDirector d;
+    const ses::Grid3D& grid = d.grid();
+    ASSERT_EQ(grid.x.n, ses_shell::kBzPoints);
+    ASSERT_EQ(grid.y.n, ses_shell::kBzPoints);
+    ASSERT_EQ(grid.z.n, ses_shell::kBzPoints);
+    ASSERT_DOUBLE_EQ(grid.x.xmin, -ses_shell::kBzBox);
+    ASSERT_DOUBLE_EQ(grid.x.xmax, ses_shell::kBzBox);
+
+    ASSERT_GE(d.marker_count(), 6);
+    const double half = 0.5 * ses_shell::kBzRingR;
+    const double s3 = 0.5 * std::sqrt(3.0) * ses_shell::kBzRingR;
+    const std::vector<ses::Vec3d> carbons = {
+        {ses_shell::kBzRingR, 0.0, 0.0},
+        {half, s3, 0.0},
+        {-half, s3, 0.0},
+        {-ses_shell::kBzRingR, 0.0, 0.0},
+        {-half, -s3, 0.0},
+        {half, -s3, 0.0},
+    };
+    for (int i = 0; i < 6; ++i) {
+        const ses_shell::SceneMarker m = d.marker(i);
+        EXPECT_NEAR(m.x, carbons[static_cast<std::size_t>(i)].x, 1e-5) << i;
+        EXPECT_NEAR(m.y, carbons[static_cast<std::size_t>(i)].y, 1e-5) << i;
+        EXPECT_NEAR(m.z, carbons[static_cast<std::size_t>(i)].z, 1e-5) << i;
+    }
+
+    const ses::lcao_detail::CarbonBasisProfiles profs =
+        ses::lcao_detail::make_carbon_profiles(ses_shell::kBzZC,
+                                               grid.x.spacing());
+    double max_rmax = 0.0;
+    for (const ses::lcao_detail::RadialProfile& rp : profs.by_shell) {
+        max_rmax = std::max(max_rmax, rp.rg.rmax);
+    }
+    double max_cx = 0.0;
+    double max_cy = 0.0;
+    for (const ses::Vec3d& c : carbons) {
+        max_cx = std::max(max_cx, std::abs(c.x));
+        max_cy = std::max(max_cy, std::abs(c.y));
+    }
+    const auto active_half = [](const ses::Grid1D& ax, int sign, double reach) {
+        const auto full = ses::lcao_detail::exact_half_axis(ax, sign);
+        std::vector<ses::lcao_detail::HalfSample> out;
+        for (const auto& s : full) {
+            if (std::abs(ax.coord(s.idx)) <= reach) {
+                out.push_back(s);
+            }
+        }
+        return out;
+    };
+
+    struct SectorNeed {
+        ses::MirrorSector sec;
+        int max_root = -1;
+        int sample_k = -1;
+    };
+    std::vector<SectorNeed> sectors;
+    for (int k = 0; k < ses::kBenzeneOrbitals; ++k) {
+        const ses::BenzeneOrbitalSpec sp = ses::benzene_orbital_spec(k);
+        auto it = std::find_if(
+            sectors.begin(), sectors.end(), [&](const SectorNeed& sn) {
+                return ses::lcao_detail::same_sector(sn.sec, sp.sector);
+            });
+        if (it == sectors.end()) {
+            sectors.push_back({sp.sector, sp.sector_root, k});
+        } else if (sp.sector_root > it->max_root) {
+            it->max_root = sp.sector_root;
+            it->sample_k = k;
+        }
+    }
+
+    const double dv = grid.cell_volume();
+    for (const SectorNeed& sn : sectors) {
+        const auto salcs = ses::lcao_detail::build_sector_salcs(
+            carbons, ses_shell::kBzZC, profs, sn.sec);
+        const int m = static_cast<int>(salcs.size());
+        ASSERT_GT(m, sn.max_root);
+
+        const auto ix_list = active_half(grid.x, sn.sec.sx, max_cx + max_rmax);
+        const auto iy_list = active_half(grid.y, sn.sec.sy, max_cy + max_rmax);
+        const auto iz_list = active_half(grid.z, sn.sec.sz, max_rmax);
+        std::vector<double> s_mat(static_cast<std::size_t>(m * m), 0.0);
+        std::vector<double> phi(static_cast<std::size_t>(m), 0.0);
+        for (const auto& sz : iz_list) {
+            const double z = grid.z.coord(sz.idx);
+            for (const auto& sy : iy_list) {
+                const double y = grid.y.coord(sy.idx);
+                const double wyz = sz.weight * sy.weight;
+                for (const auto& sx : ix_list) {
+                    const ses::Vec3d pos{grid.x.coord(sx.idx), y, z};
+                    double min_r2 = max_rmax * max_rmax;
+                    for (const ses::Vec3d& c : carbons) {
+                        min_r2 = std::min(min_r2, ses::dot(pos - c, pos - c));
+                    }
+                    if (min_r2 >= max_rmax * max_rmax) {
+                        continue;
+                    }
+                    const double w = wyz * sx.weight * dv;
+                    for (int a = 0; a < m; ++a) {
+                        double acc = 0.0;
+                        for (const ses::AtomicTerm& tm :
+                             salcs[static_cast<std::size_t>(a)].terms) {
+                            acc += tm.weight *
+                                   ses::lcao_detail::sample_profile(
+                                       profs.get(tm.shell), pos - tm.center,
+                                       tm.axis);
+                        }
+                        phi[static_cast<std::size_t>(a)] = acc;
+                    }
+                    for (int a = 0; a < m; ++a) {
+                        for (int b = a; b < m; ++b) {
+                            s_mat[static_cast<std::size_t>(a * m + b)] +=
+                                w * phi[static_cast<std::size_t>(a)] *
+                                phi[static_cast<std::size_t>(b)];
+                        }
+                    }
+                }
+            }
+        }
+        for (int a = 0; a < m; ++a) {
+            for (int b = a + 1; b < m; ++b) {
+                s_mat[static_cast<std::size_t>(b * m + a)] =
+                    s_mat[static_cast<std::size_t>(a * m + b)];
+            }
+        }
+
+        const ses::SymEigen se = ses::jacobi_eigen(s_mat, m);
+        const double s_max = std::max(se.values.back(), 1e-30);
+        const double floor = 1e-8 * s_max;
+        int rdim = 0;
+        double min_kept = s_max;
+        for (double ev : se.values) {
+            if (ev > floor) {
+                ++rdim;
+                min_kept = std::min(min_kept, ev);
+            }
+        }
+        const double margin = min_kept / floor;
+        std::printf(
+            "benzene 256^3 LCAO sector (%+d,%+d,%+d): salcs=%d kept=%d "
+            "need=%d min_ev=%.3e floor=%.3e margin=%.1fx\n",
+            sn.sec.sx, sn.sec.sy, sn.sec.sz, m, rdim, sn.max_root + 1,
+            min_kept, floor, margin);
+        EXPECT_GT(rdim, sn.max_root);
+        EXPECT_EQ(rdim, m);
+        EXPECT_GT(margin, 1.0e4);
+        EXPECT_NO_THROW(
+            (void)ses::benzene_lcao_terms(grid, carbons, ses_shell::kBzZC,
+                                          sn.sample_k));
+    }
+}
+
 
 }  // namespace
