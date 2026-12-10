@@ -749,7 +749,12 @@ void draw_benzene_panel(ShellT& shell, UiState& ui, ses_shell::MoleculeApi& ml) 
     }
     ImGui::EndDisabled();
     ImGui::SameLine();
-    ImGui::Text("<Lz> = %+.3f hbar", ml.live_lz());
+    const double lz = ml.live_lz();
+    if (std::isfinite(lz)) {
+        ImGui::Text("<Lz> = %+.3f hbar", lz);
+    } else {
+        ImGui::TextUnformatted("<Lz> = n/a");
+    }
     ImGui::BeginDisabled(pending >= 0);  // a relax keeps the cloud view
     if (ImGui::Button("Cloud/Surface (Tab)")) shell.toggle_view_mode();
     ImGui::EndDisabled();

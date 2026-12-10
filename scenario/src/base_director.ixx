@@ -28,6 +28,7 @@ export import ses.potential;
 export import ses.colormap;
 export import ses.scenario.atom_model;
 import ses.measurement;
+import ses.parallel;
 import ses.photon_display;
 
 
@@ -927,7 +928,17 @@ protected:
     // readback_buf_ (interleaved fp32 re/im) -> Field3D on the sim grid.
     ses::Field3D field_from_readback() const {
         ses::Field3D f{sim_.grid()};
-        for (std::size_t i = 0; i < f.data().size(); ++i) {
+        const std::size_t n = f.data().size();
+        if (n >= 4096 &&
+            n <= static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+            ses::parallel_for(static_cast<int>(n), [&](int i) {
+                const std::size_t idx = static_cast<std::size_t>(i);
+                f.data()[idx] = std::complex<double>{readback_buf_[2 * idx],
+                                                     readback_buf_[2 * idx + 1]};
+            });
+            return f;
+        }
+        for (std::size_t i = 0; i < n; ++i) {
             f.data()[i] = std::complex<double>{readback_buf_[2 * i],
                                                readback_buf_[2 * i + 1]};
         }

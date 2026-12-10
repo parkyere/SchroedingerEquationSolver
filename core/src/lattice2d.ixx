@@ -395,15 +395,16 @@ inline std::vector<std::pair<double, double>> fock_darwin_spectrum(
         }
     }
     normalize(ground);
+    constexpr int kMaxFockDarwinRungs = 512;
     std::vector<std::pair<double, double>> lines;
     Field3D right = ground;
-    for (int nr = 0;; ++nr) {
+    for (int nr = 0; nr < kMaxFockDarwinRungs; ++nr) {
         const double e_r = om + nr * w_r;
         if (e_r > e_max) {
             break;
         }
         Field3D cur = right;
-        for (int nl = 0;; ++nl) {
+        for (int nl = 0; nl < kMaxFockDarwinRungs; ++nl) {
             const double e = e_r + nl * w_l;
             if (e > e_max) {
                 break;

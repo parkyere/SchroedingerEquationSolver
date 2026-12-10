@@ -118,7 +118,7 @@ protected:
         pending_measure_ = false;
         if (const std::optional<int> got = measure_energy_collapse(atom_)) {
             const int n = *got;
-            if (n >= 0) {
+            if (n >= 0 && n < kNumTrapStates) {
                 flush_collapse_error(n);
                 write_display_texture();
                 last_measure_ = strf("{} (E = {:.2f} eV)", kTrapStates[n].name,
@@ -158,7 +158,9 @@ protected:
 
     void on_decay_jump(const ses::IntervalJump& j) override {
         const char* name =
-            kTrapStates[static_cast<std::size_t>(j.dominant_to)].name;
+            (j.dominant_to >= 0 && j.dominant_to < kNumTrapStates)
+                ? kTrapStates[static_cast<std::size_t>(j.dominant_to)].name
+                : "?";
         last_jump_ = strf("hw -> {}", name);
         std::fprintf(
             stderr,

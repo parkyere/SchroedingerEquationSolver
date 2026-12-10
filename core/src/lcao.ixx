@@ -5,6 +5,7 @@ module;
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <mutex>
 #include <numbers>
 #include <span>
 #include <stdexcept>
@@ -154,6 +155,21 @@ struct CarbonBasisProfiles {
 
 inline CarbonBasisProfiles make_carbon_profiles(double z_carbon,
                                                 double grid_h) {
+    struct Entry {
+        double z = 0.0;
+        double h = 0.0;
+        CarbonBasisProfiles profs;
+    };
+    static std::mutex cache_mu;
+    static std::vector<Entry> cache;
+    {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        for (const Entry& e : cache) {
+            if (e.z == z_carbon && e.h == grid_h) {
+                return e.profs;
+            }
+        }
+    }
     CarbonBasisProfiles p;
     p.by_shell[static_cast<std::size_t>(AtomicShell::S1)] =
         solve_band_limited_shell(z_carbon, grid_h, AtomicShell::S1);
@@ -165,6 +181,13 @@ inline CarbonBasisProfiles make_carbon_profiles(double z_carbon,
         solve_band_limited_shell(z_carbon, grid_h, AtomicShell::P2);
     p.by_shell[static_cast<std::size_t>(AtomicShell::P3)] =
         solve_band_limited_shell(z_carbon, grid_h, AtomicShell::P3);
+    {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        if (cache.size() >= 8) {
+            cache.erase(cache.begin());
+        }
+        cache.push_back({z_carbon, grid_h, p});
+    }
     return p;
 }
 

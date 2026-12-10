@@ -443,8 +443,7 @@ protected:
                 }
                 case ses::KrylovAction::Store: {
                     int& slot = basis_[static_cast<std::size_t>(cmd.column)];
-                    release_handle(slot);
-                    slot = capture_psi(nullptr);
+                    slot = engine_.capture_psi_to_state(slot);
                     if (slot >= 0) {
                         krylov_->stored();
                     } else {
@@ -483,13 +482,10 @@ protected:
     // did not run (the engine reports that as an all-zero stat).
     double run_steps(int count) {
         double gain = 0.0;
-        ses_vk::Engine::RelaxStats stats;
-        for (int s = 0; s < count; ++s) {
-            stats = engine_.relax_step(1);
-            if (!(stats.peak > 0.0)) {
-                return std::numeric_limits<double>::quiet_NaN();
-            }
-            gain -= stats.energy * relax_dtau();
+        const ses_vk::Engine::RelaxStats stats =
+            engine_.relax_step(count, &gain);
+        if (!(stats.peak > 0.0) || !std::isfinite(gain)) {
+            return std::numeric_limits<double>::quiet_NaN();
         }
         if (relax_display_due()) {  // restart vector under e^{-H tau}
             relax_energy_display_ = stats.energy;
@@ -548,6 +544,9 @@ protected:
     }
 
     bool keep_mirror_sector(const ses::MirrorSector& sec) {
+        if (engine_.mirror_project_ready()) {
+            return engine_.project_mirror(sec.sx, sec.sy, sec.sz);
+        }
         if (!engine_.readback(readback_buf_)) {
             return false;
         }
@@ -557,8 +556,11 @@ protected:
     }
 
     // psi <- its even (+1) or odd (-1) part under z -> -z, not renormalized.
-    // false = the read-back or the upload did not run.
+    // false = the projection or fallback readback/upload did not run.
     bool keep_z_parity(int sign) {
+        if (engine_.mirror_project_ready()) {
+            return engine_.project_mirror(0, 0, sign);
+        }
         if (!engine_.readback(readback_buf_)) {
             return false;
         }
@@ -617,9 +619,8 @@ protected:
         return pick.weight;
     }
 
-    // psi <- sum y_j q_j, renormalized; the basis is spent. false = the
-    // result could not be normalized (the basis stays: a lost device takes
-    // it, stop_chain() returns it).
+    // psi <- sum y_j q_j, renormalized; basis buffers stay allocated for
+    // in-place reuse by the next cycle (release_krylov frees them when done).
     bool combine_basis(const std::vector<double>& y) {
         engine_.copy_into_psi(basis_[0]);
         engine_.scale(static_cast<float>(y[0]));
@@ -632,7 +633,6 @@ protected:
         }
         engine_.scale(static_cast<float>(1.0 / std::sqrt(np.sum)));
         peak_ = np.peak / np.sum;
-        release_basis();
         return true;
     }
 
@@ -1453,11 +1453,15 @@ public:
     // Each orbital relaxes directly from its 1st-order symmetry-adapted LCAO
     // seed inside its exact D2h mirror sector: deflate_work enforces the sector
     // at every block (and FinalDeflate), so no extra FFT purify scan is needed.
+    // Shorter tau_block = 0.2 au (100 steps) with proportional tol = 4e-4 keeps
+    // tol/tau = 2e-3 Ha while tightening the eigenstate contamination bound.
     ses::KrylovPlan krylov_plan() const override {
         ses::KrylovPlan plan = MoleculeDirectorBase::krylov_plan();
         plan.purify = false;
+        plan.block_steps = 100;
         plan.deflate_every = plan.block_steps;
-        plan.tolerance = 1e-3;
+        plan.tolerance = 4e-4;
+        plan.max_cycles = 10;
         return plan;
     }
 
@@ -1533,18 +1537,25 @@ public:
         return MoleculeDirectorBase::awaits_relax(k);
     }
 
+    void tick() override {
+        const bool cpu_real_time =
+            !use_gpu_path() && stepping_ == BaseStepping::RealTime;
+        MoleculeDirectorBase::tick();
+        if (cpu_real_time && active_chiral_pair_ < 0) {
+            lz_display_ = std::numeric_limits<double>::quiet_NaN();
+        }
+    }
+
     void measure_now() override {
         cancel_relax();
         if (!ensure_cpu_current()) {
             return;  // nothing will collapse (keep active chiral state intact)
         }
         clear_chiral(true);
-        BaseDirector::measure_now();
-        cursor_.psi_replaced();  // collapsed packet
+        MoleculeDirectorBase::measure_now();
         if (cpu_is_truth_) {
             lz_display_ = ses::mean_lz(sim_.psi());
         }
-        title_dirty_ = true;
     }
 
     void seed_random() override {
@@ -1712,7 +1723,10 @@ protected:
     }
 
     void run_real_time_batch() override {
-        if (gpu_title_due_ && active_chiral_pair_ >= 0) {
+        if (active_chiral_pair_ < 0) {
+            lz_display_ = std::numeric_limits<double>::quiet_NaN();
+            title_dirty_ = true;
+        } else if (gpu_title_due_) {
             const DegeneratePair pair =
                 benzene_degenerate_pair(active_chiral_pair_);
             if (pair.valid()) {
@@ -1725,6 +1739,8 @@ protected:
                     const std::complex<double> c1 = engine_.inner_with_psi(h1);
                     const std::complex<double> c2 = engine_.inner_with_psi(h2);
                     lz_display_ = ses::two_state_mean_lz(ell, c1, c2, np.sum);
+                } else {
+                    lz_display_ = std::numeric_limits<double>::quiet_NaN();
                 }
             }
         }
@@ -1732,6 +1748,7 @@ protected:
     }
 
     void after_state_captured(int k, const ses::Field3D& f) override {
+        lz_display_ = 0.0;
         const DegeneratePair pair = benzene_degenerate_pair(k);
         if (pair.valid() &&
             prepared_[static_cast<std::size_t>(pair.first)] &&
@@ -1766,6 +1783,10 @@ protected:
 
     std::string title_suffix() override {
         std::string s{"  uniform ring (the X-ray geometry)"};
+        const std::string lz_tag =
+            std::isfinite(lz_display_)
+                ? strf("<Lz> = {:+.3f} hbar", lz_display_)
+                : std::string{"<Lz> = n/a"};
         if (active_chiral_pair_ >= 0) {
             const DegeneratePair pair =
                 benzene_degenerate_pair(active_chiral_pair_);
@@ -1773,22 +1794,21 @@ protected:
                 const double e_pair =
                     0.5 * (e_[static_cast<std::size_t>(pair.first)] +
                            e_[static_cast<std::size_t>(pair.second)]);
-                s += strf("  chiral {} {}: ({} {} i {}), E = {:.2f} eV, "
-                          "<Lz> = {:+.3f} hbar",
+                s += strf("  chiral {} {}: ({} {} i {}), E = {:.2f} eV, {}",
                           pair.irrep, active_chiral_sign_ > 0 ? "+" : "-",
                           orbital_name(pair.first),
                           active_chiral_sign_ > 0 ? "+" : "-",
                           orbital_name(pair.second), e_pair * kHaToEv,
-                          lz_display_);
+                          lz_tag);
             }
         } else if (cursor_.shown >= 0) {
             const LadderTrack t = rung_track(cursor_.shown);
-            s += strf("  {} {}/{}: {}, E = {:.2f} eV, <Lz> = {:+.3f} hbar",
+            s += strf("  {} {}/{}: {}, E = {:.2f} eV, {}",
                       t.base == 0 ? "state" : "pi chain",
                       cursor_.shown - t.base + 1, t.count,
                       orbital_name(cursor_.shown),
                       e_[static_cast<std::size_t>(cursor_.shown)] * kHaToEv,
-                      lz_display_);
+                      lz_tag);
         }
         if (cursor_.pending() >= 0) {
             if (pending_chiral_pair_ >= 0) {

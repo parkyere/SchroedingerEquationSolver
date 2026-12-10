@@ -220,7 +220,7 @@ public:
                     laser_pol_ = LaserPol::Off;
                     const int n = *got;
                     last_measured_index_ = n;  // >=0 eigenstate, -1 outside manifold
-                    if (n >= 0) {
+                    if (n >= 0 && n < kNumStates) {
                         flush_collapse_error(n);
                         write_display_texture();
                         last_measure_ = strf(
@@ -1483,9 +1483,11 @@ private:
         // Spectrometer record: the photon carried exactly the group's line
         // energy.
         spectro_ev_.push_back(j.gap_e * kHaToEv);
-        last_jump_ = strf(
-            "{:.2f} eV -> {}", j.gap_e * kHaToEv,
-            kStateSpec[static_cast<std::size_t>(j.dominant_to)].name);
+        const char* name =
+            (j.dominant_to >= 0 && j.dominant_to < kNumStates)
+                ? kStateSpec[static_cast<std::size_t>(j.dominant_to)].name
+                : "?";
+        last_jump_ = strf("{:.2f} eV -> {}", j.gap_e * kHaToEv, name);
         std::fprintf(stderr, "decay: jump %s (photon #%lld, t=%.1f au)\n",
                      last_jump_.c_str(), photon_count_,
                      sim_.time() + gpu_time_);

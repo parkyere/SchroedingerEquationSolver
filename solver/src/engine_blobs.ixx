@@ -30,6 +30,7 @@ module;
 #include <flow_velocity_spv.h>
 #include <pack_half_spv.h>
 #include <unpack_half_spv.h>
+#include <mirror_project_spv.h>
 #include <fft_line8_spv.h>
 #include <fft_line64_spv.h>
 #include <fft_line128_spv.h>
@@ -112,6 +113,8 @@ inline EngineKernels engine_blobs(int n) {
     b.pack_size = k_pack_half_spv_size;
     b.unpack = k_unpack_half_spv;
     b.unpack_size = k_unpack_half_spv_size;
+    b.mirror_project = k_mirror_project_spv;
+    b.mirror_project_size = k_mirror_project_spv_size;
     switch (n) {
         case 8:
             b.fft = k_fft_line8_spv;

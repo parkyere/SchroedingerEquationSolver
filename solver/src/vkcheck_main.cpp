@@ -63,6 +63,7 @@ import ses.field;
 import ses.harmonics;
 import ses.wavepacket;
 import ses.potential;
+import ses.observables;
 import ses.rotor;
 import ses.vk.engine_blobs;
 import ses.emission;
@@ -1605,11 +1606,13 @@ bool check_spin_measure_exact(ses_vk::DeviceContext& ctx) {
         const double mag = std::hypot(out[2 * k], out[2 * k + 1]);
         max_err = std::max(max_err, std::abs(mag - std::abs(st.c[k])));
     }
-    // Top-of-CDF draw: u in [0, 1) in double that narrows to 1.0f on GPU must
-    // still collapse onto the occupied basis state (33), never 65535u.
+    // Top-of-CDF draw: 1 - 2^-26 is in [0, 1) in double and narrows to 1.0f
+    // in float, exercising the shader clamp so it collapses onto 33, never 65535u.
+    constexpr double kTopU = 1.0 - (1.0 / 67108864.0);  // 1 - 2^-26
+    static_assert(kTopU < 1.0 && static_cast<float>(kTopU) == 1.0f);
     eng.upload(st.c);
     const std::optional<std::uint32_t> m_top =
-        eng.measure_exact(n0, n1, n2, 1.0 - 1e-9);
+        eng.measure_exact(n0, n1, n2, kTopU);
     eng.download_state();
     const float* out_top = eng.state();
     double max_err_top = 0.0;
@@ -2490,6 +2493,140 @@ bool check_engine_relax(ses_vk::DeviceContext& ctx) {
         "relax 50 steps (raw Vulkan): max |gpu - cpu| = %.3e (tol %.3e), "
         "E~%.3f  [%s]\n",
         max_err, tol, stats.energy, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// GPU D2h mirror-sector / single-axis parity projection, on-device state
+// capture + reuse, and batched relax_step(n, &gain) parity against 1-step calls.
+bool check_engine_mirror_project(ses_vk::DeviceContext& ctx) {
+    const ses::Grid1D axis{-4.0, 4.0, 8};
+    const ses::Grid3D g{axis, axis, axis};
+    const std::vector<double> v = ses::harmonic_potential(g, 1.0, ses::Vec3d{});
+    ses::Field3D psi0{g};
+    for (int i = 0; i < psi0.size(); ++i) {
+        const double x = static_cast<double>(i);
+        psi0.data()[static_cast<std::size_t>(i)] =
+            std::complex<double>{std::sin(0.73 * x + 0.31) + 0.19,
+                                 std::cos(1.13 * x - 0.47) - 0.11};
+    }
+
+    ses_vk::Engine engine;
+    if (!engine.initialize(ctx, g, engine_blobs_8(), v, 0.02, psi0.data()) ||
+        !engine.mirror_project_ready()) {
+        std::printf("engine mirror project: init FAIL\n");
+        return false;
+    }
+
+    double worst_proj = 0.0;
+    for (int sx : {-1, 1}) {
+        for (int sy : {-1, 1}) {
+            for (int sz : {-1, 1}) {
+                if (!engine.upload_state(psi0.data()) ||
+                    !engine.project_mirror(sx, sy, sz)) {
+                    return false;
+                }
+                std::vector<float> gpu_out;
+                if (!engine.readback(gpu_out)) {
+                    return false;
+                }
+                ses::Field3D cpu = psi0;
+                ses::project_mirror_sector(cpu,
+                                           ses::MirrorSector{sx, sy, sz, 0.0});
+                worst_proj = std::max(
+                    worst_proj,
+                    compare_interleaved(gpu_out, cpu.data()).max_err);
+            }
+        }
+    }
+    for (int ax = 0; ax < 3; ++ax) {
+        for (int sign : {-1, 1}) {
+            const int sx = (ax == 0) ? sign : 0;
+            const int sy = (ax == 1) ? sign : 0;
+            const int sz = (ax == 2) ? sign : 0;
+            if (!engine.upload_state(psi0.data()) ||
+                !engine.project_mirror(sx, sy, sz)) {
+                return false;
+            }
+            std::vector<float> gpu_out;
+            if (!engine.readback(gpu_out)) {
+                return false;
+            }
+            ses::Field3D cpu = psi0;
+            ses::project_mirror_parity(cpu, ax, sign);
+            worst_proj = std::max(
+                worst_proj, compare_interleaved(gpu_out, cpu.data()).max_err);
+        }
+    }
+
+    // On-device state capture + in-place handle reuse.
+    if (!engine.upload_state(psi0.data())) {
+        return false;
+    }
+    const int h1 = engine.capture_psi_to_state();
+    if (h1 < 0) {
+        return false;
+    }
+    ses::Field3D psi_alt = psi0;
+    ses::project_mirror_sector(psi_alt, ses::MirrorSector{1, -1, 1, 0.0});
+    if (!engine.upload_state(psi_alt.data())) {
+        return false;
+    }
+    const int h2 = engine.capture_psi_to_state(h1);
+    engine.copy_into_psi(h2);
+    std::vector<float> cap_out;
+    if (h2 != h1 || !engine.readback(cap_out)) {
+        return false;
+    }
+    ses::normalize(psi_alt);
+    const double cap_err = compare_interleaved(cap_out, psi_alt.data()).max_err;
+    engine.release_state(h2);
+
+    // Batched relax_step(5, &gain) vs 5 x relax_step(1, &gain).
+    const double dtau = 0.02;
+    const ses::ImaginaryTimePropagator3D cpu_relaxer{g, v, dtau};
+    if (!engine.set_relax_tables(cpu_relaxer.half_potential_weight(),
+                                 cpu_relaxer.kinetic_weight(), dtau,
+                                 g.cell_volume())) {
+        return false;
+    }
+    if (!engine.upload_state(psi0.data())) {
+        return false;
+    }
+    double single_gain = 0.0;
+    ses_vk::Engine::RelaxStats single_st{};
+    for (int s = 0; s < 5; ++s) {
+        double g1 = 0.0;
+        single_st = engine.relax_step(1, &g1);
+        single_gain += g1;
+    }
+    std::vector<float> single_out;
+    if (!engine.readback(single_out)) {
+        return false;
+    }
+    if (!engine.upload_state(psi0.data())) {
+        return false;
+    }
+    double batch_gain = 0.0;
+    const ses_vk::Engine::RelaxStats batch_st =
+        engine.relax_step(5, &batch_gain);
+    std::vector<float> batch_out;
+    if (!engine.readback(batch_out)) {
+        return false;
+    }
+    double batch_diff = 0.0;
+    for (std::size_t i = 0; i < single_out.size(); ++i) {
+        batch_diff = std::max(
+            batch_diff,
+            static_cast<double>(std::abs(single_out[i] - batch_out[i])));
+    }
+    const double gain_diff = std::abs(single_gain - batch_gain);
+    const double e_diff = std::abs(single_st.energy - batch_st.energy);
+    const bool pass = worst_proj < 1e-6 && cap_err < 1e-6 &&
+                      batch_diff == 0.0 && gain_diff < 1e-14 && e_diff < 1e-14;
+    std::printf("engine mirror/capture/batch-relax (raw Vulkan): proj=%.3e "
+                "cap=%.3e batch_diff=%.3e gain_diff=%.3e  [%s]\n",
+                worst_proj, cap_err, batch_diff, gain_diff,
+                pass ? "PASS" : "FAIL");
     return pass;
 }
 
@@ -4419,6 +4556,7 @@ int main() {
         {"engine_bridge", check_engine_bridge},
         {"engine_step_async", check_engine_step_async},
         {"engine_collapse_flush", check_engine_collapse_flush},
+        {"engine_mirror_project", check_engine_mirror_project},
         {"engine_two_center_potential", check_engine_two_center_potential},
         {"engine_two_center_forces", check_engine_two_center_forces},
         {"engine_two_center_potential_values",

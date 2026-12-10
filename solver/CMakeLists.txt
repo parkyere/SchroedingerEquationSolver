@@ -13,7 +13,7 @@ foreach(_k IN ITEMS phase_multiply scale norm_peak norm_finalize scale_buf
         shear axpy copy_state synth project_deposit
         bridge_store bridge_load flow_velocity
         half_mul kin_mul damp_mul phase_damp_mul
-        mcwf_axpy
+        mcwf_axpy mirror_project
         mc_density mc_classify mc_scan mc_emit
         spin_site_gate spin_bond_gate spin_site_bloch spin_fused_gate
         spin_permute spin_mf_snapshot spin_mf_sweep spin_mf_measure
