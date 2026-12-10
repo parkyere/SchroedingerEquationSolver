@@ -102,4 +102,71 @@ TEST(SpinsDirector, AxisOutsideZeroToTwoIsIgnored) {
     EXPECT_EQ(s->b(2), bz);
 }
 
+struct EchoTrace {
+    double init_transverse = 0.0;
+    double mid_transverse = 0.0;
+    double echo_transverse = 0.0;
+    double peak = 0.0;
+};
+
+EchoTrace hahn_echo_trace_for_field(double bx, double by, double bz) {
+    ses_shell::SpinDirector d;
+    ses_shell::SpinApi* s = d.spin();
+    s->set_b(0, bx);
+    s->set_b(1, by);
+    s->set_b(2, bz);
+    const double bm = std::sqrt(bx * bx + by * by + bz * bz);
+    const auto transverse_mag = [&]() {
+        const double mx = s->bloch_x();
+        const double my = s->bloch_y();
+        const double mz = s->bloch_z();
+        const double along = (mx * bx + my * by + mz * bz) / bm;
+        const double tx = mx - along * (bx / bm);
+        const double ty = my - along * (by / bm);
+        const double tz = mz - along * (bz / bm);
+        return std::sqrt(tx * tx + ty * ty + tz * tz);
+    };
+    s->spin_echo();
+    const double init_tr = transverse_mag();
+    const long mid_ticks = std::lround(0.8 * s->echo_tau() / kTickDt);
+    const long echo_ticks = std::lround(2.0 * s->echo_tau() / kTickDt);
+    const long end_ticks = echo_ticks + 4;
+    double mid_tr = 1.0;
+    double echo_tr = 0.0;
+    for (long k = 0; k < end_ticks; ++k) {
+        d.tick();
+        d.run_frame();
+        if (k + 1 == mid_ticks) {
+            mid_tr = transverse_mag();
+        }
+        if (k + 1 == echo_ticks) {
+            echo_tr = transverse_mag();
+        }
+    }
+    return {init_tr, mid_tr, echo_tr, s->echo_peak()};
+}
+
+TEST(SpinDirector, HahnEchoRefocusesForAnyFieldDirection) {
+    struct Case {
+        const char* label;
+        double bx, by, bz;
+    };
+    for (const Case& c : {
+             Case{"B along +z", 0.0, 0.0, 0.5},
+             Case{"B along +x", 0.5, 0.0, 0.0},
+             Case{"B along +y", 0.0, 0.5, 0.0},
+             Case{"B in yz plane", 0.0, 0.3, 0.4},
+             Case{"oblique B", 0.3, -0.25, -0.3},
+         }) {
+        const EchoTrace tr = hahn_echo_trace_for_field(c.bx, c.by, c.bz);
+        EXPECT_NEAR(tr.init_transverse, 1.0, 1e-6)
+            << c.label << " must tip into the transverse plane at t = 0";
+        EXPECT_LT(tr.mid_transverse, 0.55) << c.label << " must dephase before pi";
+        EXPECT_GT(tr.echo_transverse, 0.98)
+            << c.label << " must refocus transverse to B at 2*tau";
+        EXPECT_NEAR(tr.peak, tr.echo_transverse, 1e-6)
+            << c.label << " echo_peak must measure transverse-to-B magnetization";
+    }
+}
+
 }  // namespace

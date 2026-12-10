@@ -170,6 +170,11 @@ TEST(ParallelRanges, DisjointCoverageAndWorkerIndexBounds) {
     std::atomic<int> calls{0};
     ses::parallel_ranges(0, [&](int, int, int) { ++calls; });
     EXPECT_EQ(calls.load(), 0) << "n=0 must not call body";
+    ses::parallel_ranges(-200, [&](int, int, int) { ++calls; });
+    EXPECT_EQ(calls.load(), 0) << "n<0 must not call body";
+    ses::parallel_for(-200, [&](int) { ++calls; });
+    EXPECT_EQ(calls.load(), 0) << "n<0 parallel_for must not call body";
+    EXPECT_EQ(ses::parallel_sum(-200, 7, [](int) { return 1; }), 7);
 }
 
 }  // namespace

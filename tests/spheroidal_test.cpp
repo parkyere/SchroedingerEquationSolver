@@ -570,4 +570,80 @@ TEST(AtlasFlush, TiltedAxisSigmaGLandsOnItsOwnGridGround) {
     EXPECT_GT(std::norm(ses::inner_product(ground, psi)), 0.9999);
 }
 
+// At large internuclear separation R, A(1sigma_g) and A(1sigma_u*) become
+// exponentially degenerate (< 1e-8). M(eta) for n_eta = 1 must remain strictly
+// odd under eta -> -eta, never collapse onto the even ground angular profile.
+TEST(Spheroidal, StretchedBondSigmaUAngularProfileStaysAntisymmetric) {
+    const ses::H2plusOrbital su = ses::h2plus_orbital(12.0, 0, 1, 0);
+    ASSERT_TRUE(su.valid);
+    ASSERT_EQ(su.parity, -1);
+    ASSERT_GE(su.M.size(), 4u);
+    double asym_err = 0.0;
+    double peak = 0.0;
+    const std::size_t n = su.M.size();
+    for (std::size_t i = 0; i < n; ++i) {
+        peak = std::max(peak, std::abs(su.M[i]));
+        asym_err = std::max(asym_err, std::abs(su.M[i] + su.M[n - 1 - i]));
+    }
+    EXPECT_GT(peak, 0.0);
+    EXPECT_LT(asym_err, 1e-12 * peak);
+}
+
+// Every live orbital at R = 1.875 must agree in SIGN (not only |overlap|^2)
+// with the offline-baked atlas table, including all odd-n_eta orbitals.
+TEST(Spheroidal, BakedAtlasProfileSignsMatchTheLiveSolve) {
+    const double R = 1.875;
+    const std::vector<ses::H2plusOrbital> baked = ses::h2plus_atlas_baked(R);
+    ASSERT_FALSE(baked.empty());
+    const std::vector<ses::H2plusOrbital> live =
+        ses::h2plus_atlas(R, static_cast<int>(baked.size()));
+    ASSERT_EQ(baked.size(), live.size());
+    const auto interp = [](const std::vector<double>& xs,
+                           const std::vector<double>& ys, double x,
+                           bool high_zero) {
+        const int n = static_cast<int>(xs.size());
+        if (n == 0) {
+            return 0.0;
+        }
+        if (x <= xs.front()) {
+            return ys.front();
+        }
+        if (x >= xs.back()) {
+            return high_zero ? 0.0 : ys.back();
+        }
+        const double dx = xs[1] - xs[0];
+        const double t = (x - xs[0]) / dx;
+        const int i = std::clamp(static_cast<int>(t), 0, n - 2);
+        const double frac = t - i;
+        return ys[static_cast<std::size_t>(i)] * (1.0 - frac) +
+               ys[static_cast<std::size_t>(i + 1)] * frac;
+    };
+    const auto cos_similarity_on_baked_grid =
+        [&](const std::vector<double>& bx, const std::vector<double>& by,
+            const std::vector<double>& lx, const std::vector<double>& ly,
+            bool high_zero) {
+            double dot = 0.0;
+            double nb = 0.0;
+            double nl = 0.0;
+            for (std::size_t i = 0; i < bx.size(); ++i) {
+                const double lv = interp(lx, ly, bx[i], high_zero);
+                dot += by[i] * lv;
+                nb += by[i] * by[i];
+                nl += lv * lv;
+            }
+            return (nb > 0.0 && nl > 0.0) ? dot / std::sqrt(nb * nl) : 0.0;
+        };
+    for (std::size_t k = 0; k < baked.size(); ++k) {
+        EXPECT_GT(cos_similarity_on_baked_grid(baked[k].eta, baked[k].M,
+                                               live[k].eta, live[k].M, false),
+                  0.99)
+            << "orbital " << k << " M sign/profile mismatch";
+        EXPECT_GT(cos_similarity_on_baked_grid(baked[k].xi, baked[k].lambda,
+                                               live[k].xi, live[k].lambda,
+                                               true),
+                  0.99)
+            << "orbital " << k << " lambda sign/profile mismatch";
+    }
+}
+
 }  // namespace

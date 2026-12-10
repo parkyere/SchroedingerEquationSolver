@@ -446,4 +446,31 @@ TEST(PeierlsLattice2D, SinglePacketDrainsThroughTheOpenBoundary) {
     EXPECT_GT(arrivals, 1e-4);
 }
 
+TEST(PeierlsLattice2D, DegenerateZeroFieldAndNonPositiveFrequenciesStaySafe) {
+    const Grid3D g = plane_grid(4.0, 16, 4.0, 16);
+    const std::vector<double> zero_v(static_cast<std::size_t>(g.size()), 0.0);
+    ses::PeierlsLattice2D prop{g, zero_v, 0.02};
+    Field3D zero_psi{g};
+    EXPECT_DOUBLE_EQ(prop.energy(zero_psi), 0.0);
+
+    const Field3D pkt = plane_packet(g, 0.0, 0.0, 1.2, 0.0);
+    const Field3D l0 = ses::landau_ladder(pkt, 0.0, ses::Rung::Raise);
+    EXPECT_DOUBLE_EQ(ses::norm_sq(l0), 0.0);
+    const Field3D h0 = ses::ho2d_ladder(pkt, 0.0, ses::Rung::Raise,
+                                        ses::Chirality::Right);
+    EXPECT_DOUBLE_EQ(ses::norm_sq(h0), 0.0);
+    EXPECT_TRUE(ses::fock_darwin_spectrum(pkt, 0.5, 0.6, -0.1).empty());
+
+    // V = (1/2) omega0^2 r^2 depends only on omega0^2, so negative omega0 must
+    // produce the exact same Fock-Darwin spectrum as +|omega0|.
+    const auto spec_pos = ses::fock_darwin_spectrum(pkt, 0.5, 0.6, 1.5);
+    const auto spec_neg = ses::fock_darwin_spectrum(pkt, -0.5, 0.6, 1.5);
+    ASSERT_FALSE(spec_pos.empty());
+    ASSERT_EQ(spec_neg.size(), spec_pos.size());
+    for (std::size_t i = 0; i < spec_pos.size(); ++i) {
+        EXPECT_DOUBLE_EQ(spec_neg[i].first, spec_pos[i].first);
+        EXPECT_DOUBLE_EQ(spec_neg[i].second, spec_pos[i].second);
+    }
+}
+
 }  // namespace

@@ -1469,4 +1469,26 @@ TEST(KrylovOscillator3D, GroundThenDeflatedFirstExcitedState) {
     EXPECT_NEAR(ses::mean_energy(excited.work, v), 2.5, 5e-3);
 }
 
+TEST(JacobiEigen, DiagonalizesExtremeMagnitudeMatricesWithoutPrematureBreak) {
+    for (const double s : {1.0e-170, 1.0e160}) {
+        const ses::SymEigen e =
+            ses::jacobi_eigen({2.0 * s, 1.0 * s, 1.0 * s, 2.0 * s}, 2);
+        ASSERT_EQ(e.n, 2);
+        EXPECT_NEAR(e.values[0], 1.0 * s, 1e-12 * s) << "s=" << s;
+        EXPECT_NEAR(e.values[1], 3.0 * s, 1e-12 * s) << "s=" << s;
+    }
+}
+
+TEST(KrylovSequencer, ScaledCoefficientOverflowEndsTheRunFailed) {
+    Script s{one_command_blocks()};
+    s.open();
+    // scale = exp(709) is finite (~8.2e307), but 10 * scale overflows to +Inf.
+    s.block(4, 709.0, 1.0);
+    s.seq.reduced(std::vector<double>{10.0}, 1.0);
+    s.seq.reduced(std::vector<double>{0.0}, 1.0);
+    EXPECT_TRUE(s.seq.done());
+    EXPECT_TRUE(s.seq.failed());
+    EXPECT_FALSE(s.seq.converged());
+}
+
 }  // namespace

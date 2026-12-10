@@ -11,6 +11,7 @@
 #include <complex>
 #include <cstddef>
 #include <numbers>
+#include <stdexcept>
 #include <vector>
 
 import ses.lcao;
@@ -268,6 +269,43 @@ TEST(BenzeneLcao, DirectSectorScopedRelaxationFromLcaoBeatsBlindLadderSeeds) {
     EXPECT_GT(overlap_sq(sig4_fast, sig4_exact), 0.99);
     EXPECT_NEAR(ses::mean_energy(sig4_fast, v), ses::mean_energy(sig4_exact, v),
                 5e-3);
+}
+
+// Odd-sized origin-symmetric grids have only ONE self-mirror index (i = 0);
+// i = n / 2 pairs with n - (n / 2). The Ritz overlap matrix S assembled over
+// the mirror octant must match the full-grid inner product so raw Ritz roots
+// are already unit-norm and mutually orthogonal without post-hoc Gram-Schmidt.
+TEST(BenzeneLcao, OddOriginSymmetricGridAssemblesExactRitzOverlapMatrix) {
+    const Grid3D g = make_grid(6.6, 33);
+    std::vector<Vec3d> carbons;
+    carbons.reserve(6);
+    for (int j = 0; j < 6; ++j) {
+        const double th = (std::numbers::pi / 3.0) * j;
+        carbons.push_back({kRingR * std::cos(th), kRingR * std::sin(th), 0.0});
+    }
+    const Field3D r0 = ses::synthesize_lcao_raw(
+        g, ses::benzene_lcao_terms(g, carbons, kZC, 0));
+    const Field3D r6 = ses::synthesize_lcao_raw(
+        g, ses::benzene_lcao_terms(g, carbons, kZC, 6));
+    EXPECT_NEAR(ses::norm_sq(r0), 1.0, 1e-12);
+    EXPECT_NEAR(ses::norm_sq(r6), 1.0, 1e-12);
+    EXPECT_LT(std::abs(ses::inner_product(r0, r6)), 1e-12);
+}
+
+// On a single-slice z = 0 grid, every 2pz basis function vanishes identically
+// on the pi nodal plane so S == 0 (rdim == 0). Release builds must fail loudly
+// with std::invalid_argument rather than returning a silent all-zero orbital.
+TEST(BenzeneLcao, RankDeficientPlanarPiGridThrowsInvalidArgument) {
+    const Grid3D g_planar{Grid1D{-4.0, 4.0, 8}, Grid1D{-4.0, 4.0, 8},
+                          Grid1D{0.0, 1.0, 1}};
+    std::vector<Vec3d> carbons;
+    carbons.reserve(6);
+    for (int j = 0; j < 6; ++j) {
+        const double th = (std::numbers::pi / 3.0) * j;
+        carbons.push_back({kRingR * std::cos(th), kRingR * std::sin(th), 0.0});
+    }
+    EXPECT_THROW(ses::benzene_lcao_terms(g_planar, carbons, kZC, 12),
+                 std::invalid_argument);
 }
 
 }  // namespace

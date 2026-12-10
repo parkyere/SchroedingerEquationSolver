@@ -161,4 +161,19 @@ TEST(PoschlTeller1D, IsReflectionlessWhereTheSquareWellReflects) {
     EXPECT_GT(r_sq, 10.0 * (r_pt + 1e-6));
 }
 
+TEST(DoubleWell1D, HighBarrierResolvesOrthogonalGeradeAndUngeradeDoublet) {
+    const ses::Grid1D g{-16.0, 16.0, 1024};
+    // High barrier: tunneling splitting dE << inverse-iteration shift (~1e-9).
+    // State 0 must stay pure even (0 nodes) and state 1 pure odd (1 node),
+    // orthogonal so psi_0 + psi_1 localizes cleanly in one well.
+    const std::vector<double> v = ses::double_well_potential(g, 1.5, 6.0);
+    const std::vector<ses::Bound1D> s = ses::bound_states_1d(g, v, 2);
+    ASSERT_EQ(s.size(), 2u);
+    EXPECT_NEAR(ses::norm_sq(s[0].psi), 1.0, 1e-9);
+    EXPECT_NEAR(ses::norm_sq(s[1].psi), 1.0, 1e-9);
+    EXPECT_EQ(node_count(s[0].psi), 0);
+    EXPECT_EQ(node_count(s[1].psi), 1);
+    EXPECT_LT(overlap_sq(s[0].psi, s[1].psi), 1e-12);
+}
+
 }  // namespace

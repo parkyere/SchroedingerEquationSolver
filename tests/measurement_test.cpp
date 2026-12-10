@@ -339,4 +339,23 @@ TEST(PovmOutcomeDensity, ZeroKrausWidthAndCollapseAtGridPointStayFinite) {
     EXPECT_NEAR(ses::norm_sq(psi), 1.0, 1e-12);
 }
 
+TEST(PovmOutcomeDensity, HugeKrausWidthApproachesUniformAverageWithoutOverflow) {
+    const Grid3D g{Grid1D{-4.0, 4.0, 8}, Grid1D{-4.0, 4.0, 8},
+                   Grid1D{-2.0, 2.0, 4}};
+    const Field3D psi = ses::gaussian_wavepacket(
+        g, Vec3d{1.0, -0.5, 0.25}, Vec3d{1.1, 1.3, 0.9}, Vec3d{});
+    double total_raw = 0.0;
+    for (const std::complex<double>& z : psi.data()) {
+        total_raw += std::norm(z);
+    }
+    const double expected_cell =
+        total_raw / static_cast<double>(psi.data().size());
+    const std::vector<double> d = ses::povm_outcome_density(psi, 1.0e12);
+    ASSERT_EQ(d.size(), psi.data().size());
+    for (std::size_t i = 0; i < d.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(d[i])) << "cell " << i;
+        EXPECT_NEAR(d[i], expected_cell, 1e-12 * expected_cell) << "cell " << i;
+    }
+}
+
 }  // namespace

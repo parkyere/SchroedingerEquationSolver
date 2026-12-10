@@ -55,6 +55,16 @@ TEST(PickPlane, CenterHitsTheOriginAndPointsRoundTrip) {
     EXPECT_FALSE(
         ses::unproject_to_z0(0.0, 0.5 * kPi, dist, fovy, aspect, 0.0, 0.0)
             .hit);
+    // Off-center click at elevation +-pi/2: eye sits IN z = 0, so no ray picks
+    // a stage point (cos(pi/2) round-off must not fake a hit at eye.y).
+    EXPECT_FALSE(
+        ses::unproject_to_z0(0.0, 0.5 * kPi, dist, fovy, aspect, 0.35, 0.25)
+            .hit);
+    EXPECT_FALSE(
+        ses::unproject_to_z0(0.0, -0.5 * kPi, dist, fovy, aspect, -0.4, -0.3)
+            .hit);
+    EXPECT_FALSE(
+        ses::unproject_to_z0(az, el, 0.0, fovy, aspect, 0.2, 0.3).hit);
 }
 
 }  // namespace

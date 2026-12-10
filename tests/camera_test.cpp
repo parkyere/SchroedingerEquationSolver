@@ -114,4 +114,26 @@ TEST(OrbitCamera, EyeOnSphereAroundTarget) {
     EXPECT_NEAR(eye_t.z, 5.0, 1e-12);
 }
 
+TEST(LookAt, DegenerateCoincidentEyeAndCollinearUpStayFiniteOrthonormal) {
+    for (const Mat4& view : {
+             ses::look_at(Vec3d{1.0, 2.0, 3.0}, Vec3d{1.0, 2.0, 3.0},
+                          Vec3d{0.0, 1.0, 0.0}),
+             ses::look_at(Vec3d{0.0, 5.0, 0.0}, Vec3d{},
+                          Vec3d{0.0, 1.0, 0.0}),
+         }) {
+        for (double v : view.m) {
+            ASSERT_TRUE(std::isfinite(v));
+        }
+        const Vec3d r0{view.m[0], view.m[4], view.m[8]};
+        const Vec3d r1{view.m[1], view.m[5], view.m[9]};
+        const Vec3d r2{view.m[2], view.m[6], view.m[10]};
+        EXPECT_NEAR(dot(r0, r0), 1.0, 1e-12);
+        EXPECT_NEAR(dot(r1, r1), 1.0, 1e-12);
+        EXPECT_NEAR(dot(r2, r2), 1.0, 1e-12);
+        EXPECT_NEAR(dot(r0, r1), 0.0, 1e-12);
+        EXPECT_NEAR(dot(r0, r2), 0.0, 1e-12);
+        EXPECT_NEAR(dot(r1, r2), 0.0, 1e-12);
+    }
+}
+
 }  // namespace

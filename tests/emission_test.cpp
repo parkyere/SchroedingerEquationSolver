@@ -10,6 +10,7 @@
 #include <complex>
 #include <cstddef>
 #include <random>
+#include <stdexcept>
 #include <vector>
 import ses.observables;
 import ses.grid;
@@ -475,6 +476,41 @@ TEST(PhotonSampling, CircularDipoleCorrelatesHelicityWithHemisphere) {
     // <lambda cos theta> = 1/2.
     EXPECT_NEAR(cos2 / n, 0.4, 0.02);
     EXPECT_NEAR(lam_cos / n, 0.5, 0.02);
+}
+
+TEST(ConditionedAmplitudes, ExtremeTinyAndHugeDipolesStayNormalized) {
+    for (const double scale : {1.6e-162, 1.0e160}) {
+        const std::vector<DipoleMatrixElement> dip{
+            DipoleMatrixElement{{0.0, 0.0}, {0.0, 0.0}, {scale, 0.0}}};
+        const auto c =
+            ses::conditioned_amplitudes(dip, Vec3d{1.0, 0.0, 0.0}, +1);
+        ASSERT_EQ(c.size(), 1u);
+        EXPECT_TRUE(std::isfinite(c[0].real()) && std::isfinite(c[0].imag()))
+            << "scale=" << scale;
+        EXPECT_NEAR(std::norm(c[0]), 1.0, 1e-12) << "scale=" << scale;
+    }
+}
+
+TEST(PhotonSampling, ExtremeTinyAndHugeDipolesTerminateAndProduceUnitDirection) {
+    for (const double scale : {1.6e-162, 1.0e160}) {
+        const std::vector<DipoleMatrixElement> dip{
+            DipoleMatrixElement{{0.0, 0.0}, {0.0, 0.0}, {scale, 0.0}}};
+        std::mt19937 rng(4242u);
+        std::uniform_real_distribution<double> uni(0.0, 1.0);
+        int draws = 0;
+        auto bounded_u01 = [&]() -> double {
+            if (++draws > 10000) {
+                throw std::runtime_error("sample_photon_emission hung");
+            }
+            return uni(rng);
+        };
+        ses::PhotonRecord r{};
+        ASSERT_NO_THROW(r = ses::sample_photon_emission(dip, bounded_u01))
+            << "scale=" << scale;
+        const double nrm = r.n.x * r.n.x + r.n.y * r.n.y + r.n.z * r.n.z;
+        EXPECT_NEAR(nrm, 1.0, 1e-9) << "scale=" << scale;
+        EXPECT_TRUE(r.helicity == +1 || r.helicity == -1);
+    }
 }
 
 }  // namespace
