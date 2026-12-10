@@ -366,7 +366,7 @@ private:
     [[nodiscard]] bool begin_on(DeviceContext& ctx, VkCommandPool& pool,
                   VkCommandBuffer& cb, VkFence& fence, std::uint32_t family,
                   VkQueue queue) {
-        if (ctx.fault.take(ctx.fault.begin)) {
+        if (ctx.fault.take(ctx.fault.begin) || ctx.fault.take_begin()) {
             std::fprintf(stderr, "vk: INJECTED one-shot begin failure\n");
             return false;
         }

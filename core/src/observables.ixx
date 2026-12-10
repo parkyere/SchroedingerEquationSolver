@@ -445,73 +445,87 @@ inline std::complex<double> matrix_element_lz(const Field3D& a,
     const std::size_t max_line =
         static_cast<std::size_t>(std::max(nx, ny));
 
-    parallel_for(nz, [&](int k) {
-        std::vector<std::complex<double>> lz_slab(slab_cells);
-        std::vector<std::complex<double>> line(max_line);
+    const std::size_t workers = static_cast<std::size_t>(parallel_workers());
+    std::vector<std::vector<std::complex<double>>> worker_slabs(workers);
+    std::vector<std::vector<std::complex<double>>> worker_lines(workers);
 
-        if (nx >= 2) {
+    parallel_ranges(nz, [&](int worker, int k_begin, int k_end) {
+        std::vector<std::complex<double>>& lz_slab =
+            worker_slabs[static_cast<std::size_t>(worker)];
+        std::vector<std::complex<double>>& line =
+            worker_lines[static_cast<std::size_t>(worker)];
+        lz_slab.resize(slab_cells);
+        line.resize(max_line);
+
+        for (int k = k_begin; k < k_end; ++k) {
+            if (nx < 2) {
+                std::fill(lz_slab.begin(), lz_slab.end(),
+                          std::complex<double>{});
+            }
+            if (nx >= 2) {
+                const std::size_t unx = static_cast<std::size_t>(nx);
+                for (int j = 0; j < ny; ++j) {
+                    const std::size_t row_base =
+                        static_cast<std::size_t>(g.flat(0, j, k));
+                    for (std::size_t i = 0; i < unx; ++i) {
+                        line[i] = b.data()[row_base + i];
+                    }
+                    fft(line.data(), unx, wx.data());
+                    for (std::size_t i = 0; i < unx; ++i) {
+                        line[i] *= kx[i];
+                    }
+                    ifft(line.data(), unx, wx.data());
+                    const double neg_y = -g.y.coord(j);
+                    const std::size_t srow = static_cast<std::size_t>(j) * unx;
+                    for (std::size_t i = 0; i < unx; ++i) {
+                        lz_slab[srow + i] = neg_y * line[i];
+                    }
+                }
+            }
+
+            if (ny >= 2) {
+                const std::size_t unx = static_cast<std::size_t>(nx);
+                const std::size_t uny = static_cast<std::size_t>(ny);
+                for (int i = 0; i < nx; ++i) {
+                    const std::size_t col_base =
+                        static_cast<std::size_t>(g.flat(i, 0, k));
+                    for (std::size_t j = 0; j < uny; ++j) {
+                        line[j] = b.data()[col_base + j * unx];
+                    }
+                    fft(line.data(), uny, wy.data());
+                    for (std::size_t j = 0; j < uny; ++j) {
+                        line[j] *= ky[j];
+                    }
+                    ifft(line.data(), uny, wy.data());
+                    const double x = g.x.coord(i);
+                    const std::size_t ui = static_cast<std::size_t>(i);
+                    for (std::size_t j = 0; j < uny; ++j) {
+                        lz_slab[j * unx + ui] += x * line[j];
+                    }
+                }
+            }
+
+            double re = 0.0;
+            double im = 0.0;
             const std::size_t unx = static_cast<std::size_t>(nx);
             for (int j = 0; j < ny; ++j) {
                 const std::size_t row_base =
                     static_cast<std::size_t>(g.flat(0, j, k));
-                for (std::size_t i = 0; i < unx; ++i) {
-                    line[i] = b.data()[row_base + i];
-                }
-                fft(line.data(), unx, wx.data());
-                for (std::size_t i = 0; i < unx; ++i) {
-                    line[i] *= kx[i];
-                }
-                ifft(line.data(), unx, wx.data());
-                const double neg_y = -g.y.coord(j);
                 const std::size_t srow = static_cast<std::size_t>(j) * unx;
+                double row_re = 0.0;
+                double row_im = 0.0;
                 for (std::size_t i = 0; i < unx; ++i) {
-                    lz_slab[srow + i] = neg_y * line[i];
+                    const std::complex<double> prod =
+                        std::conj(a.data()[row_base + i]) * lz_slab[srow + i];
+                    row_re += prod.real();
+                    row_im += prod.imag();
                 }
+                re += row_re;
+                im += row_im;
             }
+            slab_re[static_cast<std::size_t>(k)] = re;
+            slab_im[static_cast<std::size_t>(k)] = im;
         }
-
-        if (ny >= 2) {
-            const std::size_t unx = static_cast<std::size_t>(nx);
-            const std::size_t uny = static_cast<std::size_t>(ny);
-            for (int i = 0; i < nx; ++i) {
-                const std::size_t col_base =
-                    static_cast<std::size_t>(g.flat(i, 0, k));
-                for (std::size_t j = 0; j < uny; ++j) {
-                    line[j] = b.data()[col_base + j * unx];
-                }
-                fft(line.data(), uny, wy.data());
-                for (std::size_t j = 0; j < uny; ++j) {
-                    line[j] *= ky[j];
-                }
-                ifft(line.data(), uny, wy.data());
-                const double x = g.x.coord(i);
-                const std::size_t ui = static_cast<std::size_t>(i);
-                for (std::size_t j = 0; j < uny; ++j) {
-                    lz_slab[j * unx + ui] += x * line[j];
-                }
-            }
-        }
-
-        double re = 0.0;
-        double im = 0.0;
-        const std::size_t unx = static_cast<std::size_t>(nx);
-        for (int j = 0; j < ny; ++j) {
-            const std::size_t row_base =
-                static_cast<std::size_t>(g.flat(0, j, k));
-            const std::size_t srow = static_cast<std::size_t>(j) * unx;
-            double row_re = 0.0;
-            double row_im = 0.0;
-            for (std::size_t i = 0; i < unx; ++i) {
-                const std::complex<double> prod =
-                    std::conj(a.data()[row_base + i]) * lz_slab[srow + i];
-                row_re += prod.real();
-                row_im += prod.imag();
-            }
-            re += row_re;
-            im += row_im;
-        }
-        slab_re[static_cast<std::size_t>(k)] = re;
-        slab_im[static_cast<std::size_t>(k)] = im;
     });
 
     double total_re = 0.0;

@@ -6,7 +6,6 @@
 import complex;
 import ylm;
 import grid;
-import radial_sample;
 
 [[vk::binding(0, 0)]] StructuredBuffer<Complex, Std430DataLayout> psi;
 [[vk::binding(6, 0)]] StructuredBuffer<uint, Std430DataLayout> sorted_cell;
@@ -57,16 +56,22 @@ void main(uint3 grp : SV_GroupID, uint tid : SV_GroupIndex) {
         float y = pos.y;
         float z = pos.z;
         float r = sqrt(x * x + y * y + z * z);
-        RadialBin rb = radial_bin(r, params.h_radial);
         float w;
         if (primary) {
-            w = rb.origin ? 1.0 / params.h_radial  // origin: u[0]/h
-                          : (1.0 - rb.frac) / r;
+            if (bin == 0 && r < params.h_radial) {
+                w = 1.0 / params.h_radial;  // origin: u[0]/h
+            } else {
+                float f =
+                    clamp(r / params.h_radial - 1.0 - float(bin), 0.0, 1.0);
+                w = (1.0 - f) / r;
+            }
         } else {
-            if (rb.origin) {
+            if (r < params.h_radial) {
                 continue;  // no secondary partner at origin
             }
-            w = rb.frac / r;
+            float f =
+                clamp(r / params.h_radial - 1.0 - float(bin - 1), 0.0, 1.0);
+            w = f / r;
         }
         Complex pv = psi[cell] * (w * params.dv);
         for (int l = 0; l <= 5; ++l) {

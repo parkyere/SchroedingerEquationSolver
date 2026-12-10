@@ -1534,11 +1534,17 @@ public:
     }
 
     void measure_now() override {
+        cancel_relax();
+        if (!ensure_cpu_current()) {
+            return;  // nothing will collapse (keep active chiral state intact)
+        }
         clear_chiral(true);
-        MoleculeDirectorBase::measure_now();
+        BaseDirector::measure_now();
+        cursor_.psi_replaced();  // collapsed packet
         if (cpu_is_truth_) {
             lz_display_ = ses::mean_lz(sim_.psi());
         }
+        title_dirty_ = true;
     }
 
     void seed_random() override {

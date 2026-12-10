@@ -1,5 +1,6 @@
 module;
 #include <numbers>
+#include <algorithm>
 #include <complex>
 #include <cmath>
 #include <cstddef>
@@ -147,6 +148,11 @@ inline double real_spherical_harmonic(int l, int m, double x, double y, double z
 // CONTRACT: ses.projection deposit (core/src/projection.ixx) mirrors this interpolation.
 inline void fill_orbital(Field3D& psi, const Grid3D& g, const RadialGrid& rg,
                          const std::vector<double>& u, int l, int m) {
+    const int nr = std::min(rg.n, static_cast<int>(u.size()));
+    if (nr <= 0) {
+        std::fill(psi.data().begin(), psi.data().end(), std::complex<double>{});
+        return;
+    }
     const double h = rg.h();
     // z-slabs via ses.parallel (bitwise-deterministic). NOT OpenMP: MSVC
     // miscompiles #pragma omp in an exported module fn (zero field).
@@ -162,13 +168,16 @@ inline void fill_orbital(Field3D& psi, const Grid3D& g, const RadialGrid& rg,
                     u_over_r = u[0] / h;
                 } else if (r < rg.rmax) {
                     const double t = r / h - 1.0;  // r_i = (i+1) h
-                    const std::size_t i0 = static_cast<std::size_t>(t);
-                    const double frac = t - static_cast<double>(i0);
-                    const double ui =
-                        (i0 + 1 < u.size())
-                            ? (1.0 - frac) * u[i0] + frac * u[i0 + 1]
-                            : (1.0 - frac) * u[i0];  // outermost: u(rmax) = 0
-                    u_over_r = ui / r;
+                    const int i0 = static_cast<int>(t);
+                    if (i0 < nr) {
+                        const double frac = t - static_cast<double>(i0);
+                        const std::size_t idx = static_cast<std::size_t>(i0);
+                        const double ui =
+                            (i0 + 1 < nr)
+                                ? (1.0 - frac) * u[idx] + frac * u[idx + 1]
+                                : (1.0 - frac) * u[idx];  // outermost: u(rmax) = 0
+                        u_over_r = ui / r;
+                    }
                 }
                 const double value =
                     u_over_r * real_spherical_harmonic(l, m, x, y, z);

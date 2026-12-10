@@ -749,6 +749,9 @@ private:
         int ph = 768;
         if (window_ != nullptr) {
             SDL_GetWindowSizeInPixels(window_, &pw, &ph);
+            if (pw <= 0 || ph <= 0) {
+                return;  // minimized: keep offscreen targets and dirty flags
+            }
         }
         const std::uint32_t w = static_cast<std::uint32_t>(std::max(1, pw));
         const std::uint32_t h = static_cast<std::uint32_t>(std::max(1, ph));

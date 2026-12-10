@@ -280,7 +280,11 @@ inline std::vector<double> regularized_coulomb_potential(const Grid3D& g, double
 // budget on their own. CONTRACT: potential_test ClampTrotterPhase.
 inline std::vector<double> clamp_trotter_phase(std::vector<double> v, double dt,
                                                double max_phase) {
-    const double cap = 2.0 * max_phase / dt;
+    const double adt = std::abs(dt);
+    if (!(adt > 0.0)) {
+        return v;
+    }
+    const double cap = 2.0 * std::abs(max_phase) / adt;
     for (double& x : v) {
         x = std::clamp(x, -cap, cap);
     }
@@ -343,8 +347,10 @@ inline std::vector<double> quadratic_cap_mask(const Grid3D& g, double width,
         const double wy = ramp_w(g.y, g.y.coord(j));
         for (int i = 0; i < g.x.n; ++i) {
             const double wx = ramp_w(g.x, g.x.coord(i));
-            m[static_cast<std::size_t>(g.flat(i, j, 0))] =
-                std::exp(-(wx + wy) * dt);
+            const double val = std::exp(-(wx + wy) * dt);
+            for (int k = 0; k < g.z.n; ++k) {
+                m[static_cast<std::size_t>(g.flat(i, j, k))] = val;
+            }
         }
     }
     return m;

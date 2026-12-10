@@ -61,8 +61,9 @@ inline bool photon_loss_step(Field1D& psi, double u,
     const double n_bar =
         std::max(0.0, mean_energy(psi, damp.potential()) / damp.omega() - 0.5);
     if (u < damp.kappa() * n_bar * damp.dt()) {
-        ladder_lower(psi, damp.omega());  // a psi / ||.||
-        return true;
+        if (ladder_lower(psi, damp.omega()) >= 1e-6) {  // a psi / ||.||
+            return true;
+        }
     }
     damp.relax(psi);  // no-jump e^{-kappa n dt/2}/norm, EXACT (harmonic V)
     return false;

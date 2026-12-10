@@ -25,7 +25,7 @@ float4 main(FSIn input) : SV_Target {
     psi_tex.GetDimensions(tw, th, td);
     float3 uvw = world_to_uvw(v_world, ubo.box_min.xyz, ubo.box_max.xyz,
                               float3(tw, th, td));
-    float2 s = psi_tex.Sample(uvw).rg;
+    float2 s = psi_tex.SampleLevel(uvw, 0.0).rg;
     float dens = dot(s, s) * ubo.inv_peak;      // |psi|^2
     float amp = sqrt(max(ubo.inv_peak, 0.0));
 
@@ -44,7 +44,7 @@ float4 main(FSIn input) : SV_Target {
     }
     case 2: {  // phase
         float ph = phase01(s);
-        col = phase_tex.Sample(ph).rgb;
+        col = phase_tex.SampleLevel(ph, 0.0).rgb;
         bright = sqrt(clamp(dens, 0.0, 1.0));
         col *= 0.25 + 0.75 * bright;
         break;

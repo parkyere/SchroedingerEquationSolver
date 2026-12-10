@@ -78,6 +78,9 @@ public:
         if (ctx_ == nullptr) {
             return;
         }
+        if (ctx_->device != VK_NULL_HANDLE && !ctx_->device_lost) {
+            vkDeviceWaitIdle(ctx_->device);
+        }
         arena_.destroy(*ctx_);
         phase_k_.destroy(*ctx_);
         sweepx_k_.destroy(*ctx_);

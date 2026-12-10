@@ -271,15 +271,77 @@ inline double hamiltonian_spectral_bound(double bx, double by, double bz,
 // terms push the truncation error below double round-off.
 inline constexpr int kChebTailPad = 24;
 
+// Portable J_0(alpha)..J_{max_k}(alpha) for alpha >= 0 via Miller's backward
+// recurrence normalized by J_0 + 2 sum_{m>=1} J_{2m} = 1.
+inline std::vector<double> chebyshev_bessel_j(int max_k, double alpha) {
+    const int n = std::max(0, max_k);
+    std::vector<double> j(static_cast<std::size_t>(n + 1), 0.0);
+    if (!(alpha > 0.0)) {
+        j[0] = 1.0;
+        return j;
+    }
+    if (alpha < 1.0e-8) {
+        const double half = 0.5 * alpha;
+        const double h2 = half * half;
+        double pk = 1.0;
+        for (int k = 0; k <= std::min(n, 4); ++k) {
+            if (k > 0) {
+                pk *= half / static_cast<double>(k);
+            }
+            j[static_cast<std::size_t>(k)] =
+                pk * (1.0 - h2 / static_cast<double>(k + 1));
+        }
+        return j;
+    }
+    const int start =
+        std::max(n, static_cast<int>(std::ceil(alpha))) + 48;
+    constexpr double kScaleHi = 0x1p+500;
+    constexpr double kScaleDn = 0x1p-500;
+    double f_next = 0.0;
+    double f_cur = 1.0;
+    double even_sum = ((start & 1) == 0 && start > 0) ? f_cur : 0.0;
+    for (int k = start; k >= 1; --k) {
+        const double f_prev =
+            (2.0 * static_cast<double>(k) / alpha) * f_cur - f_next;
+        f_next = f_cur;
+        f_cur = f_prev;
+        if (std::abs(f_cur) > kScaleHi) {
+            f_cur *= kScaleDn;
+            f_next *= kScaleDn;
+            even_sum *= kScaleDn;
+            for (int m = k; m <= n; ++m) {
+                j[static_cast<std::size_t>(m)] *= kScaleDn;
+            }
+        }
+        const int idx = k - 1;
+        if (idx <= n) {
+            j[static_cast<std::size_t>(idx)] = f_cur;
+        }
+        if (idx > 0 && (idx & 1) == 0) {
+            even_sum += f_cur;
+        }
+    }
+    const double inv = 1.0 / (f_cur + 2.0 * even_sum);
+    for (double& v : j) {
+        v *= inv;
+    }
+    return j;
+}
+
 // Exact time-independent propagator exp(-i H dt) via Chebyshev expansion:
-// exp(-i alpha x) = sum_k (2-d_k0)(-i)^k J_k(alpha) T_k(x), x = H/R, alpha = R dt,
+// exp(-i alpha x) = sum_k (2-d_k0)(-i)^k J_k(alpha) T_k(x), x = H/R, alpha = R |dt|,
 // T_{k+1} = 2 x T_k - T_{k-1}. Spectrally accurate; the canonical propagator for
 // fixed H (and a high-accuracy oracle for the Trotter engine).
 inline void chebyshev_evolve(SpinState16& psi, double bx, double by,
                              double bz, double j, double dt) {
+    if (dt == 0.0) {
+        return;
+    }
     const double R = hamiltonian_spectral_bound(bx, by, bz, j);
-    const double alpha = R * dt;
+    const double alpha = R * std::abs(dt);
+    const bool neg = dt < 0.0;
     const int K = static_cast<int>(std::ceil(alpha)) + kChebTailPad;
+    const std::vector<double> jv = chebyshev_bessel_j(K, alpha);
     auto pow_minus_i = [](int k) -> std::complex<double> {
         switch (k & 3) {
             case 0: return {1.0, 0.0};
@@ -289,8 +351,9 @@ inline void chebyshev_evolve(SpinState16& psi, double bx, double by,
         }
     };
     auto coeff = [&](int k) {
-        return (k == 0 ? 1.0 : 2.0) * pow_minus_i(k) *
-               std::cyl_bessel_j(static_cast<double>(k), alpha);
+        const std::complex<double> phase = pow_minus_i(k);
+        return (k == 0 ? 1.0 : 2.0) * (neg ? std::conj(phase) : phase) *
+               jv[static_cast<std::size_t>(k)];
     };
     SpinState16 t0 = psi;  // T_0 = psi
     SpinState16 t1;
@@ -323,12 +386,22 @@ inline void chebyshev_evolve(SpinState16& psi, double bx, double by,
 inline int exact_measure_z(SpinState16& s, int site, double u) {
     const std::size_t b = std::size_t{1} << site;
     double p_up = 0.0;
+    double p_dn = 0.0;
     for (std::size_t m = 0; m < kExactDim; ++m) {
         if ((m & b) == 0) {
             p_up += std::norm(s.c[m]);
+        } else {
+            p_dn += std::norm(s.c[m]);
         }
     }
-    const int outcome = u < p_up ? +1 : -1;
+    int outcome = +1;
+    if (!(p_dn > 0.0)) {
+        outcome = +1;
+    } else if (!(p_up > 0.0)) {
+        outcome = -1;
+    } else {
+        outcome = (u * (p_up + p_dn) < p_up) ? +1 : -1;
+    }
     double kept = 0.0;
     for (std::size_t m = 0; m < kExactDim; ++m) {
         const bool dn = (m & b) != 0;

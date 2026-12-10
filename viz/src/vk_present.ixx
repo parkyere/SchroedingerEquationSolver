@@ -1,5 +1,6 @@
 module;
 #include <volk.h>
+#include "ses_vma.h"  // the one VMA configuration, shared with ses_solver
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -354,6 +355,12 @@ private:
         VkShaderModule vs = make_module(vert_spv, vert_size);
         VkShaderModule fs = make_module(frag_spv, frag_size);
         if (vs == VK_NULL_HANDLE || fs == VK_NULL_HANDLE) {
+            if (vs != VK_NULL_HANDLE) {
+                vkDestroyShaderModule(ctx_->device, vs, nullptr);
+            }
+            if (fs != VK_NULL_HANDLE) {
+                vkDestroyShaderModule(ctx_->device, fs, nullptr);
+            }
             return false;
         }
 
@@ -701,6 +708,7 @@ inline bool read_scene_rgba(ses_vk::DeviceContext& ctx, VkImage img,
         vkCmdCopyImageToBuffer(shot.cb(), img,
                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, host.buf,
                                1, &region);
+        ses_vk::barrier_transfer_to_host(shot.cb());
         ses_vk::image_layout_barrier(
             shot.cb(), img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -711,6 +719,7 @@ inline bool read_scene_rgba(ses_vk::DeviceContext& ctx, VkImage img,
             return false;
         }
     }
+    vmaInvalidateAllocation(ctx.allocator, host.alloc, 0, VK_WHOLE_SIZE);
     const std::uint8_t* px = static_cast<const std::uint8_t*>(host.mapped);
     out->assign(px, px + bytes);
     ctx.destroy_buffer(&host);

@@ -29,6 +29,9 @@ public float radial_u_over_r(StructuredBuffer<float, Std430DataLayout> u,
     if (b.origin) {
         return u[base] / h;
     }
+    if (b.i0 >= n_radial) {
+        return 0.0;
+    }
     float ua = u[base + b.i0];
     float ub = (b.i0 + 1 < n_radial) ? u[base + b.i0 + 1] : 0.0;
     return ((1.0 - b.frac) * ua + b.frac * ub) / r;

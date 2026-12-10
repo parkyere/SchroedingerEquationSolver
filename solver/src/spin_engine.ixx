@@ -279,6 +279,9 @@ public:
         if (ctx_ == nullptr) {
             return;
         }
+        if (ctx_->device != VK_NULL_HANDLE && !ctx_->device_lost) {
+            vkDeviceWaitIdle(ctx_->device);
+        }
         for (Buffer& b : site_ubo_) ctx_->destroy_buffer(&b);
         for (Buffer& b : site_ubo_full_) ctx_->destroy_buffer(&b);
         for (Buffer& b : bond_ubo_) ctx_->destroy_buffer(&b);
@@ -412,10 +415,14 @@ public:
     // J_k(R*dt). Spectrally accurate; one submit + a Bloch reduce. Replaces the
     // Trotter step() for exact-mode runtime.
     void chebyshev_step(double dt) {
+        if (dt == 0.0) {
+            return;
+        }
         // The CPU oracle's own bound and tail pad (re-typed copies drift).
         const double R =
             ses::hamiltonian_spectral_bound(f_bx_, f_by_, f_bz_, f_j_);
-        const double alpha = R * dt;
+        const double alpha = R * std::abs(dt);
+        const bool neg = dt < 0.0;
         const int k_want =
             static_cast<int>(std::ceil(alpha)) + ses::kChebTailPad;
         const int K = std::clamp(k_want, 2, kMaxCheb - 1);
@@ -426,17 +433,18 @@ public:
                          "not converge, reduce dt or raise kMaxCheb\n",
                          k_want, K);
         }
-        auto pow_minus_i = [](int k) -> std::complex<double> {
+        const std::vector<double> bessel = ses::chebyshev_bessel_j(K, alpha);
+        auto pow_phase = [neg](int k) -> std::complex<double> {
             switch (k & 3) {
                 case 0: return {1.0, 0.0};
-                case 1: return {0.0, -1.0};
+                case 1: return {0.0, neg ? 1.0 : -1.0};
                 case 2: return {-1.0, 0.0};
-                default: return {0.0, 1.0};
+                default: return {0.0, neg ? -1.0 : 1.0};
             }
         };
         auto coeff = [&](int k) {
-            return (k == 0 ? 1.0 : 2.0) * pow_minus_i(k) *
-                   std::cyl_bessel_j(static_cast<double>(k), alpha);
+            return (k == 0 ? 1.0 : 2.0) * pow_phase(k) *
+                   bessel[static_cast<std::size_t>(k)];
         };
         const std::complex<double> c0 = coeff(0);
         const std::complex<double> c1 = coeff(1);
@@ -451,14 +459,14 @@ public:
         char* base = static_cast<char*>(cheb_dyn_ubo_.mapped);
         for (int k = 2; k <= K; ++k) {
             const std::complex<double> c = coeff(k);
-            float* s = reinterpret_cast<float*>(
-                base + static_cast<std::size_t>(k) * kChebSlot);
-            s[0] = static_cast<float>(c.real());
-            s[1] = static_cast<float>(c.imag());
-            s[2] = static_cast<float>(R);
-            s[3] = 2.0f;
-            reinterpret_cast<std::uint32_t*>(s)[4] =
-                static_cast<std::uint32_t>(dim_);
+            ChebNext slot{};
+            slot.cre = static_cast<float>(c.real());
+            slot.cim = static_cast<float>(c.imag());
+            slot.R = static_cast<float>(R);
+            slot.two = 2.0f;
+            slot.n = static_cast<std::uint32_t>(dim_);
+            std::memcpy(base + static_cast<std::size_t>(k) * kChebSlot, &slot,
+                        sizeof(slot));
         }
         vmaFlushAllocation(ctx_->allocator, cheb_dyn_ubo_.alloc, 0,
                            VK_WHOLE_SIZE);
@@ -536,12 +544,19 @@ public:
         const double axn = std::hypot(-ny, nx);
         const double ax = axn > 1e-12 ? -ny / axn : 1.0;
         const double ay = axn > 1e-12 ? nx / axn : 0.0;
-        apply_uniform_rotation(ax, ay, 0.0, -th);  // n -> z
+        if (!apply_uniform_rotation(ax, ay, 0.0, -th)) {  // n -> z
+            write_field_gates();
+            return std::nullopt;
+        }
         BornParams bp{};
-        bp.u = static_cast<float>(u);
+        bp.u = std::min(static_cast<float>(std::clamp(u, 0.0, 1.0)),
+                        std::nextafter(1.0f, 0.0f));
         write_ubo(*ctx_, sample_ubo_, &bp, sizeof(bp));
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
+            if (!ctx_->device_lost) {
+                (void)apply_uniform_rotation(ax, ay, 0.0, th);  // roll back z -> n
+            }
             write_field_gates();
             return std::nullopt;
         }
@@ -556,12 +571,18 @@ public:
         vkCmdCopyBuffer(cb, m_dev_.buf, m_host_.buf, 1, &r);
         barrier_transfer_to_host(cb);
         if (!shot.submit_and_wait(*ctx_)) {
+            if (!ctx_->device_lost) {
+                (void)apply_uniform_rotation(ax, ay, 0.0, th);
+            }
             write_field_gates();
             return std::nullopt;
         }
         vmaInvalidateAllocation(ctx_->allocator, m_host_.alloc, 0,
                                 VK_WHOLE_SIZE);
-        apply_uniform_rotation(ax, ay, 0.0, th);  // z -> n
+        if (!apply_uniform_rotation(ax, ay, 0.0, th)) {  // z -> n
+            write_field_gates();
+            return std::nullopt;
+        }
         reduce_bloch();
         write_field_gates();  // restore step()'s field gates in the site UBOs
         return *static_cast<const std::uint32_t*>(m_host_.mapped);
@@ -657,14 +678,15 @@ private:
     }
     // Uniform single-qubit rotation on every site (repurposes the site UBOs;
     // measure_exact restores them via write_field_gates).
-    void apply_uniform_rotation(double nx, double ny, double nz, double angle) {
+    [[nodiscard]] bool apply_uniform_rotation(double nx, double ny, double nz,
+                                              double angle) {
         const ses::SiteGate g = ses::site_gate_matrix(nx, ny, nz, angle);
         for (int i = 0; i < ses::kExactSites; ++i) {
             write_site_gate(g, i, site_ubo_[static_cast<std::size_t>(i)]);
         }
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
-            return;
+            return false;
         }
         VkCommandBuffer cb = shot.cb();
         bool first = true;
@@ -672,7 +694,7 @@ private:
             dispatch_site(cb, i, first, site_set_);
             first = false;
         }
-        shot.submit_and_wait(*ctx_);
+        return shot.submit_and_wait(*ctx_);
     }
 
     struct alignas(16) BornParams {
@@ -691,6 +713,10 @@ private:
         float R;
         std::uint32_t n;
         float pad1, pad2;
+    };
+    struct alignas(16) ChebNext {
+        float cre, cim, R, two;
+        std::uint32_t n, pad0, pad1, pad2;
     };
     static constexpr int kMaxCheb = 600;
     static constexpr std::size_t kChebSlot = 256;  // dynamic-UBO offset stride
@@ -864,6 +890,9 @@ public:
     void destroy() {
         if (ctx_ == nullptr) {
             return;
+        }
+        if (ctx_->device != VK_NULL_HANDLE && !ctx_->device_lost) {
+            vkDeviceWaitIdle(ctx_->device);
         }
         arena_.destroy(*ctx_);
         snap_k_.destroy(*ctx_);

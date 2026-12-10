@@ -63,9 +63,9 @@ inline int radial_bin_key(const Grid3D& g, const RadialGrid& rgrid, int i, int j
     if (r < hf) {
         return 0;
     }
-    int i0 = static_cast<int>(r / hf - 1.0f);
+    const int i0 = static_cast<int>(r / hf - 1.0f);
     if (i0 >= rgrid.n) {
-        i0 = rgrid.n - 1;  // r<rmax should already bound i0<=n-1
+        return -1;
     }
     return i0;
 }
@@ -131,6 +131,9 @@ inline RadialAngularProjection project_radial_angular(
         } else {
             const double t = r / h - 1.0;  // r_i = (i+1) h
             const int i0 = static_cast<int>(t);
+            if (i0 >= nr) {
+                return;
+            }
             const double frac = t - static_cast<double>(i0);
             b0 = i0;
             w0 = (1.0 - frac) / r;

@@ -31,10 +31,14 @@ inline Cell cell_and_t(double u, const Grid1D& axis) noexcept {
     if (axis.n < 2) {
         return {0, 0, 0.0};
     }
-    const double s = (u - axis.xmin) / axis.spacing();
-    int i = static_cast<int>(std::floor(s));
-    i = std::clamp(i, 0, axis.n - 2);
-    return {i, i + 1, s - i};
+    const double h = axis.spacing();
+    if (!(h > 0.0) || !std::isfinite(u)) {
+        return {0, 1, 0.0};
+    }
+    const double max_s = static_cast<double>(axis.n - 1);
+    const double s = std::clamp((u - axis.xmin) / h, 0.0, max_s);
+    const int i = std::clamp(static_cast<int>(std::floor(s)), 0, axis.n - 2);
+    return {i, i + 1, std::clamp(s - static_cast<double>(i), 0.0, 1.0)};
 }
 
 }  // namespace sampling_detail

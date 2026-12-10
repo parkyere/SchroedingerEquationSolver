@@ -94,6 +94,7 @@ struct DeviceContext {
     // (project) do.
     struct FaultInjector {
         int submit_fail_after = -1;  // >= 0: the (n+1)-th next submit fails
+        int begin_fail_after = -1;   // >= 0: the (n+1)-th next OneShot begin fails
         bool begin = false;          // next OneShot begin fails
         bool vkfft = false;          // next VkFFTAppend fails
         bool async_begin = false;    // next step_async begin fails
@@ -108,6 +109,17 @@ struct DeviceContext {
                 return true;
             }
             --submit_fail_after;
+            return false;
+        }
+        bool take_begin() noexcept {
+            if (begin_fail_after < 0) {
+                return false;
+            }
+            if (begin_fail_after == 0) {
+                begin_fail_after = -1;
+                return true;
+            }
+            --begin_fail_after;
             return false;
         }
         static bool take(bool& flag) noexcept {
@@ -251,6 +263,9 @@ struct DeviceContext {
                 continue;
             }
             if (present_surface != VK_NULL_HANDLE) {
+                if ((flags & VK_QUEUE_GRAPHICS_BIT) == 0) {
+                    continue;
+                }
                 VkBool32 can_present = VK_FALSE;
                 vkGetPhysicalDeviceSurfaceSupportKHR(phys_dev, i, present_surface,
                                                      &can_present);
@@ -428,8 +443,15 @@ struct DeviceContext {
                             &info) != VK_SUCCESS) {
             return false;
         }
+        if (info.pMappedData == nullptr) {
+            vmaDestroyBuffer(allocator, out->buf, out->alloc);
+            out->buf = VK_NULL_HANDLE;
+            out->alloc = VK_NULL_HANDLE;
+            out->mapped = nullptr;
+            return false;
+        }
         out->mapped = info.pMappedData;
-        return out->mapped != nullptr;
+        return true;
     }
 
     void destroy_buffer(Buffer* b) {

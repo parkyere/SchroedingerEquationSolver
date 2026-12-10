@@ -1306,6 +1306,7 @@ public:
             static_cast<int>(terms.size()) > kMcwfSlots || n_radial <= 0) {
             return false;
         }
+        wait_async();
         const std::size_t slot = static_cast<std::size_t>(n_radial);
         const VkDeviceSize rbytes =
             static_cast<VkDeviceSize>(kMcwfSlots) * slot * sizeof(float);
@@ -1512,6 +1513,10 @@ public:
                 mc_classify_set_ == VK_NULL_HANDLE ||
                 mc_scan_set_ == VK_NULL_HANDLE ||
                 mc_emit_set_ == VK_NULL_HANDLE) {
+                mc_den_set_ = VK_NULL_HANDLE;
+                mc_classify_set_ = VK_NULL_HANDLE;
+                mc_scan_set_ = VK_NULL_HANDLE;
+                mc_emit_set_ = VK_NULL_HANDLE;
                 release_mc();
                 return false;
             }
@@ -2209,6 +2214,7 @@ public:
         if (!proj_ok_) {
             return false;  // set_projection_index failed/absent
         }
+        wait_async();
         ProjectParams pp{};
         pp.nx = grid_.x.n;
         pp.ny = grid_.y.n;
@@ -2294,6 +2300,7 @@ public:
 
     // psi <- s * psi (fp32 drift renormalization).
     void scale(float s) {
+        wait_async();
         const ConjParams sp{static_cast<std::uint32_t>(cells_), s, 0.0f, 0.0f};
         std::memcpy(scale_ubo_.mapped, &sp, sizeof(sp));
         vmaFlushAllocation(ctx_->allocator, scale_ubo_.alloc, 0, VK_WHOLE_SIZE);
@@ -2328,6 +2335,7 @@ public:
 
     // The resident R32 potential (CONTRACT: vkcheck two-center potential values).
     bool readback_potential(std::vector<float>& out) {
+        wait_async();
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
             return false;
@@ -2495,6 +2503,7 @@ private:
         }
         tc_slots_ = 0;
         tc_sched_count_ = 0;
+        kick_slots_ = 0;
         pd_kernel_ok_ = false;
         fused_relax_ok_ = false;
         relax_ready_ = false;
@@ -2507,6 +2516,9 @@ private:
         mc_overflow_warned_ = false;
         async_pending_ = false;
         async_bridged_ = false;
+#ifdef SES_HAVE_VKFFT
+        vkfft_failed_ = false;
+#endif
         mcwf_radial_bytes_ = 0;
         radial_bytes_ = 0;
         staging_bytes_ = 0;
@@ -3475,11 +3487,13 @@ private:
         if (kick_ubo_.buf != VK_NULL_HANDLE && kick_slots_ >= kicks) {
             return true;
         }
-        ctx_->destroy_buffer(&kick_ubo_);
+        Buffer next_ubo{};
         if (!ctx_->create_host_buffer(
-                need, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &kick_ubo_)) {
+                need, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &next_ubo)) {
             return false;
         }
+        ctx_->destroy_buffer(&kick_ubo_);
+        kick_ubo_ = next_ubo;
         kick_slots_ = kicks;
         arena_.write_buffer(*ctx_, kick_set_, 1,
                             VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,

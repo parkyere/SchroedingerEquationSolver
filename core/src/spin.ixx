@@ -52,12 +52,13 @@ inline Vec3d bloch_vector(const Spinor& s) {
 // |+n> for Bloch (x,y,z): |up> rotated onto the axis (pole fallback at -z).
 inline Spinor spinor_from_bloch(double x, double y, double z) {
     Spinor s;
-    const double th = std::acos(std::clamp(z, -1.0, 1.0));
+    const double cz = std::clamp(z, -1.0, 1.0);
     const double axn = std::hypot(-y, x);  // z x n
     if (axn > 1e-12) {
-        spin_rotate(s, -y / axn, x / axn, 0.0, th);
-    } else if (z < 0.0) {
-        spin_rotate(s, 1.0, 0.0, 0.0, std::numbers::pi);
+        spin_rotate(s, -y / axn, x / axn, 0.0, std::acos(cz));
+    } else if (cz < 0.0) {
+        s.up = {0.0, 0.0};
+        s.dn = {0.0, -1.0};
     }
     return s;
 }

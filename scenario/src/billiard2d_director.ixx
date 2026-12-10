@@ -233,14 +233,14 @@ protected:
                 break;
             }
             unpack_interleaved(rb_.data(), psi_.data());
-            accumulate_occupancy();
-            ++avg_steps_;  // one time-average sample per chunk
+            accumulate_occupancy(static_cast<double>(chunk));
+            avg_steps_ += chunk;  // weight proportional to physical time elapsed
             left -= chunk;
         }
         if (!eng_ok_) {
             for (int s = 0; s < left; ++s) {
                 prop_->step(psi_, 1);
-                accumulate_occupancy();
+                accumulate_occupancy(1.0);
                 ++avg_steps_;  // one sample per step
             }
         }
@@ -249,12 +249,12 @@ protected:
     }
 
 private:
-    void accumulate_occupancy() {
+    void accumulate_occupancy(double weight) {
         ses::parallel_for(kBl2dN, [&](int j) {
             const std::size_t row = static_cast<std::size_t>(j) * kBl2dN;
             for (int i = 0; i < kBl2dN; ++i) {
                 avg_[row + static_cast<std::size_t>(i)] +=
-                    std::norm(psi_(i, j, 0));
+                    weight * std::norm(psi_(i, j, 0));
             }
         });
     }

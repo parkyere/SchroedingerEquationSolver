@@ -152,7 +152,7 @@ float4 main(FSIn input) : SV_Target {
         bool near_slab = ubo.barrier.x > 0.5 &&
                          pc.x >= ubo.barrier.y - skip_len &&
                          pc.x < ubo.barrier.z + skip_len;
-        if (!near_slab && occ_tex.Sample(uvw_c).r < 1e-5) {
+        if (!near_slab && occ_tex.SampleLevel(uvw_c, 0.0).r < 1e-5) {
             t_cur += skip_len;
             continue;
         }
@@ -170,12 +170,12 @@ float4 main(FSIn input) : SV_Target {
             float3 p = ubo.eye.xyz + t_cur * dir;
             float3 uvw = world_to_uvw(p, ubo.box_min.xyz, ubo.box_max.xyz,
                                       float3(tw, th, tdp));
-            float2 s = psi_tex.Sample(uvw).rg;
+            float2 s = psi_tex.SampleLevel(uvw, 0.0).rg;
             float dens = dot(s, s) * ubo.inv_peak;
             float alpha = 1.0 - exp(-ubo.absorbance * dens * step_len);
-            float3 col = phase_tex.Sample(phase01(s)).rgb;
+            float3 col = phase_tex.SampleLevel(phase01(s), 0.0).rgb;
             // 0.35 ambient floor keeps nodes readable.
-            float T = shadow_tex.Sample(uvw_c).r;
+            float T = shadow_tex.SampleLevel(uvw_c, 0.0).r;
             col *= 0.35 + 0.65 * T;
             float w = (1.0 - A) * alpha;
             C += w * col;

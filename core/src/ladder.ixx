@@ -53,6 +53,9 @@ inline double norm_sq_h(const std::vector<std::complex<double>>& v, double h) no
 
 inline void store_normalized(Field1D& psi, const std::vector<std::complex<double>>& v,
                              double norm2) noexcept {
+    if (!(norm2 > 0.0) || !std::isfinite(norm2)) {
+        return;
+    }
     const double inv = 1.0 / std::sqrt(norm2);
     for (int i = 0; i < psi.size(); ++i) {
         psi[i] = inv * v[static_cast<std::size_t>(i)];
@@ -80,6 +83,11 @@ inline void chain_seed(double a0, double omega, double x, double& m, int& e) {
         return;
     }
     const double bits = -arg * std::numbers::log2e;  // log2(psi_0 / a0)
+    if (!(bits > -1.0e9)) {
+        m = 0.0;
+        e = 0;
+        return;
+    }
     const int shift = static_cast<int>(std::floor(bits));
     m = a0 * std::exp2(bits - shift);
     e = shift;
@@ -208,6 +216,9 @@ inline Field1D ho_eigenstate(const Grid1D& g, double omega, int n) {
 inline std::vector<std::pair<double, double>> ho1d_spectrum(
     const Field1D& psi, double omega, double e_max) {
     std::vector<std::pair<double, double>> lines;
+    if (!(omega > 0.0) || !(e_max >= 0.0)) {
+        return lines;
+    }
     // ONE scaled chain walked a level at a time: ho_eigenstate(n) per line
     // rebuilt levels 0..n each time, O(n^2) rungs for the strip. The
     // recurrence is per point, so each basis is bitwise ho_eigenstate's.
@@ -491,6 +502,10 @@ inline double ladder_rung_stable(Field1D& psi, double omega, int n_from,
         }
     }
     const int target = up ? n_from + 1 : n_from - 1;
+    if (target < 0) {
+        psi = std::move(raw);
+        return norm2;
+    }
     const Field1D oracle = ho_eigenstate(g, omega, target);
     const std::complex<double> ov = inner_product(oracle, raw);
     if (std::norm(ov) < 0.5) {

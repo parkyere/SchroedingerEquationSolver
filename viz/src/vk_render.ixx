@@ -1047,6 +1047,16 @@ private:
                 compose_set_ == VK_NULL_HANDLE ||
                 down0_color_set_ == VK_NULL_HANDLE ||
                 compose_color_set_ == VK_NULL_HANDLE) {
+                accum_set_ = VK_NULL_HANDLE;
+                for (int i = 0; i < 3; ++i) {
+                    down_set_[i] = VK_NULL_HANDLE;
+                }
+                for (int i = 0; i < 2; ++i) {
+                    up_set_[i] = VK_NULL_HANDLE;
+                }
+                compose_set_ = VK_NULL_HANDLE;
+                down0_color_set_ = VK_NULL_HANDLE;
+                compose_color_set_ = VK_NULL_HANDLE;
                 return false;
             }
         }
@@ -1227,6 +1237,12 @@ private:
         VkShaderModule vs = make_module(vs_blob.data, vs_blob.size);
         VkShaderModule fs = make_module(fs_blob.data, fs_blob.size);
         if (vs == VK_NULL_HANDLE || fs == VK_NULL_HANDLE) {
+            if (vs != VK_NULL_HANDLE) {
+                vkDestroyShaderModule(ctx_->device, vs, nullptr);
+            }
+            if (fs != VK_NULL_HANDLE) {
+                vkDestroyShaderModule(ctx_->device, fs, nullptr);
+            }
             std::fprintf(stderr, "vk_render: shader module create failed\n");
             return VK_NULL_HANDLE;
         }

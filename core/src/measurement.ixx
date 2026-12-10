@@ -1,4 +1,5 @@
 module;
+#include <algorithm>
 #include <complex>
 #include <cmath>
 #include <cstddef>
@@ -35,23 +36,39 @@ inline int sample_energy_eigenstate(const std::vector<double>& populations, doub
 
 namespace measurement_detail {
 
-// Discrete inverse-CDF in flat-index order (cell volume cancels); last-index
-// fallback absorbs u ~ 1 rounding. SINGLE SOURCE for the samplers below.
+// Discrete inverse-CDF in flat-index order (cell volume cancels); last
+// positive-weight index fallback absorbs u ~ 1 rounding without landing on a
+// zero-probability tail cell. SINGLE SOURCE for the samplers below.
 template <class T, class Density>
 inline int invert_cdf(const std::vector<T>& d, double u, Density&& density) noexcept {
-    double total = 0.0;
-    for (const T& v : d) {
-        total += density(v);
+    if (d.empty()) {
+        return 0;
     }
-    const double target = u * total;
+    double total = 0.0;
+    int last_positive = 0;
+    for (std::size_t i = 0; i < d.size(); ++i) {
+        const double w = density(d[i]);
+        if (w > 0.0) {
+            total += w;
+            last_positive = static_cast<int>(i);
+        }
+    }
+    if (!(total > 0.0)) {
+        return 0;
+    }
+    const double target = std::clamp(u, 0.0, 1.0) * total;
     double cum = 0.0;
     for (std::size_t i = 0; i < d.size(); ++i) {
-        cum += density(d[i]);
+        const double w = density(d[i]);
+        if (!(w > 0.0)) {
+            continue;
+        }
+        cum += w;
         if (cum > target) {
             return static_cast<int>(i);
         }
     }
-    return static_cast<int>(d.size() - 1);
+    return last_positive;
 }
 
 }  // namespace measurement_detail
@@ -73,12 +90,18 @@ inline std::vector<double> povm_outcome_density(const Field3D& psi,
     for (std::size_t i = 0; i < d.size(); ++i) {
         d[i] = std::norm(psi.data()[i]);
     }
+    if (!(sigma_m > 0.0) || d.empty()) {
+        return d;
+    }
     std::vector<double> tmp(d.size());
     const Grid1D* axes[3] = {&g.x, &g.y, &g.z};
     const int strides[3] = {1, nx, nx * ny};
     for (int a = 0; a < 3; ++a) {
         const int n = axes[a]->n;
         const double h = axes[a]->spacing();
+        if (n <= 1 || !(h > 0.0)) {
+            continue;
+        }
         const int radius = static_cast<int>(std::ceil(4.0 * sigma_m / h));
         std::vector<double> w(static_cast<std::size_t>(2 * radius + 1));
         double sum = 0.0;
@@ -148,12 +171,15 @@ inline int sample_povm_index(const Field3D& psi, double sigma_m, double u) {
 // applied on the worker pool, and a pool region can throw.
 inline void collapse_wavepacket(Field3D& psi, Vec3d center, double sigma_m) {
     const Grid3D& g = psi.grid();
-    const double inv4s2 = 1.0 / (4.0 * sigma_m * sigma_m);
+    const bool positive_width = sigma_m > 0.0;
+    const double inv4s2 = positive_width ? 1.0 / (4.0 * sigma_m * sigma_m) : 0.0;
     parallel_for_each_cell(g, [&](int i, int j, int k) {
         const double dx = g.x.coord(i) - center.x;
         const double dy = g.y.coord(j) - center.y;
         const double dz = g.z.coord(k) - center.z;
-        const double mask = std::exp(-(dx * dx + dy * dy + dz * dz) * inv4s2);
+        const double r2 = dx * dx + dy * dy + dz * dz;
+        const double mask =
+            r2 == 0.0 ? 1.0 : (positive_width ? std::exp(-r2 * inv4s2) : 0.0);
         psi(i, j, k) = mask * psi(i, j, k);
     });
     normalize(psi);
