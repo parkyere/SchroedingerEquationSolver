@@ -498,5 +498,60 @@ TEST(BenzeneDirector, DISABLED_AppGridAllSectorsHaveWellConditionedLcaoOverlap) 
     }
 }
 
+// Imaginary-time orbital relaxation is an eigenstate solver procedure, not
+// physical real-time dynamics: at the default unit display time scale (x1),
+// real-time frames advance by one dt step per frame while GPU relaxation runs
+// multi-step solver batches per frame so a 600-step orbital solve completes in
+// tens of frames rather than 600+ single-step frames.
+TEST(BenzeneDirector, GpuRelaxationPacingIsDecoupledFromUnitRealTimeScale) {
+    ses_vk::DeviceContext ctx;
+    const ses_vk::Boot boot = ctx.create(false);
+    if (boot == ses_vk::Boot::no_driver) {
+        GTEST_SKIP() << "no Vulkan driver";
+    }
+    ASSERT_EQ(boot, ses_vk::Boot::ok);
+
+    ses_shell::BenzeneDirector d;
+    ses_shell::MoleculeApi* ml = d.molecule();
+    ASSERT_NE(ml, nullptr);
+    d.init_compute(ctx, true, 0);
+    if (!d.gpu_ok()) {
+        d.release_gpu();
+        GTEST_SKIP() << "256^3 GPU engine unavailable";
+    }
+
+    ASSERT_EQ(d.time_scale(), 1);
+    d.run_frame();  // upload boot seed
+    const double t0 = d.sim_time();
+    d.tick();
+    d.run_frame();
+    EXPECT_NEAR(d.sim_time() - t0, d.sim_dt(), 1e-12);
+
+    // Zero-prerequisite orbital pi 2 (k = 13, 600 steps per Lanczos cycle):
+    // without touching set_time_scale, solver-paced relaxation must finish
+    // well within 120 frames (16 steps/frame -> ~38 frames; 1 step/frame -> 600).
+    ml->prepare(13);
+    ASSERT_EQ(ml->pending(), 13);
+    int frames = 0;
+    while (frames < 120 && ml->pending() >= 0) {
+        d.tick();
+        d.run_frame();
+        ++frames;
+    }
+    EXPECT_EQ(d.time_scale(), 1);
+    EXPECT_EQ(ml->pending(), -1) << "frames=" << frames;
+    EXPECT_TRUE(ml->prepared(13));
+    EXPECT_TRUE(ml->converged(13));
+    EXPECT_EQ(ml->shown(), 13);
+
+    // Real-time evolution after relaxation lands still honours x1 display scale.
+    const double t1 = d.sim_time();
+    d.tick();
+    d.run_frame();
+    EXPECT_NEAR(d.sim_time() - t1, d.sim_dt(), 1e-12);
+
+    d.release_gpu();
+}
+
 
 }  // namespace
