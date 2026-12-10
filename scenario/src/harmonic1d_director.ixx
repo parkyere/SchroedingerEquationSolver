@@ -241,6 +241,7 @@ protected:
     }
 
     void after_reset() override {
+        jumps_ = 0;
         note_.clear();
         classify();
     }

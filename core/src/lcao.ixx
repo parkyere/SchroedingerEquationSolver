@@ -183,6 +183,11 @@ CarbonBasisProfiles make_carbon_profiles(double z_carbon, double grid_h) {
         solve_band_limited_shell(z_carbon, grid_h, AtomicShell::P3);
     {
         std::lock_guard<std::mutex> lock(cache_mu);
+        for (const Entry& e : cache) {
+            if (e.z == z_carbon && e.h == grid_h) {
+                return e.profs;
+            }
+        }
         if (cache.size() >= 8) {
             cache.erase(cache.begin());
         }
@@ -235,6 +240,10 @@ struct SalcBasisFn {
 inline std::vector<SalcBasisFn> build_sector_salcs(
     std::span<const Vec3d> carbons, double z_carbon,
     const CarbonBasisProfiles& profs, MirrorSector sec) {
+    if (carbons.size() != 6) {
+        throw std::invalid_argument(
+            "build_sector_salcs: benzene sector basis requires 6 carbons");
+    }
     std::vector<SalcBasisFn> salcs;
 
     auto radial_dir = [&](std::size_t j) -> Vec3d {
@@ -431,6 +440,40 @@ inline std::vector<std::vector<double>> solve_generalized_ritz_roots(
     return cols;
 }
 
+inline bool profiles_equal(const CarbonBasisProfiles& a,
+                           const CarbonBasisProfiles& b) noexcept {
+    for (std::size_t i = 0; i < a.by_shell.size(); ++i) {
+        const RadialProfile& pa = a.by_shell[i];
+        const RadialProfile& pb = b.by_shell[i];
+        if (pa.rg.rmax != pb.rg.rmax || pa.rg.n != pb.rg.n ||
+            pa.energy != pb.energy || pa.l != pb.l || pa.sign != pb.sign ||
+            pa.angular_norm != pb.angular_norm || pa.u != pb.u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool is_d2h_planar_carbons(std::span<const Vec3d> c) noexcept {
+    if (c.size() != 6) {
+        return false;
+    }
+    constexpr double kTol = 1e-12;
+    for (const Vec3d& p : c) {
+        if (std::abs(p.z) > kTol) {
+            return false;
+        }
+    }
+    return std::abs(c[0].y) <= kTol && std::abs(c[3].y) <= kTol &&
+           std::abs(c[0].x + c[3].x) <= kTol &&
+           std::abs(c[1].x + c[2].x) <= kTol &&
+           std::abs(c[1].y - c[2].y) <= kTol &&
+           std::abs(c[4].x + c[5].x) <= kTol &&
+           std::abs(c[4].y - c[5].y) <= kTol &&
+           std::abs(c[1].x - c[5].x) <= kTol &&
+           std::abs(c[1].y + c[5].y) <= kTol;
+}
+
 inline bool is_origin_symmetric_even(const Grid3D& g) noexcept {
     auto ok = [](const Grid1D& ax) {
         return ax.n >= 2 && (ax.n % 2 == 0) &&
@@ -519,6 +562,7 @@ std::vector<std::vector<AtomicTerm>> solve_sector_roots_terms(
     };
     struct SectorCacheEntry {
         SectorKey key;
+        CarbonBasisProfiles profs;
         std::vector<SalcBasisFn> salcs;
         std::vector<double> s_mat;
         std::vector<double> h_mat;
@@ -526,61 +570,82 @@ std::vector<std::vector<AtomicTerm>> solve_sector_roots_terms(
     static std::mutex sector_cache_mu;
     static std::vector<SectorCacheEntry> sector_cache;
 
-    SectorKey key;
-    const bool use_cache = (carbons.size() == 6);
-    if (use_cache) {
-        key.nx = grid.x.n;
-        key.ny = grid.y.n;
-        key.nz = grid.z.n;
-        key.xmin = grid.x.xmin;
-        key.xmax = grid.x.xmax;
-        key.ymin = grid.y.xmin;
-        key.ymax = grid.y.xmax;
-        key.zmin = grid.z.xmin;
-        key.zmax = grid.z.xmax;
-        for (std::size_t i = 0; i < 6; ++i) {
-            key.carbons[i] = carbons[i];
-        }
-        key.z_carbon = z_carbon;
-        key.sx = sec.sx;
-        key.sy = sec.sy;
-        key.sz = sec.sz;
-        std::lock_guard<std::mutex> lock(sector_cache_mu);
-        for (const SectorCacheEntry& e : sector_cache) {
-            if (e.key == key) {
-                const int m = static_cast<int>(e.salcs.size());
-                assert(m > max_root);
-                const std::vector<std::vector<double>> all_coeffs =
-                    solve_generalized_ritz_roots(e.h_mat, e.s_mat, m, max_root);
-                std::vector<std::vector<AtomicTerm>> roots(
-                    static_cast<std::size_t>(max_root + 1));
-                for (int r = 0; r <= max_root; ++r) {
-                    const std::vector<double>& coeff =
-                        all_coeffs[static_cast<std::size_t>(r)];
-                    std::vector<AtomicTerm>& terms =
-                        roots[static_cast<std::size_t>(r)];
-                    for (int a = 0; a < m; ++a) {
-                        const double ca = coeff[static_cast<std::size_t>(a)];
-                        if (std::abs(ca) <= 1e-14) {
-                            continue;
-                        }
-                        for (const AtomicTerm& tm :
-                             e.salcs[static_cast<std::size_t>(a)].terms) {
-                            AtomicTerm scaled = tm;
-                            scaled.weight *= ca;
-                            terms.push_back(scaled);
-                        }
-                    }
+    if (carbons.size() != 6) {
+        throw std::invalid_argument(
+            "solve_sector_roots_terms: benzene sector basis requires 6 carbons");
+    }
+
+    auto expand_roots = [&](const std::vector<SalcBasisFn>& salc_list,
+                            const std::vector<double>& h_m,
+                            const std::vector<double>& s_m) {
+        const int dim = static_cast<int>(salc_list.size());
+        const std::vector<std::vector<double>> all_coeffs =
+            solve_generalized_ritz_roots(h_m, s_m, dim, max_root);
+        std::vector<std::vector<AtomicTerm>> roots(
+            static_cast<std::size_t>(max_root + 1));
+        for (int r = 0; r <= max_root; ++r) {
+            const std::vector<double>& coeff =
+                all_coeffs[static_cast<std::size_t>(r)];
+            std::vector<AtomicTerm>& terms =
+                roots[static_cast<std::size_t>(r)];
+            for (int a = 0; a < dim; ++a) {
+                const double ca = coeff[static_cast<std::size_t>(a)];
+                if (std::abs(ca) <= 1e-14) {
+                    continue;
                 }
-                return roots;
+                for (const AtomicTerm& tm :
+                     salc_list[static_cast<std::size_t>(a)].terms) {
+                    AtomicTerm scaled = tm;
+                    scaled.weight *= ca;
+                    terms.push_back(scaled);
+                }
             }
+        }
+        return roots;
+    };
+
+    SectorKey key;
+    key.nx = grid.x.n;
+    key.ny = grid.y.n;
+    key.nz = grid.z.n;
+    key.xmin = grid.x.xmin;
+    key.xmax = grid.x.xmax;
+    key.ymin = grid.y.xmin;
+    key.ymax = grid.y.xmax;
+    key.zmin = grid.z.xmin;
+    key.zmax = grid.z.xmax;
+    for (std::size_t i = 0; i < 6; ++i) {
+        key.carbons[i] = carbons[i];
+    }
+    key.z_carbon = z_carbon;
+    key.sx = sec.sx;
+    key.sy = sec.sy;
+    key.sz = sec.sz;
+    {
+        std::vector<SalcBasisFn> hit_salcs;
+        std::vector<double> hit_s;
+        std::vector<double> hit_h;
+        bool hit = false;
+        {
+            std::lock_guard<std::mutex> lock(sector_cache_mu);
+            for (const SectorCacheEntry& e : sector_cache) {
+                if (e.key == key && profiles_equal(e.profs, profs)) {
+                    hit_salcs = e.salcs;
+                    hit_s = e.s_mat;
+                    hit_h = e.h_mat;
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        if (hit) {
+            return expand_roots(hit_salcs, hit_h, hit_s);
         }
     }
 
     const std::vector<SalcBasisFn> salcs =
         build_sector_salcs(carbons, z_carbon, profs, sec);
     const int m = static_cast<int>(salcs.size());
-    assert(m > max_root);
 
     constexpr double kBenzeneCH = 2.06;
     const double z_h = z_carbon / 6.0;
@@ -600,13 +665,15 @@ std::vector<std::vector<AtomicTerm>> solve_sector_roots_terms(
     }
     double max_cx = 0.0;
     double max_cy = 0.0;
+    double max_cz = 0.0;
     for (const Vec3d& c : carbons) {
         max_cx = std::max(max_cx, std::abs(c.x));
         max_cy = std::max(max_cy, std::abs(c.y));
+        max_cz = std::max(max_cz, std::abs(c.z));
     }
     const double reach_x = max_cx + max_rmax;
     const double reach_y = max_cy + max_rmax;
-    const double reach_z = max_rmax;
+    const double reach_z = max_cz + max_rmax;
 
     auto active_half = [](const Grid1D& ax, int sign, double reach) {
         std::vector<HalfSample> full = exact_half_axis(ax, sign);
@@ -719,41 +786,22 @@ std::vector<std::vector<AtomicTerm>> solve_sector_roots_terms(
         }
     }
 
-    if (use_cache) {
+    {
         std::lock_guard<std::mutex> lock(sector_cache_mu);
         const bool present = std::any_of(
             sector_cache.begin(), sector_cache.end(),
-            [&](const SectorCacheEntry& e) { return e.key == key; });
+            [&](const SectorCacheEntry& e) {
+                return e.key == key && profiles_equal(e.profs, profs);
+            });
         if (!present) {
             if (sector_cache.size() >= 16) {
                 sector_cache.erase(sector_cache.begin());
             }
-            sector_cache.push_back({key, salcs, s_mat, h_mat});
+            sector_cache.push_back({key, profs, salcs, s_mat, h_mat});
         }
     }
 
-    const std::vector<std::vector<double>> all_coeffs =
-        solve_generalized_ritz_roots(h_mat, s_mat, m, max_root);
-    std::vector<std::vector<AtomicTerm>> roots(
-        static_cast<std::size_t>(max_root + 1));
-    for (int r = 0; r <= max_root; ++r) {
-        const std::vector<double>& coeff =
-            all_coeffs[static_cast<std::size_t>(r)];
-        std::vector<AtomicTerm>& terms = roots[static_cast<std::size_t>(r)];
-        for (int a = 0; a < m; ++a) {
-            const double ca = coeff[static_cast<std::size_t>(a)];
-            if (std::abs(ca) <= 1e-14) {
-                continue;
-            }
-            for (const AtomicTerm& tm :
-                 salcs[static_cast<std::size_t>(a)].terms) {
-                AtomicTerm scaled = tm;
-                scaled.weight *= ca;
-                terms.push_back(scaled);
-            }
-        }
-    }
-    return roots;
+    return expand_roots(salcs, h_mat, s_mat);
 }
 
 inline constexpr bool same_sector(const MirrorSector& a,
@@ -919,7 +967,10 @@ inline Field3D synthesize_lcao(const Grid3D& grid,
 inline std::vector<AtomicTerm> benzene_lcao_terms(
     const Grid3D& grid, std::span<const Vec3d> carbons, double z_carbon,
     int k) {
-    assert(carbons.size() == 6 && k >= 0 && k < kBenzeneOrbitals);
+    if (carbons.size() != 6 || k < 0 || k >= kBenzeneOrbitals) {
+        throw std::invalid_argument(
+            "benzene_lcao_terms: requires 6 carbons and valid orbital index");
+    }
     const BenzeneOrbitalSpec spec = benzene_orbital_spec(k);
     const lcao_detail::CarbonBasisProfiles profs =
         lcao_detail::make_carbon_profiles(z_carbon, grid.x.spacing());
@@ -932,7 +983,10 @@ inline std::vector<AtomicTerm> benzene_lcao_terms(
 inline Field3D synthesize_benzene_lcao(const Grid3D& grid,
                                        std::span<const Vec3d> carbons,
                                        double z_carbon, int k) {
-    assert(carbons.size() == 6 && k >= 0 && k < kBenzeneOrbitals);
+    if (carbons.size() != 6 || k < 0 || k >= kBenzeneOrbitals) {
+        throw std::invalid_argument(
+            "synthesize_benzene_lcao: requires 6 carbons and valid orbital index");
+    }
     const BenzeneOrbitalSpec spec = benzene_orbital_spec(k);
     const lcao_detail::CarbonBasisProfiles profs =
         lcao_detail::make_carbon_profiles(z_carbon, grid.x.spacing());
@@ -940,10 +994,12 @@ inline Field3D synthesize_benzene_lcao(const Grid3D& grid,
         lcao_detail::solve_sector_roots_terms(grid, carbons, z_carbon, profs,
                                               spec.sector, spec.sector_root);
 
-    // Fast octant-mirror synthesis on centered even grids: S_mat matches the
-    // exact full-grid inner product, so root `sector_root` is already
-    // orthonormal to lower roots (<1e-14) and evaluates on 1/8 of the cells.
-    if (lcao_detail::is_origin_symmetric_even(grid)) {
+    // Fast octant-mirror synthesis on centered even grids with D2h planar
+    // carbon positions: S_mat matches the exact full-grid inner product, so
+    // root `sector_root` is already orthonormal to lower roots (<1e-14) and
+    // evaluates on 1/8 of the cells.
+    if (lcao_detail::is_origin_symmetric_even(grid) &&
+        lcao_detail::is_d2h_planar_carbons(carbons)) {
         const std::span<const AtomicTerm> terms =
             roots[static_cast<std::size_t>(spec.sector_root)];
         std::vector<lcao_detail::CenterGroup> groups;

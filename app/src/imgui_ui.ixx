@@ -121,8 +121,8 @@ void draw_scene_picker(ShellT& shell) {
         shell.request_scene(cur);
     }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Switch the demo live. Hydrogen re-runs its atlas "
-                          "build; the trap and the barrier start instantly.");
+        ImGui::SetTooltip("Switch the active quantum scene live (23 1D/2D/3D "
+                          "and spin scenarios).");
     }
     ImGui::Separator();
 }
@@ -175,8 +175,7 @@ void end_panel(ShellT& shell, UiState& ui) {
     ImGui::End();
 }
 
-// Shell-wide view controls that mirror the global hotkeys F and [ ]: every
-// hotkey should have a widget, and these two had none.
+// Shell-wide view controls mirroring the global hotkeys F and [ ].
 template <typename ShellT>
 void draw_view_controls(ShellT& shell) {
     if (ImGui::Button(shell.flow_on() ? "Flow off (F)" : "Flow (F)")) {
@@ -258,7 +257,7 @@ inline void draw_energy_spectrometer(const char* title, double emax,
 // Hydrogen emission spectrometer: discrete emitted-photon lines over time.
 inline void draw_spectrometer(ses_shell::HydrogenApi& hy) {
     const double emax = hy.spectro_max_ev();
-    if (emax <= 0.0) {
+    if (!(std::isfinite(emax) && emax > 0.0)) {
         return;  // HydrogenApi default: 0 hides the strip
     }
     char footer[32];
@@ -273,7 +272,12 @@ inline void draw_spectrometer(ses_shell::HydrogenApi& hy) {
             int counts[64];
             int distinct = 0;
             for (int i = 0; i < n; ++i) {
-                const int c = static_cast<int>(hy.spectro_ev(i) * 100.0 + 0.5);
+                const double raw_ev = hy.spectro_ev(i);
+                if (!std::isfinite(raw_ev) || raw_ev < 0.0 ||
+                    raw_ev > emax_ev || raw_ev * 100.0 > 1.0e8) {
+                    continue;
+                }
+                const int c = static_cast<int>(raw_ev * 100.0 + 0.5);
                 const int k = static_cast<int>(
                     std::find(cents, cents + distinct, c) - cents);
                 if (k == distinct && distinct < 64) {
@@ -475,15 +479,20 @@ void draw_state_spectrometer(ApiT& api) {
             const int n = api.spectrum_count();
             double wmax = 1e-12;
             for (int i = 0; i < n; ++i) {
-                wmax = std::max(wmax, api.spectrum_weight(i));
+                const double w = api.spectrum_weight(i);
+                if (std::isfinite(w) && w > wmax) {
+                    wmax = w;
+                }
             }
             for (int i = 0; i < n; ++i) {
                 const double ev = api.spectrum_ev(i);
-                if (ev > emax_ev) {
+                const double w = api.spectrum_weight(i);
+                if (!std::isfinite(ev) || ev < 0.0 || ev > emax_ev ||
+                    !(std::isfinite(w) && w > 0.0)) {
                     continue;
                 }
-                const float b = static_cast<float>(
-                    std::sqrt(api.spectrum_weight(i) / wmax));
+                const float b = std::clamp(
+                    static_cast<float>(std::sqrt(w / wmax)), 0.0f, 1.0f);
                 if (b < 0.02f) {
                     continue;
                 }

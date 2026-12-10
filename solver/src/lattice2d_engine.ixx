@@ -78,9 +78,10 @@ public:
         if (ctx_ == nullptr) {
             return;
         }
-        if (ctx_->device != VK_NULL_HANDLE && !ctx_->device_lost) {
+        if (ctx_->device != VK_NULL_HANDLE) {
             vkDeviceWaitIdle(ctx_->device);
         }
+        reset_sets();
         arena_.destroy(*ctx_);
         phase_k_.destroy(*ctx_);
         sweepx_k_.destroy(*ctx_);
@@ -113,8 +114,9 @@ public:
     [[nodiscard]] bool set_lattice(const ses::Grid3D& g,
                                    const std::vector<double>& potential,
                                    double dt) {
-        // Same size contract as set_absorber: mismatch => OOB read below.
-        if (static_cast<int>(potential.size()) != g.x.n * g.y.n) {
+        if (g.x.n <= 0 || g.y.n <= 0 || g.z.n != 1 ||
+            static_cast<std::size_t>(g.x.n) * static_cast<std::size_t>(g.y.n) !=
+                potential.size()) {
             return false;
         }
         g_ = g;
@@ -131,7 +133,10 @@ public:
                 free_lattice();  // reclaim the partial alloc; also zeroes n_cells_
                 return false;
             }
-            allocate_sets();
+            if (!allocate_sets()) {
+                free_lattice();
+                return false;
+            }
             const std::vector<std::complex<double>> ones(
                 static_cast<std::size_t>(cells), std::complex<double>{1.0, 0.0});
             ok = upload_complex(link_x_, ones) && ok;
@@ -285,6 +290,9 @@ public:
 
     // n real-time Strang steps in one submit; leaves state_ GPU-resident.
     void step(int n) {
+        if (n <= 0) {
+            return;
+        }
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
             return;
@@ -303,6 +311,9 @@ public:
 
     // n imaginary-time steps, each renormalized to <psi|psi> = 1 (cell measure).
     void relax(int n) {
+        if (n <= 0) {
+            return;
+        }
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
             return;
@@ -450,37 +461,67 @@ private:
                                         &sy_it_ubo_[1]);
     }
 
-    void allocate_sets() {
-        phase_set_ = arena_.allocate(*ctx_, phase_k_.set_layout());
+    void reset_sets() {
+        phase_set_ = VK_NULL_HANDLE;
+        phase_it_set_ = VK_NULL_HANDLE;
+        sx_set_[0] = sx_set_[1] = VK_NULL_HANDLE;
+        sy_set_[0] = sy_set_[1] = VK_NULL_HANDLE;
+        sx_it_set_[0] = sx_it_set_[1] = VK_NULL_HANDLE;
+        sy_it_set_[0] = sy_it_set_[1] = VK_NULL_HANDLE;
+        normpeak_set_ = VK_NULL_HANDLE;
+        normfinal_set_ = VK_NULL_HANDLE;
+        scale_set_ = VK_NULL_HANDLE;
+        damp_set_ = VK_NULL_HANDLE;
+    }
+
+    bool allocate_sets() {
+        if (phase_set_ == VK_NULL_HANDLE) {
+            phase_set_ = arena_.allocate(*ctx_, phase_k_.set_layout());
+            phase_it_set_ = arena_.allocate(*ctx_, phase_k_.set_layout());
+            for (int p = 0; p < 2; ++p) {
+                sx_set_[p] = arena_.allocate(*ctx_, sweepx_k_.set_layout());
+                sy_set_[p] = arena_.allocate(*ctx_, sweepy_k_.set_layout());
+                sx_it_set_[p] = arena_.allocate(*ctx_, sweepx_k_.set_layout());
+                sy_it_set_[p] = arena_.allocate(*ctx_, sweepy_k_.set_layout());
+            }
+            normpeak_set_ = arena_.allocate(*ctx_, normpeak_k_.set_layout());
+            normfinal_set_ = arena_.allocate(*ctx_, normfinal_k_.set_layout());
+            scale_set_ = arena_.allocate(*ctx_, scalebuf_k_.set_layout());
+            damp_set_ = arena_.allocate(*ctx_, damp_k_.set_layout());
+            if (phase_set_ == VK_NULL_HANDLE ||
+                phase_it_set_ == VK_NULL_HANDLE ||
+                sx_set_[0] == VK_NULL_HANDLE || sx_set_[1] == VK_NULL_HANDLE ||
+                sy_set_[0] == VK_NULL_HANDLE || sy_set_[1] == VK_NULL_HANDLE ||
+                sx_it_set_[0] == VK_NULL_HANDLE ||
+                sx_it_set_[1] == VK_NULL_HANDLE ||
+                sy_it_set_[0] == VK_NULL_HANDLE ||
+                sy_it_set_[1] == VK_NULL_HANDLE ||
+                normpeak_set_ == VK_NULL_HANDLE ||
+                normfinal_set_ == VK_NULL_HANDLE ||
+                scale_set_ == VK_NULL_HANDLE || damp_set_ == VK_NULL_HANDLE) {
+                reset_sets();
+                return false;
+            }
+        }
         write3(phase_set_, hv_rt_.buf, phase_ubo_.buf, sizeof(NParams));
-        phase_it_set_ = arena_.allocate(*ctx_, phase_k_.set_layout());
         write3(phase_it_set_, hv_it_.buf, phase_ubo_.buf, sizeof(NParams));
         for (int p = 0; p < 2; ++p) {
             const std::size_t pi = static_cast<std::size_t>(p);
-            sx_set_[p] = arena_.allocate(*ctx_, sweepx_k_.set_layout());
             write3(sx_set_[p], link_x_.buf, sx_ubo_[pi].buf, sizeof(SweepParams));
-            sy_set_[p] = arena_.allocate(*ctx_, sweepy_k_.set_layout());
             write3(sy_set_[p], link_y_.buf, sy_ubo_[pi].buf, sizeof(SweepParams));
-            sx_it_set_[p] = arena_.allocate(*ctx_, sweepx_k_.set_layout());
             write3(sx_it_set_[p], link_x_.buf, sx_it_ubo_[pi].buf,
                    sizeof(SweepParams));
-            sy_it_set_[p] = arena_.allocate(*ctx_, sweepy_k_.set_layout());
             write3(sy_it_set_[p], link_y_.buf, sy_it_ubo_[pi].buf,
                    sizeof(SweepParams));
         }
-        // norm chain layouts: {0:storage, 1:ubo, 2:storage}.
-        normpeak_set_ = arena_.allocate(*ctx_, normpeak_k_.set_layout());
         write_reduce(normpeak_set_, state_.buf, np_ubo_.buf, sizeof(NParams),
                      partials_.buf);
-        normfinal_set_ = arena_.allocate(*ctx_, normfinal_k_.set_layout());
         write_reduce(normfinal_set_, partials_.buf, nf_ubo_.buf, sizeof(NFParams),
                      renorm_.buf);
-        scale_set_ = arena_.allocate(*ctx_, scalebuf_k_.set_layout());
         write_reduce(scale_set_, state_.buf, sc_ubo_.buf, sizeof(NParams),
                      renorm_.buf);
-        // damp layout matches the sweeps: {0:state, 1:mask, 2:ubo{n}}.
-        damp_set_ = arena_.allocate(*ctx_, damp_k_.set_layout());
         write3(damp_set_, mask_.buf, np_ubo_.buf, sizeof(NParams));
+        return true;
     }
 
     // 3-binding sweep/phase layout: 0 = state (RW), 1 = aux SSBO, 2 = params UBO.

@@ -42,7 +42,7 @@ void main(uint3 gtid : SV_GroupThreadID) {
         for (uint i = 0u; i < 256u; ++i) {
             offs[i] = acc;
             acc += parts[i];
-            if (parts[i] > 0.0 && chunk_last[i] != 0xffffffffu) {
+            if (parts[i] > 0.0) {
                 fallback_m = chunk_last[i];
             }
         }
@@ -60,12 +60,13 @@ void main(uint3 gtid : SV_GroupThreadID) {
     float u01 = min(clamp(params.u, 0.0, 1.0), 1.0 - 5.96046448e-8);
     float thr = u01 * gtotal;
     if (parts[t] > 0.0 && offs[t] <= thr && thr < offs[t] + parts[t]) {
-        float acc = offs[t];
-        uint m = (last_nz != 0xffffffffu) ? last_nz : base;
+        float local_thr = max(0.0, thr - offs[t]);
+        float acc = 0.0;
+        uint m = last_nz;
         for (uint k = 0u; k < 256u; ++k) {
             float w = norm2(state[base + k]);
             acc += w;
-            if (w > 0.0 && acc > thr) {
+            if (w > 0.0 && acc > local_thr) {
                 m = base + k;
                 break;
             }

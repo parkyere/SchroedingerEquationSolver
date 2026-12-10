@@ -16,7 +16,10 @@ struct FSIn {
 [[vk::binding(4, 0)]] Sampler3D<float4> shadow_tex;  // key-light transmittance
 
 float2 ray_box(float3 o, float3 d) {
-    float3 inv = 1.0 / d;
+    float3 sd = float3(abs(d.x) > 1e-12 ? d.x : (d.x >= 0.0 ? 1e-12 : -1e-12),
+                       abs(d.y) > 1e-12 ? d.y : (d.y >= 0.0 ? 1e-12 : -1e-12),
+                       abs(d.z) > 1e-12 ? d.z : (d.z >= 0.0 ? 1e-12 : -1e-12));
+    float3 inv = 1.0 / sd;
     float3 t1 = (ubo.box_min.xyz - o) * inv;
     float3 t2 = (ubo.box_max.xyz - o) * inv;
     float3 tmin = min(t1, t2);
@@ -175,7 +178,8 @@ float4 main(FSIn input) : SV_Target {
             float alpha = 1.0 - exp(-ubo.absorbance * dens * step_len);
             float3 col = phase_tex.SampleLevel(phase01(s), 0.0).rgb;
             // 0.35 ambient floor keeps nodes readable.
-            float T = shadow_tex.SampleLevel(uvw_c, 0.0).r;
+            float3 uvw_s = (p - ubo.box_min.xyz) / ext;
+            float T = shadow_tex.SampleLevel(uvw_s, 0.0).r;
             col *= 0.35 + 0.65 * T;
             float w = (1.0 - A) * alpha;
             C += w * col;

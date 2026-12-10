@@ -66,13 +66,13 @@ struct RenderKernels {
     Blob shadow;        // key-light transmittance
     Blob flow_vert;     // streakline vertices
     Blob flow_frag;
-    Blob overlay_vert;  // 1D-scene polylines
+    Blob overlay_vert;  // scene overlay polylines and triangle strips
     Blob overlay_frag;
 };
 
 class SceneRenderer {
 public:
-    // A 1D-scene overlay primitive drawn in world space: a LINE_STRIP, or a
+    // A scene overlay primitive drawn in world space: a LINE_STRIP, or a
     // TRIANGLE_STRIP with `fill`. A non-null `rgba` (per-vertex, premultiplied)
     // overrides the constant r/g/b/a color.
     struct OverlayCurve {
@@ -147,7 +147,7 @@ public:
         int slice_axis = 2;
         float slice_offset = 0.0f;
         int slice_map = 0;      // 0 density, 1 Re, 2 phase
-        // 1D-scene overlay polylines; count 0 = none.
+        // Scene overlay polylines and triangle strips; count 0 = none.
         OverlayCurve overlay[kMaxOverlayCurves]{};
         int overlay_count = 0;
     };
@@ -195,9 +195,10 @@ public:
         arena_.write_buffer(*ctx_, volume_set_, 0, uniform, volume_ubuf_.buf,
                             sizeof(VolumeUbo));
         arena_.write_sampled(*ctx_, volume_set_, 2, phase_tex_.view, samp_1d_);
-        // Binding 1 (the psi volume) is pointed per frame; seed it with the
-        // LUT so the set is never invalid.
-        arena_.write_sampled(*ctx_, volume_set_, 1, phase_tex_.view, samp_3d_);
+        // Binding 1 (the psi volume) is pointed per frame; seed it with a
+        // valid 3D view so the Sampler3D descriptor is type-valid from boot.
+        arena_.write_sampled(*ctx_, volume_set_, 1, occ_b_.view, samp_3d_,
+                             VK_IMAGE_LAYOUT_GENERAL);
         // Occupancy (NEAREST: conservative block tests) + shadow volumes.
         arena_.write_sampled(*ctx_, volume_set_, 3, occ_b_.view, samp_nearest_,
                              VK_IMAGE_LAYOUT_GENERAL);
@@ -211,7 +212,7 @@ public:
         if (w == 0 || h == 0) {
             return false;
         }
-        if (w == width_ && h == height_ && color_.view != VK_NULL_HANDLE) {
+        if (w == width_ && h == height_ && targets_ready_) {
             return true;
         }
         vkDeviceWaitIdle(ctx_->device);
@@ -219,7 +220,13 @@ public:
         width_ = w;
         height_ = h;
         accum_frames_ = 0;  // fresh targets: the early-out must not hold
-        return create_target();
+        if (!create_target()) {
+            destroy_target();
+            width_ = 0;
+            height_ = 0;
+            return false;
+        }
+        return true;
     }
 
     std::uint32_t width() const { return width_; }
@@ -231,8 +238,8 @@ public:
 
     // Record + submit the whole scene into the offscreen color image; on
     // return the image is in SHADER_READ_ONLY_OPTIMAL for the shell's blit.
-    bool render(const FrameInput& in) {
-        if (color_.view == VK_NULL_HANDLE) {
+    [[nodiscard]] bool render(const FrameInput& in) {
+        if (!targets_ready_) {
             return false;
         }
         // Nothing can be submitted once the device is lost (OneShot::begin
@@ -368,10 +375,13 @@ public:
         {
             VkImageMemoryBarrier2 dib{};
             dib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-            dib.srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+            dib.srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                               VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
             dib.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-            dib.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT;
-            dib.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            dib.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                               VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+            dib.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
             dib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             dib.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
             dib.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -463,11 +473,12 @@ public:
             }
         }
 
-        // 1D-scene overlay polylines on top of either view: one LINE_STRIP /
-        // TRIANGLE_STRIP per curve from the shared packed SSBO. Push constants
-        // carry the constant premultiplied color, the per-vertex-color switch
-        // (params.x), and the color-region offset (params.y, float-index; may
-        // be negative after folding out the position base).
+        // Scene overlay polylines and triangle strips on top of either view:
+        // one LINE_STRIP / TRIANGLE_STRIP per curve from the shared packed SSBO.
+        // Push constants carry the constant premultiplied color, the
+        // per-vertex-color switch (params.x), and the color-region offset
+        // (params.y, float-index; may be negative after folding out the
+        // position base).
         if (in.overlay_count > 0 && overlay_pipe_ != VK_NULL_HANDLE) {
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     overlay_pl_, 0, 1, &overlay_set_, 0,
@@ -837,9 +848,11 @@ private:
         arena_.write_image(*ctx_, shadow_set_, 0, shadow_vol_.view);
         arena_.write_buffer(*ctx_, shadow_set_, 1, ubo, volume_ubuf_.buf,
                             sizeof(VolumeUbo));
-        // Binding 2 (psi) of occ/shadow follows point_volume_binding; seed.
-        arena_.write_sampled(*ctx_, occ_set_, 2, phase_tex_.view, samp_3d_);
-        arena_.write_sampled(*ctx_, shadow_set_, 2, phase_tex_.view, samp_3d_);
+        // Binding 2 (psi) of occ/shadow follows point_volume_binding; seed 3D.
+        arena_.write_sampled(*ctx_, occ_set_, 2, occ_b_.view, samp_3d_,
+                             VK_IMAGE_LAYOUT_GENERAL);
+        arena_.write_sampled(*ctx_, shadow_set_, 2, occ_b_.view, samp_3d_,
+                             VK_IMAGE_LAYOUT_GENERAL);
         return true;
     }
 
@@ -868,8 +881,12 @@ private:
         vci.viewType = VK_IMAGE_VIEW_TYPE_3D;
         vci.format = VK_FORMAT_R32_SFLOAT;
         vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        return vkCreateImageView(ctx_->device, &vci, nullptr, &out->view) ==
-               VK_SUCCESS;
+        if (vkCreateImageView(ctx_->device, &vci, nullptr, &out->view) !=
+            VK_SUCCESS) {
+            ctx_->destroy_image(out);
+            return false;
+        }
+        return true;
     }
 
     bool create_ubos() {
@@ -970,11 +987,17 @@ private:
         vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
         vci.format = fmt;
         vci.subresourceRange = {aspect, 0, 1, 0, 1};
-        return vkCreateImageView(ctx_->device, &vci, nullptr, &out->view) ==
-               VK_SUCCESS;
+        if (vkCreateImageView(ctx_->device, &vci, nullptr, &out->view) !=
+            VK_SUCCESS) {
+            ctx_->destroy_image(out);
+            return false;
+        }
+        return true;
     }
 
     void destroy_target() {
+        targets_ready_ = false;
+        present_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
         ctx_->destroy_image(&color_);
         ctx_->destroy_image(&depth_);
         ctx_->destroy_image(&accum_);
@@ -1115,6 +1138,7 @@ private:
             vmaFlushAllocation(ctx_->allocator, down_ubo_[i].alloc, 0,
                                VK_WHOLE_SIZE);
         }
+        targets_ready_ = true;
         return true;
     }
 
@@ -1515,13 +1539,11 @@ private:
         arena_.write_buffer(*ctx_, flow_set_, 0, sbuf, flow_buf_.buf);
         arena_.write_buffer(*ctx_, flow_set_, 1, ubo, volume_ubuf_.buf,
                             sizeof(VolumeUbo));
-        // Binding 2 (psi) pointed per frame; seed with the LUT so the set is
-        // never invalid.
-        arena_.write_sampled(*ctx_, particles_set_, 2, phase_tex_.view,
-                             samp_3d_);
-        // Binding 3 (velocity) of the advect set is pointed per frame; seed.
-        arena_.write_sampled(*ctx_, particles_set_, 3, phase_tex_.view,
-                             samp_3d_);
+        // Bindings 2 & 3 (psi, velocity) pointed per frame; seed with 3D view.
+        arena_.write_sampled(*ctx_, particles_set_, 2, occ_b_.view, samp_3d_,
+                             VK_IMAGE_LAYOUT_GENERAL);
+        arena_.write_sampled(*ctx_, particles_set_, 3, occ_b_.view, samp_3d_,
+                             VK_IMAGE_LAYOUT_GENERAL);
         return true;
     }
 
@@ -1936,6 +1958,7 @@ private:
         vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         if (vkCreateImageView(ctx_->device, &vci, nullptr, &phase_tex_.view) !=
             VK_SUCCESS) {
+            ctx_->destroy_image(&phase_tex_);
             return false;
         }
         return upload_image(phase_tex_.img, texels.data(), texels.size(),
@@ -1950,14 +1973,16 @@ private:
         }
         std::memcpy(staging_.mapped, data, bytes);
         vmaFlushAllocation(ctx_->allocator, staging_.alloc, 0, VK_WHOLE_SIZE);
+        constexpr VkPipelineStageFlags kShaderReadStages =
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         return one_shot([&](VkCommandBuffer cb) {
             image_layout_barrier(
                 cb, img,
                 first ? VK_IMAGE_LAYOUT_UNDEFINED
                       : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                first ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
-                      : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                first ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : kShaderReadStages,
                 first ? 0 : VK_ACCESS_SHADER_READ_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
             VkBufferImageCopy region{};
@@ -1971,7 +1996,7 @@ private:
                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                  VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  VK_ACCESS_TRANSFER_WRITE_BIT,
-                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                 kShaderReadStages,
                                  VK_ACCESS_SHADER_READ_BIT);
         });
     }
@@ -2285,6 +2310,7 @@ private:
     VkDescriptorSet shadow_set_ = VK_NULL_HANDLE;
     VkSampler samp_nearest_ = VK_NULL_HANDLE;
     bool aux_valid_ = false;
+    bool targets_ready_ = false;
     // Converged-frame counter (mirrors accum.comp's sample cap).
     static constexpr int kAccumCap = 512;
     int accum_frames_ = 0;
@@ -2298,7 +2324,7 @@ private:
     VkDescriptorSet particles_set_ = VK_NULL_HANDLE;
     VkDescriptorSet flow_set_ = VK_NULL_HANDLE;
 
-    // 1D-scene overlay polylines.
+    // Scene overlay polylines and triangle strips.
     DslHolder overlay_dsl_holder_;
     VkPipelineLayout overlay_pl_ = VK_NULL_HANDLE;
     VkPipeline overlay_pipe_ = VK_NULL_HANDLE;

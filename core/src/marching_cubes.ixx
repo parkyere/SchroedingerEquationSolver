@@ -9,7 +9,7 @@ export import ses.grid;
 export import ses.vec;
 
 
-// Inside = field > isovalue; output = unindexed triangle soup.
+// Inside = field >= isovalue; output = unindexed triangle soup.
 
 
 export namespace ses {

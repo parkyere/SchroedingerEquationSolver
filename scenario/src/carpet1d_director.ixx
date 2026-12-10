@@ -57,6 +57,12 @@ public:
 
     CarpetApi* carpet() override { return this; }
 
+    // Pure 1D CPU ring propagator: skip unused 2D GPU lattice pipeline setup.
+    void init_compute(ses_vk::DeviceContext&, bool, std::int64_t) override {
+        compute_attempted_ = true;
+    }
+    void release_gpu() override {}
+
     // ---- CarpetApi ----
     void refire() override { fire(); }
     double revival_time() const override {

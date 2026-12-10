@@ -23,7 +23,13 @@ export namespace ses {
 
 inline std::vector<double> lattice_bands(double v0, double kl, double q,
                                          int n_bands) {
+    if (n_bands <= 0) {
+        return {};
+    }
     const double g2 = 2.0 * kl;
+    if (g2 > 0.0 && std::isfinite(q)) {
+        q -= g2 * std::floor((q + kl) / g2);
+    }
     const int m_max = std::max(8, n_bands + 6);
     const int n = 2 * m_max + 1;
     std::vector<double> d(static_cast<std::size_t>(n));

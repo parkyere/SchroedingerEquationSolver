@@ -16,9 +16,9 @@ find_program(SES_SLANGC slangc
     NO_DEFAULT_PATH REQUIRED)
 message(STATUS "Slang AOT compiler: ${SES_SLANGC}")
 # Version stamp, rewritten (new mtime) only when SES_SLANG_VERSION changes, so
-# a compiler bump rebakes every shader. The slangc binary is no reliable
-# DEPENDS: DOWNLOAD_EXTRACT_TIMESTAMP keeps the archive's mtime, which can
-# predate the existing headers.
+# a compiler bump rebakes every shader. DOWNLOAD_EXTRACT_TIMESTAMP TRUE stamps
+# extracted files with extraction time rather than archive mtimes; SES_SLANG_STAMP
+# still pins rebakes explicitly to SES_SLANG_VERSION bumps.
 set(SES_SLANG_STAMP "${CMAKE_BINARY_DIR}/ses_slang_version.stamp")
 file(CONFIGURE OUTPUT "${SES_SLANG_STAMP}" CONTENT "${SES_SLANG_VERSION}\n")
 

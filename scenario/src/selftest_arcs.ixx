@@ -86,7 +86,7 @@ inline constexpr ArcSpec kArcSpecs[] = {
 };
 
 // Capped: a manifold that never arms (GPU init failure) must FAIL, not hang.
-// 600 x 500 ms = 5 min, generous for the slowest supported GPU.
+// 3000 x 100 ms = 5 min, generous for the slowest supported GPU.
 template <typename ShellT, typename F>
 void run_when_manifold_ready(ShellT* shell, F fn, int polls = 0) {
     constexpr int kMaxPolls = 3000;
@@ -128,8 +128,9 @@ void selftest_scene_wait_running(ShellT* shell, const char* name, int polls,
     });
 }
 
-// Poll (300 ms) until the photon streak overlay shows; flips *seen once.
-// The streak lives ~2 s, so the final checkpoint cannot observe it directly.
+// Poll (64 ms, up to 1000 polls) until the photon streak overlay shows; flips
+// *seen once. The streak lives ~2 s, so the final checkpoint cannot observe it
+// directly.
 template <typename ShellT>
 void selftest_watch_streak(ShellT* shell, int polls,
                            std::shared_ptr<bool> seen) {
@@ -1409,11 +1410,11 @@ void project_fault_act_chain(ShellT* shell, const char* name, bool ok_in,
 }
 
 // Decay still armed: a relax started a batch after a skipped trial (pending
-// > held, no trial since; a title batch first skips too) runs (at the top
-// pacing) to its plateau and returns to real time on its own; that exit
-// drops just the held interval (the rest kept pending), none of it tried,
-// no sim time stepped (a relax steps none) and the decay clock (tried +
-// pending + dropped) unmoved (within kProjectFaultClockTol).
+// > held, no trial since; a title batch first skips too) runs (solver-paced,
+// decoupled from time_scale) to its plateau and returns to real time on its
+// own; that exit drops just the held interval (the rest kept pending), none of
+// it tried, no sim time stepped (a relax steps none) and the decay clock
+// (tried + pending + dropped) unmoved (within kProjectFaultClockTol).
 template <typename ShellT, typename Relax, typename Next>
 void project_fault_plateau_drop(ShellT* shell, const char* name,
                                 const char* what, Relax relax, Next next) {
@@ -3795,7 +3796,7 @@ void register_verification_arcs(ShellT* the_shell) {
                     }
                     shell->set_time_scale(kTimeScaleMax);
                     poll_until(
-                        shell, 160, 0,
+                        shell, 160, 60000,
                         [shell] { return !shell->qd()->relaxing(); },
                         [shell, name] {
                             auto* q = shell->qd();
@@ -3803,7 +3804,7 @@ void register_verification_arcs(ShellT* the_shell) {
                             const double o1 = q->energy_pred();
                             q->set_field(0.0);  // re-relax at B = 0
                             poll_until(
-                                shell, 160, 0,
+                                shell, 160, 60000,
                                 [shell] { return !shell->qd()->relaxing(); },
                                 [shell, name, e1, o1] {
                                     auto* q2 = shell->qd();
@@ -3821,9 +3822,20 @@ void register_verification_arcs(ShellT* the_shell) {
                                         pass ? "PASS" : "FAIL");
                                     shell->request_exit(pass ? 0 : 1);
                                 },
-                                [] {});
+                                [shell, name] {
+                                    std::fprintf(
+                                        stderr,
+                                        "%s: B=0 relax TIMEOUT  [FAIL]\n",
+                                        name);
+                                    shell->request_exit(1);
+                                });
                         },
-                        [] {});
+                        [shell, name] {
+                            std::fprintf(stderr,
+                                         "%s: boot relax TIMEOUT  [FAIL]\n",
+                                         name);
+                            shell->request_exit(1);
+                        });
                 });
             });
         }},
@@ -4215,6 +4227,9 @@ void register_verification_arcs(ShellT* the_shell) {
         // classically-forbidden transmitted fraction in a sane band.
         {"--selftest-tunnel", +[](ShellT* shell, const char* name) {
             run_when_manifold_ready(shell, [shell, name] {
+                if (require_api(shell, name, shell->tn()) == nullptr) {
+                    return;
+                }
                 shell->set_time_scale(kTimeScaleMax);
                 const auto finish = [shell, name] {
                     const double t = shell->tn()->transmitted_max();

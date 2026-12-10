@@ -279,7 +279,7 @@ public:
         if (ctx_ == nullptr) {
             return;
         }
-        if (ctx_->device != VK_NULL_HANDLE && !ctx_->device_lost) {
+        if (ctx_->device != VK_NULL_HANDLE) {
             vkDeviceWaitIdle(ctx_->device);
         }
         for (Buffer& b : site_ubo_) ctx_->destroy_buffer(&b);
@@ -288,6 +288,12 @@ public:
         site_ubo_.clear();
         site_ubo_full_.clear();
         bond_ubo_.clear();
+        site_set_.clear();
+        site_set_full_.clear();
+        bond_set_.clear();
+        reduce_set_ = VK_NULL_HANDLE;
+        sample_set_ = VK_NULL_HANDLE;
+        collapse_set_ = VK_NULL_HANDLE;
         arena_.destroy(*ctx_);
         site_k_.destroy(*ctx_);
         bond_k_.destroy(*ctx_);
@@ -369,6 +375,9 @@ public:
     // n Strang steps then a per-site Bloch reduction, all in one submit; only
     // 48 floats read back (state stays GPU-resident).
     void step(int n) {
+        if (n <= 0) {
+            return;
+        }
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
             return;
@@ -551,6 +560,11 @@ public:
         BornParams bp{};
         bp.u = static_cast<float>(u);
         write_ubo(*ctx_, sample_ubo_, &bp, sizeof(bp));
+        const ses::SiteGate g_back = ses::site_gate_matrix(ax, ay, 0.0, th);
+        for (int i = 0; i < ses::kExactSites; ++i) {
+            write_site_gate(g_back, i,
+                            site_ubo_full_[static_cast<std::size_t>(i)]);
+        }
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
             if (!ctx_->device_lost) {
@@ -565,24 +579,26 @@ public:
         barrier_compute_to_compute(cb);
         collapse_k_.bind(cb, collapse_set_);
         vkCmdDispatch(cb, group_count(dim_), 1, 1);
+        for (int i = 0; i < ses::kExactSites; ++i) {
+            dispatch_site(cb, i, false, site_set_full_);  // z -> n in same submit
+        }
+        barrier_compute_to_compute(cb);
+        reduce_k_.bind(cb, reduce_set_);
+        vkCmdDispatch(cb, static_cast<std::uint32_t>(ses::kExactSites), 1, 1);
         barrier_compute_to_transfer(cb);
-        const VkBufferCopy r{0, 0, sizeof(std::uint32_t)};
-        vkCmdCopyBuffer(cb, m_dev_.buf, m_host_.buf, 1, &r);
+        const VkBufferCopy rm{0, 0, sizeof(std::uint32_t)};
+        vkCmdCopyBuffer(cb, m_dev_.buf, m_host_.buf, 1, &rm);
+        const VkBufferCopy rb{0, 0, kBlochFloats * sizeof(float)};
+        vkCmdCopyBuffer(cb, bloch_dev_.buf, bloch_host_.buf, 1, &rb);
         barrier_transfer_to_host(cb);
         if (!shot.submit_and_wait(*ctx_)) {
-            if (!ctx_->device_lost) {
-                (void)apply_uniform_rotation(ax, ay, 0.0, th);
-            }
             write_field_gates();
             return std::nullopt;
         }
         vmaInvalidateAllocation(ctx_->allocator, m_host_.alloc, 0,
                                 VK_WHOLE_SIZE);
-        if (!apply_uniform_rotation(ax, ay, 0.0, th)) {  // z -> n
-            write_field_gates();
-            return std::nullopt;
-        }
-        reduce_bloch();
+        vmaInvalidateAllocation(ctx_->allocator, bloch_host_.alloc, 0,
+                                VK_WHOLE_SIZE);
         write_field_gates();  // restore step()'s field gates in the site UBOs
         return *static_cast<const std::uint32_t*>(m_host_.mapped);
     }
@@ -890,9 +906,13 @@ public:
         if (ctx_ == nullptr) {
             return;
         }
-        if (ctx_->device != VK_NULL_HANDLE && !ctx_->device_lost) {
+        if (ctx_->device != VK_NULL_HANDLE) {
             vkDeviceWaitIdle(ctx_->device);
         }
+        snap_set_ = VK_NULL_HANDLE;
+        sweep0_set_ = VK_NULL_HANDLE;
+        sweep1_set_ = VK_NULL_HANDLE;
+        meas_set_ = VK_NULL_HANDLE;
         arena_.destroy(*ctx_);
         snap_k_.destroy(*ctx_);
         sweep_k_.destroy(*ctx_);
@@ -930,6 +950,10 @@ public:
 
     void upload(const std::vector<std::complex<double>>& up,
                 const std::vector<std::complex<double>>& dn) {
+        if (static_cast<int>(up.size()) < kSites ||
+            static_cast<int>(dn.size()) < kSites) {
+            return;
+        }
         float* d = static_cast<float*>(sp_staging_.mapped);
         for (int i = 0; i < kSites; ++i) {
             const std::size_t si = static_cast<std::size_t>(i);
@@ -959,6 +983,9 @@ public:
 
     // n steps; each = snapshot + parity sweeps 0,1,0. Reads back 48 Bloch floats.
     void step(int n) {
+        if (n <= 0) {
+            return;
+        }
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
             return;

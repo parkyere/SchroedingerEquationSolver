@@ -49,7 +49,7 @@ export import ses.vk.engine;
 
 export namespace ses_vk {
 
-// fft left null for unbaked n -> engine init fails cleanly.
+// fft left null for unbaked n -> Kernel::create rejects null SPIR-V cleanly.
 inline EngineKernels engine_blobs(int n) {
     EngineKernels b;
     b.mul = k_phase_multiply_spv;

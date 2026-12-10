@@ -14,9 +14,10 @@ import ses.observables;
 import ses.wavepacket;
 
 
-// H2+ one-electron MO seeds (bond axis = x). Deflated ITP seeded in an irrep
-// sector lands that irrep's lowest orbital; SigmaG2 (2sigma_g) needs
-// deflation vs 1sigma_g.
+// Molecular seed helpers: random_molecular_seed supplies normalized random
+// multi-Gaussian seeds (MoleculeDirectorBase::seed_random); symmetry-tagged
+// H2+ / ring helpers remain for unit tests (H2+ uses ses.spheroidal, Benzene
+// uses ses.lcao).
 
 
 export namespace ses_shell {

@@ -19,7 +19,7 @@ add_library(ses_imgui STATIC
 target_include_directories(ses_imgui SYSTEM PUBLIC
     "${SES_IMGUI_DIR}" "${SES_IMGUI_DIR}/backends")
 target_compile_definitions(ses_imgui PUBLIC IMGUI_IMPL_VULKAN_USE_VOLK)
-target_link_libraries(ses_imgui PUBLIC volk::volk SDL3::SDL3)
+target_link_libraries(ses_imgui PUBLIC volk::volk SDL3::SDL3 PRIVATE ses_arch)
 target_compile_features(ses_imgui PRIVATE cxx_std_20)
 
 add_executable(sesolver_app
@@ -67,7 +67,7 @@ if(SES_ARC_TESTS)
     endforeach()
     # Eight relaxes back to back: its own deadlines add up past the default.
     set_tests_properties(Arc.benzene-ring PROPERTIES TIMEOUT 1200)
-    # Three z-odd relaxes, each with a CPU parity projection per block.
+    # Three z-odd 256^3 relaxations with GPU mirror projection per block.
     set_tests_properties(Arc.benzene-pi PROPERTIES TIMEOUT 1200)
     message(STATUS "Selftest arcs registered as ctest entries (ctest -L arc).")
 endif()

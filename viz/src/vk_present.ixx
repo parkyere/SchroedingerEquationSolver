@@ -46,6 +46,7 @@ public:
 
         if (!create_pipeline(vert_spv, vert_size, frag_spv, frag_size) ||
             !create_descriptors() || !create_sync() || !create_swapchain()) {
+            release();
             return false;
         }
         return true;
@@ -116,6 +117,9 @@ public:
     // wait overlaps the sim batch + scene render instead of trailing as dead time.
     // Idempotent until present() consumes the image; false when minimized/mid-rebuild.
     bool acquire() {
+        if (ctx_ == nullptr || ctx_->device_lost) {
+            return false;
+        }
         if (acquired_) {
             return true;
         }
@@ -149,6 +153,9 @@ public:
     // shell did not; one frame in flight, fence-waited. False when skipped.
     bool present(VkImageView scene_view,
                  const std::function<void(VkCommandBuffer)>& record_ui) {
+        if (ctx_ == nullptr || ctx_->device_lost) {
+            return false;
+        }
         if (!acquire()) {
             return false;
         }
@@ -293,8 +300,8 @@ private:
         vkGetPhysicalDeviceSurfaceFormatsKHR(ctx_->phys_dev, surface_, &n,
                                              fmts.data());
         for (const VkSurfaceFormatKHR& f : fmts) {
-            // UNORM not SRGB: scene image is tonemapped RGBA8 UNORM; blit must
-            // bit-copy, not gamma-encode twice.
+            // UNORM swapchain: passes compose.comp's Narkowicz ACES [0, 1]
+            // RGBA8 output straight through without a hardware sRGB OETF curve.
             if ((f.format == VK_FORMAT_B8G8R8A8_UNORM ||
                  f.format == VK_FORMAT_R8G8B8A8_UNORM) &&
                 f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {

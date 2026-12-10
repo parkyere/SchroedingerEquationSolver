@@ -3586,8 +3586,8 @@ bool check_engine_mcwf_axpy(ses_vk::DeviceContext& ctx) {
 
 // SSBO -> 3D volume image bridge: copy psi into the RG16F volume via
 // imageStore, read it back through an SSBO (imageLoad). The store quantizes
-// to fp16 (display-only precision), so the oracle is the CPU-side fp16
-// round-to-nearest of psi -- the round-trip must reproduce THAT bit-for-bit.
+// to fp16 (display-only precision); Vulkan allows RTE or RTZ for narrowing
+// stores, so every texel must bitwise-match one of those two fp16 encodings.
 // The volume is a raw VkImage the render shell can import.
 bool check_engine_bridge(ses_vk::DeviceContext& ctx) {
     const ses::Grid1D axis{-4.0, 4.0, 8};

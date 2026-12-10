@@ -7,17 +7,20 @@ set(_ses_viz_hdrs "")
 # CPU/GPU mirror constants -- host: vk_render.ixx kMaxMarkers / kAccumCap.
 set(_ses_viz_max_markers 64)
 set(_ses_viz_accum_cap 512)
-foreach(_k IN ITEMS bloom_down bloom_up compose particles
-        occupancy occ_dilate shadow)
+foreach(_k IN ITEMS bloom_down bloom_up compose particles occ_dilate)
     ses_bake_shader(_ses_viz_hdrs "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
                     "${_ses_viz_spv_dir}" "${_k}.comp" compute "${_k}")
+endforeach()
+foreach(_k IN ITEMS occupancy shadow)
+    ses_bake_shader(_ses_viz_hdrs "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
+                    "${_ses_viz_spv_dir}" "${_k}.comp" compute "${_k}"
+                    "-DSES_MAX_MARKERS=${_ses_viz_max_markers}")
 endforeach()
 ses_bake_shader(_ses_viz_hdrs "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
                 "${_ses_viz_spv_dir}" "accum.comp" compute accum
                 "-DSES_ACCUM_CAP=${_ses_viz_accum_cap}")
-foreach(_k IN ITEMS mesh.vert mesh.frag marker.vert marker.frag volume.vert
-        slice.vert slice.frag
-        flow.vert flow.frag overlay.vert blit.vert blit.frag)
+foreach(_k IN ITEMS mesh.vert mesh.frag marker.vert marker.frag
+        flow.frag overlay.vert blit.vert blit.frag)
     string(REPLACE "." "_" _x "${_k}")
     if(_k MATCHES "\\.vert$")
         set(_stage vertex)
@@ -27,9 +30,17 @@ foreach(_k IN ITEMS mesh.vert mesh.frag marker.vert marker.frag volume.vert
     ses_bake_shader(_ses_viz_hdrs "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
                     "${_ses_viz_spv_dir}" "${_k}" "${_stage}" "${_x}")
 endforeach()
-ses_bake_shader(_ses_viz_hdrs "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
-                "${_ses_viz_spv_dir}" "volume.frag" fragment volume_frag
-                "-DSES_MAX_MARKERS=${_ses_viz_max_markers}")
+foreach(_k IN ITEMS volume.vert volume.frag slice.vert slice.frag flow.vert)
+    string(REPLACE "." "_" _x "${_k}")
+    if(_k MATCHES "\\.vert$")
+        set(_stage vertex)
+    else()
+        set(_stage fragment)
+    endif()
+    ses_bake_shader(_ses_viz_hdrs "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
+                    "${_ses_viz_spv_dir}" "${_k}" "${_stage}" "${_x}"
+                    "-DSES_MAX_MARKERS=${_ses_viz_max_markers}")
+endforeach()
 # overlay.frag == flow.frag passthrough: one source, two pipeline blobs.
 ses_bake_shader(_ses_viz_hdrs "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
                 "${_ses_viz_spv_dir}" "flow.frag" fragment overlay_frag)

@@ -245,6 +245,8 @@ public:
     }
 
 protected:
+    bool is_relaxing() const override { return relaxing_; }
+
     void rebuild_display() override {
         rebuild_surface(psi_, kCr2dSurfH, kCr2dMeshStride);
     }

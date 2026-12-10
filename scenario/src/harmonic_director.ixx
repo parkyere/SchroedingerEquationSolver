@@ -93,6 +93,8 @@ protected:
     const char* scene_name() const override { return "Harmonic trap"; }
     double default_camera_distance() const override { return 45.0; }
 
+    void after_reset() override { pending_measure_ = false; }
+
     std::string title_suffix() override {
         std::string s = strf("  w = {:.2f} au (T = {:.1f} au, E0 = {:.2f} eV)",
                              kTrapOmega, (2.0 * std::numbers::pi) / kTrapOmega,
@@ -246,11 +248,19 @@ private:
         const int idx = kCycle[static_cast<std::size_t>(excite_cycle_) %
                                std::size(kCycle)];
         ++excite_cycle_;
+        leave_relax();
+        if (!decay_on_) {
+            engine_.release_relax_tables();
+        }
         atom_.collapse_onto(engine_, idx);
         new_state();
         flush_collapse_error(idx);
+        const ses_vk::Engine::NormPeak np = engine_.norm_and_peak();
+        if (np.ok && np.peak > 0.0) {
+            peak_ = np.peak;
+        }
         cpu_is_truth_ = false;
-        stepping_ = BaseStepping::RealTime;
+        write_display_texture();
         last_measure_.clear();
         title_dirty_ = true;
     }

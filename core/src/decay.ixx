@@ -150,8 +150,7 @@ inline int select_stratum(const std::vector<double>& rates, double total,
     return last_positive;
 }
 
-// Pure selection over precomputed rates -- reused by the GPU shell on GPU-reduced
-// populations.
+// Pure channel selection over precomputed decay rates for interval dt.
 inline ChannelPick pick_decay_channel(const std::vector<double>& rates, double dt,
                                       double u1, double u2) noexcept {
     double total = 0.0;

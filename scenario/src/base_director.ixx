@@ -140,6 +140,7 @@ public:
         if (!engine_.enable_mean_force()) {
             std::fprintf(stderr, "engine: mean-force setup failed -- "
                                  "falling back to CPU stepping\n");
+            engine_.destroy();
             gpu_ok_ = false;
             return;
         }
@@ -210,6 +211,21 @@ public:
         stage_active_view();
         if (++ticks_ % 10 == 0) {
             norm_display_ = ses::norm_sq(sim_.psi());
+            if (stepping_ != BaseStepping::RealTime) {
+                const double e =
+                    ses::mean_energy(sim_.psi(), sim_.potential());
+                relax_energy_display_ = e;
+                if (std::abs(e - relax_prev_energy_) < kBaseRelaxPlateauEps) {
+                    ++relax_plateau_;
+                } else {
+                    relax_plateau_ = 0;
+                }
+                relax_prev_energy_ = e;
+                if (relax_plateau_ >= kBaseRelaxPlateauPolls) {
+                    relax_plateau_ = 0;
+                    leave_relax();
+                }
+            }
             title_dirty_ = true;
         }
     }
@@ -232,7 +248,11 @@ public:
 
     void reset_simulation() override {
         sim_ = remake_simulation();
-        stepping_ = BaseStepping::RealTime;
+        leave_relax();
+        engine_.release_relax_tables();
+        photon_count_ = 0;
+        last_jump_.clear();
+        last_measure_.clear();
         cpu_is_truth_ = true;
         gpu_time_ = 0.0;
         pending_gpu_steps_ = 0;
@@ -248,8 +268,11 @@ public:
         }
         std::uniform_real_distribution<double> uniform(0.0, 1.0);
         sim_.measure(uniform(rng_), kBaseMeasureSigma);
+        leave_relax();
+        if (!decay_on_) {
+            engine_.release_relax_tables();
+        }
         new_state();
-        stepping_ = BaseStepping::RealTime;
         stage_active_view();
     }
 
@@ -398,6 +421,7 @@ protected:
     virtual double absorber_width() const { return 0.0; }
     virtual void on_gpu_ready() {}
     virtual void after_reset() {}
+    virtual void on_leave_relax() {}
     // new_state(): the scene's own records of the replaced psi restart.
     virtual void on_new_state() {}
     // leave_gpu_path(), right after the flags flipped: disarm whatever else
@@ -624,9 +648,19 @@ protected:
             return std::nullopt;
         }
         std::vector<double> pop(static_cast<std::size_t>(atom.n_states()));
+        double pop_sum = 0.0;
         for (int s = 0; s < atom.n_states(); ++s) {
-            pop[static_cast<std::size_t>(s)] =
-                atom.project_population(engine_, s);
+            const double p = atom.project_population(engine_, s);
+            pop[static_cast<std::size_t>(s)] = p;
+            pop_sum += p;
+        }
+        // Suppress false continuum outcomes from fp32 projection rounding on a
+        // fully bound, unabsorbed state (1 - sum <= 1e-4 matches noise floor).
+        if (pop_sum > 0.0 && 1.0 - pop_sum <= 1e-4) {
+            const double inv = 1.0 / pop_sum;
+            for (double& p : pop) {
+                p *= inv;
+            }
         }
         std::uniform_real_distribution<double> uniform(0.0, 1.0);
         const int n = ses::sample_energy_eigenstate(pop, uniform(rng_));
@@ -635,8 +669,11 @@ protected:
         } else {
             project_manifold_out(atom);
         }
+        leave_relax();
+        if (!decay_on_) {
+            engine_.release_relax_tables();
+        }
         new_state();
-        stepping_ = BaseStepping::RealTime;
         return n;
     }
 
@@ -680,6 +717,7 @@ protected:
         if (stepping_ != BaseStepping::RealTime) {
             new_state();
             stepping_ = BaseStepping::RealTime;
+            on_leave_relax();
         }
     }
 
@@ -772,6 +810,11 @@ protected:
         }
         new_state();
         flush_collapse_error(dom >= 0 ? dom : ground_flush_index());
+        const ses_vk::Engine::NormPeak np = engine_.norm_and_peak();
+        if (np.ok && np.peak > 0.0) {
+            peak_ = np.peak;
+        }
+        write_display_texture();
         flash_ticks_ = kBaseFlashTicks;
         for (const ses::IntervalJump& j : res.jumps) {
             ++photon_count_;
@@ -932,18 +975,11 @@ protected:
     }
 
     // readback_buf_ (interleaved fp32 re/im) -> Field3D on the sim grid.
+    // Serial unpack avoids calling ses::parallel_for inside an inline shared
+    // base-module method.
     ses::Field3D field_from_readback() const {
         ses::Field3D f{sim_.grid()};
         const std::size_t n = f.data().size();
-        if (n >= 4096 &&
-            n <= static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-            ses::parallel_for(static_cast<int>(n), [&](int i) {
-                const std::size_t idx = static_cast<std::size_t>(i);
-                f.data()[idx] = std::complex<double>{readback_buf_[2 * idx],
-                                                     readback_buf_[2 * idx + 1]};
-            });
-            return f;
-        }
         for (std::size_t i = 0; i < n; ++i) {
             f.data()[i] = std::complex<double>{readback_buf_[2 * i],
                                                readback_buf_[2 * i + 1]};

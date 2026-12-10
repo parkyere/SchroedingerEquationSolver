@@ -50,6 +50,10 @@ public:
 
     [[nodiscard]] bool create(DeviceContext& ctx, const unsigned char* spv,
                 std::size_t spv_size, std::initializer_list<BindingDesc> spec) {
+        if (spv == nullptr || spv_size == 0 || (spv_size % 4u) != 0u) {
+            std::fprintf(stderr, "vk: invalid SPIR-V blob\n");
+            return false;
+        }
         VkShaderModuleCreateInfo smci{};
         smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
         smci.codeSize = spv_size;
@@ -76,6 +80,7 @@ public:
         if (vkCreateDescriptorSetLayout(ctx.device, &dslci, nullptr, &dsl_) !=
             VK_SUCCESS) {
             std::fprintf(stderr, "vk: descriptor set layout create failed\n");
+            destroy(ctx);
             return false;
         }
         VkPipelineLayoutCreateInfo plci{};
@@ -85,6 +90,7 @@ public:
         if (vkCreatePipelineLayout(ctx.device, &plci, nullptr, &layout_) !=
             VK_SUCCESS) {
             std::fprintf(stderr, "vk: pipeline layout create failed\n");
+            destroy(ctx);
             return false;
         }
         VkComputePipelineCreateInfo cpci{};
@@ -97,6 +103,7 @@ public:
         if (vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1, &cpci,
                                      nullptr, &pipe_) != VK_SUCCESS) {
             std::fprintf(stderr, "vk: compute pipeline create failed\n");
+            destroy(ctx);
             return false;
         }
         // Module consumed by pipeline creation; drop now (destroy() still
@@ -174,6 +181,8 @@ public:
             }
             set = try_allocate(ctx, dsl);
             if (set == VK_NULL_HANDLE) {
+                vkDestroyDescriptorPool(ctx.device, pools_.back(), nullptr);
+                pools_.pop_back();
                 std::fprintf(stderr, "vk: descriptor set alloc failed\n");
             }
         }
@@ -259,6 +268,9 @@ private:
 
     VkDescriptorSet try_allocate(DeviceContext& ctx,
                                  VkDescriptorSetLayout dsl) {
+        if (pools_.empty()) {
+            return VK_NULL_HANDLE;
+        }
         VkDescriptorSetAllocateInfo dsai{};
         dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
         dsai.descriptorPool = pools_.back();

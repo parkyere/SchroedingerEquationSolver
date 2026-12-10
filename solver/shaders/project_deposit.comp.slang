@@ -23,10 +23,9 @@ struct Params {
 };
 [[vk::binding(1, 0)]] ConstantBuffer<Params, Std140DataLayout> params;
 
-// [c*128 + tid] keeps consecutive threads in consecutive banks (no conflict).
+// Thread-private 36-component accumulators stay in registers/local storage;
+// only cross-wave partial sums use groupshared (9 KiB < 16 KiB Vulkan floor).
 // sg sized 32 = 128 threads / smallest wave (4).
-groupshared float acc_re[36 * 128];
-groupshared float acc_im[36 * 128];
 groupshared float sg_re[36 * 32];
 groupshared float sg_im[36 * 32];
 
@@ -37,9 +36,11 @@ void main(uint3 grp : SV_GroupID, uint tid : SV_GroupIndex) {
     if (bin >= params.nr) {
         return;
     }
+    float acc_re[36];
+    float acc_im[36];
     for (int c = 0; c < 36; ++c) {
-        acc_re[uint(c) * 128u + tid] = 0.0;
-        acc_im[uint(c) * 128u + tid] = 0.0;
+        acc_re[c] = 0.0;
+        acc_im[c] = 0.0;
     }
     uint p_beg = bin_off[bin];
     uint p_end = bin_off[bin + 1];
@@ -77,20 +78,19 @@ void main(uint3 grp : SV_GroupID, uint tid : SV_GroupIndex) {
         for (int l = 0; l <= 5; ++l) {
             for (int m = -l; m <= l; ++m) {
                 float Y = real_Ylm(l, m, x, y, z);
-                uint slot = uint(l * l + (l + m)) * 128u + tid;
+                int slot = l * l + (l + m);
                 acc_re[slot] += Y * pv.re;
                 acc_im[slot] += Y * pv.im;
             }
         }
     }
-    GroupMemoryBarrierWithGroupSync();
     // All 128 lanes active here (bin guard returned uniformly) => wave ops convergent.
     uint waveSize = WaveGetLaneCount();
     uint numSg = (128u + waveSize - 1u) / waveSize;
     uint sgId = tid / waveSize;
     for (int c = 0; c < 36; ++c) {
-        float vr = WaveActiveSum(acc_re[uint(c) * 128u + tid]);
-        float vi = WaveActiveSum(acc_im[uint(c) * 128u + tid]);
+        float vr = WaveActiveSum(acc_re[c]);
+        float vi = WaveActiveSum(acc_im[c]);
         if (WaveIsFirstLane()) {
             sg_re[uint(c) * numSg + sgId] = vr;
             sg_im[uint(c) * numSg + sgId] = vi;

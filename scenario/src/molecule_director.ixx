@@ -39,6 +39,69 @@ import ses.vec;
 // Physics: tests/molecule_test.cpp, tests/krylov_test.cpp.
 
 
+namespace ses_shell::mol_detail {
+
+// Non-inline module-linkage helper: compiled once in this module TU (single
+// cached atomic), using a small local worker team instead of ses::parallel_for
+// so background rotor-cap scanning never holds Pool::region_mutex_ across
+// main-thread init_compute() potential and orbital synthesis.
+int compute_h2p_j_max(std::stop_token st, double r_min, double r_step,
+                      int samples, double mu) {
+    static std::atomic<int> cached{0};
+    if (const int c = cached.load(std::memory_order_acquire); c > 0) {
+        return c;
+    }
+    std::vector<double> r_slot(static_cast<std::size_t>(samples), 0.0);
+    std::vector<double> v_slot(static_cast<std::size_t>(samples), 0.0);
+    std::vector<unsigned char> ok_slot(static_cast<std::size_t>(samples), 0);
+    std::atomic<int> next{0};
+    const auto worker = [&] {
+        while (!st.stop_requested()) {
+            const int i = next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= samples) {
+                break;
+            }
+            const double R = r_min + r_step * i;
+            const ses::H2plusOrbital o = ses::h2plus_orbital(R, 0, 0, 0);
+            if (o.valid) {
+                const std::size_t idx = static_cast<std::size_t>(i);
+                r_slot[idx] = R;
+                v_slot[idx] = o.energy + 1.0 / R;
+                ok_slot[idx] = 1;
+            }
+        }
+    };
+    const unsigned hc = std::thread::hardware_concurrency();
+    const unsigned n_helpers = std::min(3u, hc > 2u ? (hc / 2u - 1u) : 0u);
+    {
+        std::vector<std::jthread> helpers;
+        helpers.reserve(n_helpers);
+        for (unsigned t = 0; t < n_helpers; ++t) {
+            helpers.emplace_back([&] { worker(); });
+        }
+        worker();
+    }
+    if (st.stop_requested()) {
+        return 0;
+    }
+    std::vector<double> r;
+    std::vector<double> v;
+    for (int i = 0; i < samples; ++i) {
+        const std::size_t idx = static_cast<std::size_t>(i);
+        if (ok_slot[idx] != 0) {
+            r.push_back(r_slot[idx]);
+            v.push_back(v_slot[idx]);
+        }
+    }
+    const int jm = ses::rotor_j_max(r, v, mu);
+    if (jm > 0) {
+        cached.store(jm, std::memory_order_release);
+    }
+    return jm;
+}
+
+}  // namespace ses_shell::mol_detail
+
 export namespace ses_shell {
 
 class MoleculeDirectorBase : public BaseDirector, public MoleculeApi {
@@ -834,8 +897,10 @@ public:
         rebuild_markers();
         // ~10 s of spheroidal solves off the main thread; stop-aware so a
         // scene switch never waits on it.
-        jmax_thread_ = std::jthread(
-            [this](std::stop_token st) { jmax_.store(compute_j_max(st)); });
+        jmax_thread_ = std::jthread([this](std::stop_token st) {
+            jmax_.store(mol_detail::compute_h2p_j_max(
+                st, kH2pScanRMin, kH2pScanRStep, kH2pScanSamples, kH2pMu));
+        });
     }
 
     RotorApi* rotor() override { return this; }
@@ -914,6 +979,20 @@ public:
     void set_geometry(int /*variant*/) override {}
     void set_parameter(double /*p*/) override {}
 
+    int shown() const override {
+        ensure_atlas();
+        return (!showing_random_ && cur_ >= 0 &&
+                cur_ < static_cast<int>(atlas_.size()))
+                   ? cur_
+                   : -1;
+    }
+    int pending() const override {
+        return flush_ == Flush::Running ? cur_ : -1;
+    }
+    bool awaits_relax(int k) const override {
+        return flush_ == Flush::Running && k == cur_;
+    }
+
 protected:
     const char* scene_name() const override { return "H2+ molecular ion"; }
 
@@ -945,7 +1024,14 @@ protected:
     bool prepared(int k) const override {
         ensure_atlas();
         return k >= 0 && k < static_cast<int>(atlas_.size()) &&
-               flush_ != Flush::Running;
+               !(flush_ == Flush::Running && k == cur_);
+    }
+    ses::Field3D state_seed(int k) const override {
+        ensure_atlas();
+        if (k >= 0 && k < static_cast<int>(atlas_.size())) {
+            return synth_member(k);
+        }
+        return ground_seed();
     }
     double energy(int k) const override {
         ensure_atlas();
@@ -984,6 +1070,7 @@ protected:
         }
         ses::normalize(acc);
         showing_random_ = true;
+        cur_ = -1;
         set_state_field(acc);  // sampled members, unflushed (see title)
     }
 
@@ -1223,8 +1310,8 @@ private:
         stepping_ = BaseStepping::Relaxing;
     }
 
-    // The flush is kH2plusAtlasFlushSteps long whatever the time dial says:
-    // the last batch is cut to what is left (at x16 a 40-step flush ran 48).
+    // Clamp the final solver batch so every flush runs exactly
+    // kH2plusAtlasFlushSteps imaginary-time steps (e.g. 16 + 16 + 8 = 40).
     void run_relax_batch() override {
         if (flush_left_ <= 0) {
             // Relaxing with no flush in flight: nothing here relaxes on its
@@ -1362,45 +1449,6 @@ private:
 
     std::vector<double> current_potential() const {
         return ses::regularized_coulomb_potential(sim_.grid(), 1.0, centers());
-    }
-
-    // Bound-well cap from the exact 1s sigma_g curve E(R) + 1/R; 0 = aborted.
-    static int compute_j_max(std::stop_token st) {
-        static std::atomic<int> cached{0};
-        if (const int c = cached.load(std::memory_order_acquire); c > 0) {
-            return c;
-        }
-        std::vector<double> r_slot(kH2pScanSamples, 0.0);
-        std::vector<double> v_slot(kH2pScanSamples, 0.0);
-        std::vector<unsigned char> ok_slot(kH2pScanSamples, 0);
-        ses::parallel_for(kH2pScanSamples, [&](int i) {
-            if (st.stop_requested()) {
-                return;
-            }
-            const double R = kH2pScanRMin + kH2pScanRStep * i;
-            const ses::H2plusOrbital o = ses::h2plus_orbital(R, 0, 0, 0);
-            if (o.valid) {
-                r_slot[static_cast<std::size_t>(i)] = R;
-                v_slot[static_cast<std::size_t>(i)] = o.energy + 1.0 / R;
-                ok_slot[static_cast<std::size_t>(i)] = 1;
-            }
-        });
-        if (st.stop_requested()) {
-            return 0;
-        }
-        std::vector<double> r;
-        std::vector<double> v;
-        for (int i = 0; i < kH2pScanSamples; ++i) {
-            if (ok_slot[static_cast<std::size_t>(i)] != 0) {
-                r.push_back(r_slot[static_cast<std::size_t>(i)]);
-                v.push_back(v_slot[static_cast<std::size_t>(i)]);
-            }
-        }
-        const int jm = ses::rotor_j_max(r, v, kH2pMu);
-        if (jm > 0) {
-            cached.store(jm, std::memory_order_release);
-        }
-        return jm;
     }
 
     mutable std::vector<Mo> atlas_;
@@ -1744,8 +1792,10 @@ protected:
 
     void run_real_time_batch() override {
         if (active_chiral_pair_ < 0) {
-            lz_display_ = std::numeric_limits<double>::quiet_NaN();
-            title_dirty_ = true;
+            if (!std::isnan(lz_display_)) {
+                lz_display_ = std::numeric_limits<double>::quiet_NaN();
+                title_dirty_ = true;
+            }
         } else if (gpu_title_due_) {
             const DegeneratePair pair =
                 benzene_degenerate_pair(active_chiral_pair_);
@@ -1951,14 +2001,26 @@ private:
         if (buf_[i1] < 0 || buf_[i2] < 0) {
             return false;
         }
+        const auto restore_prev_psi = [this]() {
+            if (cursor_.shown >= 0 &&
+                cursor_.shown < kStates &&
+                buf_[static_cast<std::size_t>(cursor_.shown)] >= 0) {
+                engine_.copy_into_psi(
+                    buf_[static_cast<std::size_t>(cursor_.shown)]);
+            } else {
+                cpu_is_truth_ = true;
+            }
+        };
         if (!pair_lz_ready_[ip]) {
             engine_.copy_into_psi(buf_[i1]);
             if (!engine_.readback(readback_buf_)) {
+                restore_prev_psi();
                 return false;
             }
             const ses::Field3D f1 = field_from_readback();
             engine_.copy_into_psi(buf_[i2]);
             if (!engine_.readback(readback_buf_)) {
+                restore_prev_psi();
                 return false;
             }
             const ses::Field3D f2 = field_from_readback();
@@ -1973,6 +2035,7 @@ private:
         engine_.add_state_into_psi(buf_[i2], 0.0, s * inv_sqrt2);
         const ses_vk::Engine::NormPeak np = engine_.norm_and_peak();
         if (!np.ok || !(np.sum > 0.0)) {
+            restore_prev_psi();
             return false;
         }
         engine_.scale(static_cast<float>(1.0 / std::sqrt(np.sum)));

@@ -1,4 +1,5 @@
 module;
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -39,9 +40,30 @@ inline double norm_sq(const Field1D& f) noexcept {
 }
 
 inline void normalize(Field1D& f) noexcept {
-    const double n2 = norm_sq(f);
-    if (n2 <= 0.0) {
-        return;  // zero field: 1/0 -> Inf -> NaN
+    double n2 = norm_sq(f);
+    if (!(std::isfinite(n2) && n2 > 0.0)) {
+        double max_abs = 0.0;
+        for (int i = 0; i < f.size(); ++i) {
+            const double re = std::abs(f[i].real());
+            const double im = std::abs(f[i].imag());
+            if (!std::isfinite(re) || !std::isfinite(im)) {
+                return;
+            }
+            max_abs = std::max(max_abs, std::max(re, im));
+        }
+        if (!(max_abs > 0.0)) {
+            return;
+        }
+        int exp = 0;
+        std::frexp(max_abs, &exp);
+        for (int i = 0; i < f.size(); ++i) {
+            f[i] = std::complex<double>{std::ldexp(f[i].real(), -exp),
+                                        std::ldexp(f[i].imag(), -exp)};
+        }
+        n2 = norm_sq(f);
+        if (!(std::isfinite(n2) && n2 > 0.0)) {
+            return;
+        }
     }
     const double inv = 1.0 / std::sqrt(n2);
     for (int i = 0; i < f.size(); ++i) {
@@ -107,9 +129,30 @@ inline double norm_sq(const Field3D& f) noexcept {
 }
 
 inline void normalize(Field3D& f) noexcept {
-    const double n2 = norm_sq(f);
-    if (n2 <= 0.0) {
-        return;  // zero field (e.g. a deflated-away seed): 1/0 -> Inf -> NaN
+    double n2 = norm_sq(f);
+    if (!(std::isfinite(n2) && n2 > 0.0)) {
+        double max_abs = 0.0;
+        for (const std::complex<double>& z : f.data()) {
+            const double re = std::abs(z.real());
+            const double im = std::abs(z.imag());
+            if (!std::isfinite(re) || !std::isfinite(im)) {
+                return;
+            }
+            max_abs = std::max(max_abs, std::max(re, im));
+        }
+        if (!(max_abs > 0.0)) {
+            return;
+        }
+        int exp = 0;
+        std::frexp(max_abs, &exp);
+        for (std::complex<double>& z : f.data()) {
+            z = std::complex<double>{std::ldexp(z.real(), -exp),
+                                     std::ldexp(z.imag(), -exp)};
+        }
+        n2 = norm_sq(f);
+        if (!(std::isfinite(n2) && n2 > 0.0)) {
+            return;
+        }
     }
     const double inv = 1.0 / std::sqrt(n2);
     for (std::complex<double>& z : f.data()) {

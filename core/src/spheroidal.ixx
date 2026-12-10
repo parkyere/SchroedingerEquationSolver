@@ -31,9 +31,9 @@ struct H2plusOrbital {
     double energy = 0.0;  // E_elec (Ha), no nuclear 1/R
     double p = 0.0;
     double R = 0.0;
-    std::vector<double> eta;     // cell centers in [-1,1]
+    std::vector<double> eta;     // [-1, 1] cell centers (solver) or nodes (baked atlas)
     std::vector<double> M;       // grid-normalized, sign(peak)>0
-    std::vector<double> xi;      // cell centers in [1, xi_max]
+    std::vector<double> xi;      // [1, xi_max] cell centers (solver) or nodes (baked atlas)
     std::vector<double> lambda;
 };
 

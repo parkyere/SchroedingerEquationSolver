@@ -54,6 +54,8 @@ public:
             return;
         }
         b_[axis] = std::clamp(v, -1.0, 1.0);
+        flux_dirty_ = true;
+        display_changed_ = true;
         title_dirty_ = true;
     }
     double b(int axis) const override {
@@ -64,6 +66,8 @@ public:
             return;
         }
         e_[axis] = std::clamp(v, -1.0, 1.0);
+        flux_dirty_ = true;
+        display_changed_ = true;
         title_dirty_ = true;
     }
     double e(int axis) const override {
@@ -91,6 +95,7 @@ public:
         state_changed();
     }
     void spin_echo() override {
+        rf_on_ = false;
         const ses::Vec3d bh = ses::unit_or_z({b_[0], b_[1], b_[2]});
         ens_.assign(kSpEcho, ses::spinor_from_bloch(bh.x, bh.y, bh.z));
         det_.resize(kSpEcho);
@@ -122,14 +127,25 @@ public:
     bool gpu_ok() const override { return false; }
 
     void run_frame() override {
-        if (pending_steps_ > 0) {
+        const bool stepped = pending_steps_ > 0;
+        if (stepped) {
             const int n = pending_steps_;
             pending_steps_ = 0;
             step_batch(n);
+            arrows_dirty_ = true;
             display_changed_ = true;
         }
-        advect_flux();
-        rebuild_arrows();
+        if (stepped || flux_dirty_) {
+            const bool active_flux = advect_flux(stepped);
+            flux_dirty_ = false;
+            if (stepped && active_flux) {
+                display_changed_ = true;
+            }
+        }
+        if (arrows_dirty_) {
+            arrows_dirty_ = false;
+            rebuild_arrows();
+        }
         if (++frames_ % 10 == 0) {
             title_dirty_ = true;
         }
@@ -318,6 +334,7 @@ private:
     // not run while paused.
     void state_changed() {
         measure_mean();
+        arrows_dirty_ = true;
         display_changed_ = true;
         title_dirty_ = true;
     }
@@ -455,19 +472,21 @@ private:
         }
     }
 
-    // Lagrangian field tracers
-    void advect_flux() {
-        advect_one(e_flux_, e_pos_, e_[0], e_[1], e_[2]);
-        advect_one(b_flux_, b_pos_, b_[0], b_[1], b_[2]);
-        display_changed_ = true;
+    // Lagrangian field tracers: advance only when simulation steps ran.
+    bool advect_flux(bool advance) {
+        const bool e_active =
+            advect_one(e_flux_, e_pos_, e_[0], e_[1], e_[2], advance);
+        const bool b_active =
+            advect_one(b_flux_, b_pos_, b_[0], b_[1], b_[2], advance);
+        return e_active || b_active;
     }
-    void advect_one(std::vector<float>& out, std::vector<double>& pos,
-                    double fx, double fy, double fz) {
+    bool advect_one(std::vector<float>& out, std::vector<double>& pos,
+                    double fx, double fy, double fz, bool advance) {
         out.clear();
         const double f = std::sqrt(fx * fx + fy * fy + fz * fz);
         if (f < 1e-9) {
             pos.clear();
-            return;
+            return false;
         }
         const double dx = fx / f;
         const double dy = fy / f;
@@ -479,7 +498,7 @@ private:
                 pos[i] = uni(fx_rng_);
             }
         }
-        const double sp = kSpFluxSpeed * std::min(1.0, f);
+        const double sp = advance ? (kSpFluxSpeed * std::min(1.0, f)) : 0.0;
         for (int i = 0; i < kSpFlux; ++i) {
             double& x = pos[3 * i];
             double& y = pos[3 * i + 1];
@@ -501,6 +520,7 @@ private:
             out.push_back(static_cast<float>(y - dy * tl));
             out.push_back(static_cast<float>(z - dz * tl));
         }
+        return true;
     }
 
 
@@ -524,6 +544,8 @@ private:
     int pending_steps_ = 0;
     int time_scale_ = 1;
     std::uint64_t frames_ = 0;
+    bool flux_dirty_ = true;
+    bool arrows_dirty_ = true;
     bool display_changed_ = true;
     bool title_dirty_ = true;
     bool compute_attempted_ = false;

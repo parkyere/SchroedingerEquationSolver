@@ -249,9 +249,9 @@ struct DeviceContext {
         vkGetPhysicalDeviceProperties(phys_dev, &props);
         std::memcpy(device_name, props.deviceName, sizeof(device_name));
 
-        // The first compute family that also has graphics (image barriers use
-        // fragment stages) and can present; without one, the loop ends on the
-        // LAST compute family that can present. Desktop's combined family does all.
+        // Prefer the first compute+graphics queue family that can present;
+        // if none has graphics, fall back to the last compute family that can
+        // present. Desktop GPUs typically expose a unified queue family.
         std::uint32_t qf_count = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(phys_dev, &qf_count, nullptr);
         std::vector<VkQueueFamilyProperties> qf(qf_count);
@@ -339,16 +339,18 @@ struct DeviceContext {
         // frag); declaring that capability needs this feature enabled.
         feat_demote_to_helper =
             probe13.shaderDemoteToHelperInvocation == VK_TRUE;
+        const bool feat_storage_img_ext =
+            probe.features.shaderStorageImageExtendedFormats == VK_TRUE;
         // A 1.3 instance happily creates a device on a 1.2 physical device
         // (unknown pNext feature structs are ignored) and volk then resolves
         // the 1.3 entry points to NULL: refuse here, not at the first barrier.
         if (props.apiVersion < VK_API_VERSION_1_3 || !feat_synchronization2 ||
+            !feat_storage_img_ext ||
             (present_surface != VK_NULL_HANDLE && !feat_dynamic_rendering)) {
             std::fprintf(stderr,
-                         "vk: %s is Vulkan %u.%u without synchronization2/"
-                         "dynamicRendering -- 1.3 required\n",
-                         props.deviceName, VK_API_VERSION_MAJOR(props.apiVersion),
-                         VK_API_VERSION_MINOR(props.apiVersion));
+                         "vk: %s lacks required Vulkan 1.3 / "
+                         "synchronization2 / extended storage-image features\n",
+                         props.deviceName);
             return Boot::error;
         }
         timestamp_period = props.limits.timestampPeriod;
@@ -369,7 +371,11 @@ struct DeviceContext {
         en11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
         en11.storageBuffer16BitAccess = feat_storage16 ? VK_TRUE : VK_FALSE;
         en11.pNext = &en12;
-        dci.pNext = &en11;
+        VkPhysicalDeviceFeatures2 en_feat{};
+        en_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        en_feat.features.shaderStorageImageExtendedFormats = VK_TRUE;
+        en_feat.pNext = &en11;
+        dci.pNext = &en_feat;
 
         if (vkCreateDevice(phys_dev, &dci, nullptr, &device) != VK_SUCCESS) {
             return Boot::error;

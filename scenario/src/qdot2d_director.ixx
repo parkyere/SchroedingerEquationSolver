@@ -69,6 +69,8 @@ public:
     }
     double field() const override { return b_; }
     void relax_ground() override {
+        grabbing_ = false;
+        note_.clear();
         ses::parallel_for(kQd2dN, [&](int j) {
             const double y = phys_grid_.y.coord(j);
             for (int i = 0; i < kQd2dN; ++i) {
@@ -93,6 +95,8 @@ public:
         return std::sqrt(w0_ * w0_ + 0.25 * b_ * b_);
     }
     void fire_displaced() override {
+        grabbing_ = false;
+        note_.clear();
         relaxing_ = false;
         const int di = static_cast<int>(kQd2dDisplace /
                                         phys_grid_.x.spacing() +
@@ -146,6 +150,8 @@ public:
     }
 
     void random_packet() override {
+        grabbing_ = false;
+        note_.clear();
         relaxing_ = false;
         std::uniform_real_distribution<double> ang(0.0,
                                                    2.0 * std::numbers::pi);
@@ -285,6 +291,8 @@ public:
     double default_camera_distance() const override { return 75.0; }
 
 protected:
+    bool is_relaxing() const override { return relaxing_; }
+
     void rebuild_display() override {
         rebuild_surface(psi_, kQd2dSurfH, kQd2dMeshStride, kQd2dSurfEps);
     }

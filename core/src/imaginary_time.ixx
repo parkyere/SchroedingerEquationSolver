@@ -64,9 +64,7 @@ private:
 
     std::vector<double> half_v_;
     std::vector<double> kinetic_;
-    // One table for every step, as in SplitOperator1D: a relax step used to
-    // rebuild n/2 sin/cos pairs twice (the 1D oscillator's photon-loss step
-    // calls relax(psi, 1) on 65 536 points).
+    // Precomputed FFT twiddle factors for the grid axis (reused every step).
     std::vector<std::complex<double>> twiddles_;
 };
 

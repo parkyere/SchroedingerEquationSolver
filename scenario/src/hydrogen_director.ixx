@@ -119,9 +119,8 @@ public:
                                      sim_.potential(), sim_.dt(),
                                      sim_.psi().data());
         if (gpu_ok_) {
-            // Atlas precision from free VRAM: a resident fp32 manifold (~12 GB
-            // at 256^3) oversubscribes a small card (WDDM paging collapses fps);
-            // fp16 halves it. Unmeasurable -> fp32.
+            // Precision policy from free VRAM; orbitals are synthesized
+            // transiently one buffer at a time during montage and jumps.
             constexpr std::int64_t kVramHeadroomBytes = 2LL * 1024 * 1024 * 1024;
             const std::int64_t bytes_per_state =
                 static_cast<std::int64_t>(sim_.grid().size()) * 2 *
@@ -130,24 +129,22 @@ public:
                 free_vram_bytes, kNumStates, bytes_per_state,
                 kVramHeadroomBytes);
             atom_.set_precision(atlas.p);
-            std::fprintf(stderr, "vram: atlas precision = %s%s\n",
+            std::fprintf(stderr, "vram: state precision = %s\n",
                          atom_.precision() == ses::GpuPrecision::Fp16 ? "fp16 (half)"
-                                                                     : "fp32",
-                         atlas.fits ? ""
-                                    : "  [WARNING: even fp16 is tight -- consider a "
-                                      "smaller box or manifold]");
+                                                                     : "fp32");
             // Relax tables are TRANSIENT (uploaded on Key-2/3/4, freed on
             // completion); only the mean-force setup is fallible-fatal here.
             if (!engine_.enable_mean_force()) {
                 std::fprintf(stderr, "engine: mean-force setup failed -- "
                                      "falling back to CPU stepping\n");
+                engine_.destroy();
                 gpu_ok_ = false;
                 decay_on_ = false;
                 atlas_done_ = true;
                 return;
             }
-            // Radial solve up front (all levels to n=10); the 3D manifold is
-            // then synthesized chunked across frames.
+            // Radial solve up front (bound manifold n <= 6, 91 states); the 3D
+            // startup montage is synthesized transiently across frames.
             atom_.solve_radial_atom(sim_.grid().x.xmax);
             // Orbital-free projection index (static counting-sort geometry,
             // uploaded once): populations come from ONE project_psi deposit,
@@ -319,7 +316,10 @@ public:
         free_deflation_buffers();
         drop_relax_tables();
         laser_pol_ = LaserPol::Off;
+        fields_.e0 = 0.0;
         fields_.b = 0.0;
+        pending_energy_measure_ = false;
+        pending_partial_ = PartialBasis::None;
         const bool on_gpu = gpu_ok_;
         upload_field_tables();    // restore the base half-potential
         new_state();
@@ -348,8 +348,8 @@ public:
         }
         std::uniform_real_distribution<double> uniform(0.0, 1.0);
         sim_.measure(uniform(rng_), kBaseMeasureSigma);
+        leave_relax();
         new_state();  // the electron was FOUND: nothing escaped
-        stepping_ = BaseStepping::RealTime;
         stage_active_view();
     }
 
@@ -464,10 +464,17 @@ public:
         const int idx = kCycle[static_cast<std::size_t>(excite_cycle_) %
                                std::size(kCycle)];
         ++excite_cycle_;
+        leave_relax();
         atom_.collapse_onto(engine_, idx);
         new_state();
+        flush_collapse_error(idx);
+        const ses_vk::Engine::NormPeak np = engine_.norm_and_peak();
+        if (np.ok && np.peak > 0.0) {
+            peak_ = np.peak;
+        }
         cpu_is_truth_ = false;  // the GPU state is ahead now
-        stepping_ = BaseStepping::RealTime;
+        write_display_texture();
+        title_dirty_ = true;
     }
 
     // Rydberg Kepler packet (key K): Gaussian-in-n circular-state superposition
@@ -482,10 +489,11 @@ public:
                 kepler_coefficients(kKeplerNBar, kKeplerSigmaN))) {
             return;
         }
+        leave_relax();
         new_state();
-        stepping_ = BaseStepping::RealTime;
         write_display_texture();
         volume_dirty_ = false;
+        title_dirty_ = true;
     }
 
     // Cycle laser off->Z->X->off. Carrier and E0 come from our own spectrum /
@@ -677,10 +685,16 @@ public:
         if (!manifold_ready() || idx < 0 || idx >= kNumStates) {
             return;
         }
+        leave_relax();
         atom_.collapse_onto(engine_, idx);
+        const ses_vk::Engine::NormPeak np = engine_.norm_and_peak();
+        if (np.ok && np.peak > 0.0) {
+            peak_ = np.peak;
+        }
         new_state();
         cpu_is_truth_ = false;
-        stepping_ = BaseStepping::RealTime;
+        write_display_texture();
+        title_dirty_ = true;
     }
     double probe_population(int idx) override {
         if (!manifold_ready() || idx < 0 || idx >= kNumStates) {
@@ -704,8 +718,10 @@ public:
         if (!superpose_into_psi(atom_, states, c)) {
             return;
         }
+        leave_relax();
         new_state();
-        stepping_ = BaseStepping::RealTime;
+        write_display_texture();
+        title_dirty_ = true;
     }
 
     // One-shot physical rotation (keys X/Y/Z; CONTRACT: selftest-rotate).
@@ -720,10 +736,12 @@ public:
             engine_.wait_async();
             engine_.rotate_axis_shear(axis, theta);
             cpu_is_truth_ = false;
+            write_display_texture();
         } else {
             ses::Field3D rotated = sim_.psi();
             ses::rotate_axis(rotated, axis, theta);
             sim_.set_psi(rotated);
+            stage_active_view();
         }
         title_dirty_ = true;
     }
@@ -738,7 +756,7 @@ public:
         std::string s = scene_name() + std::string("   t = ") +
                         strf("{:.2f} au ({:.3f} fs)", t_au, t_au * kAuToFs) + "   ";
         if (stepping_ != BaseStepping::RealTime) {
-            s += cpu_is_truth_
+            s += !use_gpu_path()
                      ? strf("E = {:.3f} eV   ",
                             ses::mean_energy(sim_.psi(), sim_.potential()) * kHaToEv)
                      : strf("E ~ {:.3f} eV   ", relax_energy_display_ * kHaToEv);
@@ -810,6 +828,13 @@ private:
         norm_baseline_ = 1.0;
     }
 
+    void on_leave_relax() override {
+        free_deflation_buffers();
+        if (!decay_on_) {
+            drop_relax_tables();
+        }
+    }
+
     void queue_partial_measure(PartialBasis b) {
         if (solving() || !use_gpu_path() || !manifold_ready()) {
             return;
@@ -863,6 +888,16 @@ private:
                     break;
                 case PartialBasis::None:
                     break;  // unreachable (queue gate)
+            }
+        }
+        double prob_sum = 0.0;
+        for (const double p : prob) {
+            prob_sum += p;
+        }
+        if (prob_sum > 0.0 && 1.0 - prob_sum <= 1e-4) {
+            const double inv = 1.0 / prob_sum;
+            for (double& p : prob) {
+                p *= inv;
             }
         }
         std::uniform_real_distribution<double> uniform(0.0, 1.0);
@@ -1377,7 +1412,8 @@ private:
             const int idx = synth_next_;
             ++synth_next_;
             if (!atom_.radial_ready()) {
-                atlas_done_ = true;  // no radial solve: give up gracefully
+                atlas_done_ = true;  // no radial solve: fall back to CPU
+                leave_gpu_path();
                 return;
             }
             // Synthesize into a TRANSIENT fp32 buffer: capture norm, SHOW
@@ -1385,7 +1421,8 @@ private:
             double pk = 0.0;
             const TransientState buf(atom_, engine_, idx, &pk);
             if (!buf) {
-                atlas_done_ = true;  // GPU buffer alloc failed: give up gracefully
+                atlas_done_ = true;  // GPU buffer alloc failed: fall back to CPU
+                leave_gpu_path();
                 return;
             }
             engine_.copy_into_psi(buf.get());  // show (fp32)
@@ -1396,7 +1433,8 @@ private:
                 if (!engine_.readback(readback_buf_)) {
                     std::fprintf(stderr, "atlas: GPU readback FAILED (device-lost "
                                  "/ submit error) -- giving up on the GPU atlas\n");
-                    atlas_done_ = true;  // give up gracefully
+                    atlas_done_ = true;
+                    leave_gpu_path();
                     return;
                 }
                 const double e_grid =

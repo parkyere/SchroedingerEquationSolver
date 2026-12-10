@@ -70,9 +70,13 @@ import ses.vk.vram_probe;
 
 namespace {
 
+bool g_headless_mode = false;
+
 [[noreturn]] void fatal_shell_error(const char* stage, const char* detail) {
     std::fprintf(stderr, "%s: %s\n", stage, detail);
-    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, stage, detail, nullptr);
+    if (!g_headless_mode) {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, stage, detail, nullptr);
+    }
     std::exit(EXIT_FAILURE);
 }
 
@@ -113,6 +117,7 @@ public:
         for (const std::string& a : args_) {
             if (a.starts_with("--selftest-") || a.starts_with("--dump-frame")) {
                 headless_ = true;
+                g_headless_mode = true;
             }
         }
         for (const ses_shell::ArcSpec& arc : ses_shell::kArcSpecs) {
@@ -127,21 +132,21 @@ public:
     }
 
     void init() {
-        // SES_VK_VALIDATION=1: validation layer for the WINDOWED render path,
-        // the only way to check dynamic-rendering/present/sync2 barriers that
-        // sesolver_vkcheck (compute-only) can't reach.
+        // SES_VK_VALIDATION=1 enables Khronos validation layers in both
+        // headless and windowed runs (dynamic rendering, swapchain, sync2).
         const char* venv = std::getenv("SES_VK_VALIDATION");
         const bool want_validation = (venv != nullptr && venv[0] == '1');
         if (headless_) {
             if (!SDL_Init(SDL_INIT_EVENTS)) {  // SDL_GetTicks + event drain
-                fatal_shell_error("SDL init", SDL_GetError());
+                fail_fatal("SDL init", SDL_GetError());
             }
+            sdl_ready_ = true;
             const ses_vk::Boot boot = vk_ctx_.create(want_validation);
             if (boot != ses_vk::Boot::ok) {
-                fatal_shell_error("Vulkan device",
-                                  boot == ses_vk::Boot::no_driver
-                                      ? "no Vulkan runtime on this machine"
-                                      : "Vulkan device creation failed");
+                fail_fatal("Vulkan device",
+                           boot == ses_vk::Boot::no_driver
+                               ? "no Vulkan runtime on this machine"
+                               : "Vulkan device creation failed");
             }
             std::fprintf(stderr, "vk: device %s (headless)%s\n",
                          vk_ctx_.device_name,
@@ -149,8 +154,8 @@ public:
             if (needs_render_ &&
                 !vk_renderer_.initialize(vk_ctx_, director_->grid(),
                                          ses_vk::render_blobs())) {
-                fatal_shell_error("render resources",
-                                  "ses_vk renderer initialization failed");
+                fail_fatal("render resources",
+                           "ses_vk renderer initialization failed");
             }
             refresh_status();
             headless_now_ms_ = 0;
@@ -159,36 +164,37 @@ public:
         }
 
         if (!SDL_Init(SDL_INIT_VIDEO)) {
-            fatal_shell_error("SDL init", SDL_GetError());
+            fail_fatal("SDL init", SDL_GetError());
         }
+        sdl_ready_ = true;
         // 1920: FHD-standard width; the ImGui panel stays clear of the cloud.
         window_ = SDL_CreateWindow(
             "Electron wavepacket near a hydrogen nucleus", 1920, 768,
             SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE |
                 SDL_WINDOW_HIGH_PIXEL_DENSITY);
         if (window_ == nullptr) {
-            fatal_shell_error("SDL window", SDL_GetError());
+            fail_fatal("SDL window", SDL_GetError());
         }
 
         Uint32 n_ext = 0;
         const char* const* sdl_exts = SDL_Vulkan_GetInstanceExtensions(&n_ext);
         if (sdl_exts == nullptr) {
-            fatal_shell_error("Vulkan surface extensions", SDL_GetError());
+            fail_fatal("Vulkan surface extensions", SDL_GetError());
         }
         const std::vector<const char*> exts{sdl_exts, sdl_exts + n_ext};
         if (vk_ctx_.create_instance(want_validation, exts) != ses_vk::Boot::ok) {
-            fatal_shell_error("Vulkan instance",
-                              "no Vulkan runtime on this machine");
+            fail_fatal("Vulkan instance",
+                       "no Vulkan runtime on this machine");
         }
         if (!SDL_Vulkan_CreateSurface(window_, vk_ctx_.instance, nullptr,
                                       &surface_)) {
-            fatal_shell_error("Vulkan surface", SDL_GetError());
+            fail_fatal("Vulkan surface", SDL_GetError());
         }
         // The message box is the only diagnostic a GUI-subsystem build shows,
         // so name every requirement create_device can refuse on.
         const ses_vk::Boot dev = vk_ctx_.create_device(surface_);
         if (dev != ses_vk::Boot::ok) {
-            fatal_shell_error(
+            fail_fatal(
                 "Vulkan device",
                 dev == ses_vk::Boot::no_driver
                     ? "no Vulkan device on this machine"
@@ -201,8 +207,8 @@ public:
 
         if (!vk_renderer_.initialize(vk_ctx_, director_->grid(),
                                      ses_vk::render_blobs())) {
-            fatal_shell_error("render resources",
-                              "ses_vk renderer initialization failed");
+            fail_fatal("render resources",
+                       "ses_vk renderer initialization failed");
         }
         // On Wayland the surface has no size of its own: the swapchain takes
         // the window's pixel size.
@@ -215,8 +221,8 @@ public:
         if (!presenter_.init(vk_ctx_, surface_, k_blit_vert_spv,
                              k_blit_vert_spv_size, k_blit_frag_spv,
                              k_blit_frag_spv_size)) {
-            fatal_shell_error("render resources",
-                              "swapchain presenter initialization failed");
+            fail_fatal("render resources",
+                       "swapchain presenter initialization failed");
         }
         init_imgui();
         refresh_status();
@@ -229,19 +235,33 @@ public:
         // not sit black behind them.
     }
 
+    ~Shell() { shutdown(); }
+    Shell(const Shell&) = delete;
+    Shell& operator=(const Shell&) = delete;
+
     void shutdown() {
-        if (vkDeviceWaitIdle(vk_ctx_.device) != VK_SUCCESS) {
+        if (shutdown_done_) {
+            return;
+        }
+        shutdown_done_ = true;
+        if (vk_ctx_.device != VK_NULL_HANDLE &&
+            vkDeviceWaitIdle(vk_ctx_.device) != VK_SUCCESS) {
             // Device lost: no idle guarantee, but we are exiting anyway.
             std::fprintf(stderr, "vk: wait-idle failed at shutdown\n");
         }
-        if (!headless_) {
+        if (imgui_ready_) {
             ImGui_ImplVulkan_Shutdown();
             ImGui_ImplSDL3_Shutdown();
             ImGui::DestroyContext();
+            imgui_ready_ = false;
+        }
+        if (!headless_) {
             presenter_.release();
         }
         vk_renderer_.destroy();
-        director_->release_gpu();
+        if (director_) {
+            director_->release_gpu();
+        }
         if (surface_ != VK_NULL_HANDLE) {
             SDL_Vulkan_DestroySurface(vk_ctx_.instance, surface_, nullptr);
             surface_ = VK_NULL_HANDLE;
@@ -251,7 +271,10 @@ public:
             SDL_DestroyWindow(window_);
             window_ = nullptr;
         }
-        SDL_Quit();
+        if (sdl_ready_) {
+            SDL_Quit();
+            sdl_ready_ = false;
+        }
     }
 
     int run() {
@@ -334,9 +357,12 @@ public:
             ImGui_ImplSDL3_NewFrame();
             ImGui::NewFrame();
             draw_scene_panel(scene_index_, *this);
-            // Refresh here too: a panel control changed while PAUSED (no tick,
-            // no title-dirty) would otherwise read stale forever.
-            refresh_status();
+            // Refresh when a panel/key control dirtied the director or interacted
+            // while paused, without re-evaluating title_text() on every idle frame.
+            if (director_->take_title_dirty() || ImGui::IsAnyItemActive() ||
+                status_text_.empty()) {
+                refresh_status();
+            }
             ImGui::Render();
             ImDrawData* dd = ImGui::GetDrawData();
             const bool presented = presenter_.present(
@@ -353,7 +379,7 @@ public:
     }
 
     // Generic control entry points; scenario-specific ones live behind
-    // director_->hydrogen()/tunnel(), reached by the panel and arcs.
+    // director capability interfaces (hy(), ml(), qd(), ...).
     void toggle_pause() { paused_ = !paused_; }
     void set_real_time() {
         director_->set_real_time();
@@ -385,8 +411,7 @@ public:
     void toggle_flow() { view_.toggle_flow(); }
     double absorbance() const { return view_.absorbance; }
     void set_absorbance(double a) { view_.set_absorbance(a); }
-    // Selftest hook: z-normal slice sheet through the nucleus so lobe signs
-    // read clearly.
+    // Selftest hook: z-normal density slice sheet through z = 0.
     void enable_cross_section_demo() {
         ui_.slice_on = true;
         ui_.slice_axis = 2;
@@ -477,13 +502,15 @@ public:
         return false;
     }
     bool dump_frame_bmp(const char* path) {
-        return ses_shell::dump_scene_bmp(vk_ctx_, vk_renderer_.color_image(),
+        return last_render_ok_ &&
+               ses_shell::dump_scene_bmp(vk_ctx_, vk_renderer_.color_image(),
                                          vk_renderer_.width(),
                                          vk_renderer_.height(), path);
     }
     // Last rendered scene frame, RGBA8, top row first (render arcs).
     bool grab_frame(std::vector<std::uint8_t>* rgba) {
-        return ses_shell::read_scene_rgba(vk_ctx_, vk_renderer_.color_image(),
+        return last_render_ok_ &&
+               ses_shell::read_scene_rgba(vk_ctx_, vk_renderer_.color_image(),
                                           vk_renderer_.width(),
                                           vk_renderer_.height(), rgba);
     }
@@ -499,6 +526,16 @@ public:
     bool project_fault_armed() const { return vk_ctx_.fault.project; }
 
 private:
+    [[noreturn]] void fail_fatal(const char* stage, const char* detail) {
+        std::fprintf(stderr, "%s: %s\n", stage, detail);
+        if (!headless_) {
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, stage, detail,
+                                     window_);
+        }
+        shutdown();
+        std::exit(EXIT_FAILURE);
+    }
+
     // Deferred scene switch: director owns live GPU work, so wait for compute
     // init, idle the device before teardown, then re-run the SAME deferred
     // compute-init path. presented_once_ is already set, so that runs in this
@@ -517,12 +554,13 @@ private:
         if (vkDeviceWaitIdle(vk_ctx_.device) != VK_SUCCESS) {
             // No idle guarantee (device lost): tearing down live resources
             // would be UB.
-            fatal_shell_error("Vulkan device",
-                             "wait-idle failed before scene switch");
+            fail_fatal("Vulkan device",
+                       "wait-idle failed before scene switch");
         }
         director_->release_gpu();
         director_ = make_scene_director(idx);
         scene_index_ = idx;
+        last_render_ok_ = false;
         if (!headless_ || needs_render_) {
             // Grid-shaped resources must match the new scene: full renderer
             // rebuild (destroy() resets its memos -- reinit-safety pinned by
@@ -530,8 +568,8 @@ private:
             vk_renderer_.destroy();
             if (!vk_renderer_.initialize(vk_ctx_, director_->grid(),
                                          ses_vk::render_blobs())) {
-                fatal_shell_error("render resources",
-                                  "renderer re-init after scene switch failed");
+                fail_fatal("render resources",
+                           "renderer re-init after scene switch failed");
             }
         }
         ui_ = app::UiState{};  // sliders must not carry stale field values
@@ -577,8 +615,11 @@ private:
         info.ImageCount = std::max(presenter_.image_count(),
                                    presenter_.min_image_count());
         if (!ImGui_ImplVulkan_Init(&info)) {
-            fatal_shell_error("render resources", "ImGui Vulkan init failed");
+            ImGui_ImplSDL3_Shutdown();
+            ImGui::DestroyContext();
+            fail_fatal("render resources", "ImGui Vulkan init failed");
         }
+        imgui_ready_ = true;
     }
 
     void pump_events() {
@@ -760,6 +801,7 @@ private:
         const std::uint32_t w = static_cast<std::uint32_t>(std::max(1, pw));
         const std::uint32_t h = static_cast<std::uint32_t>(std::max(1, ph));
         if (!vk_renderer_.resize(w, h)) {
+            last_render_ok_ = false;
             return;
         }
 
@@ -860,7 +902,7 @@ private:
             in.mesh = &director_->mesh();
             in.mesh_colors = &director_->colors();
         }
-        vk_renderer_.render(in);
+        last_render_ok_ = vk_renderer_.render(in);
     }
 
     // Context declared FIRST: members destroy in reverse order and all
@@ -888,6 +930,10 @@ private:
     bool needs_render_ = false;  // a render arc (ArcSpec::render): offscreen frames
     bool compute_init_done_ = false;
     bool presented_once_ = false;     // gates the deferred compute init
+    bool sdl_ready_ = false;
+    bool imgui_ready_ = false;
+    bool shutdown_done_ = false;
+    bool last_render_ok_ = false;
     bool exit_requested_ = false;
     int exit_code_ = 0;
     std::uint64_t last_tick_ = 0;
@@ -1109,8 +1155,17 @@ int main(int argc, char* argv[]) {
         std::fprintf(stderr, "%s", help.str().c_str());
         // Release builds run in the GUI subsystem (stderr detached), so a flag
         // typo must not exit SILENTLY.
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "arguments", e.what(),
-                                 nullptr);
+        for (int i = 1; i < argc; ++i) {
+            const std::string_view av{argv[i]};
+            if (av.starts_with("--selftest-") ||
+                av.starts_with("--dump-frame")) {
+                g_headless_mode = true;
+            }
+        }
+        if (!g_headless_mode) {
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "arguments",
+                                     e.what(), nullptr);
+        }
         return 2;
     }
     if (vm.count("help") > 0) {

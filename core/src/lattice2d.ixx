@@ -355,13 +355,13 @@ enum class Chirality { Right, Left };  // Rung lives in ses.field (re-exported)
 // 2D isotropic-HO circular ladder at B=0: a_R = (a_x - i a_y)/sqrt(2)
 // (dagger adds omega to <H>, +1 to <L_z>). UNNORMALIZED; callers renormalize.
 // CONTRACT: tests/ho2d_test.cpp.
-// Fock-Darwin spectrum of a lattice-gauge state: rotate to symmetric gauge,
-// project onto the circular HO basis at Omega, ladder the energies. Returns
-// (E, |c|^2) up to e_max, largest-E last.
-// CONTRACT: tests/ho_spectrum_test.cpp (delta lines + <H> reconstruction).
 inline Field3D ho2d_ladder(const Field3D& psi, double omega, Rung rung,
                            Chirality chi = Chirality::Right);
 
+// Fock-Darwin spectrum of a lattice-gauge state: rotate to symmetric gauge,
+// project onto the circular HO basis at Omega, and enumerate (nr, nl) rungs
+// (capped at 512 per ladder) with energy E <= e_max, returning (E, |c|^2).
+// CONTRACT: tests/ho_spectrum_test.cpp (delta lines + <H> reconstruction).
 inline std::vector<std::pair<double, double>> fock_darwin_spectrum(
     const Field3D& psi, double omega0, double b, double e_max) {
     if (!std::isfinite(omega0) || !std::isfinite(b) || !(e_max >= 0.0)) {

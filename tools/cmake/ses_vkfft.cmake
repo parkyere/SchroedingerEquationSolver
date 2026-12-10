@@ -2,12 +2,14 @@
 # vcpkg buries the C header under glslang/Include -> PATH_SUFFIXES below.
 # FOOTGUN: never add the vulkan-1 import lib -- thunks collide with volk PFN
 # globals -> volkInitialize crash.
-# SES_HAVE_VKFFT gates Engine members -- apply to lib AND every TU (single-BMI
-# rule: divergent defines bake divergent engines).
+# SES_HAVE_VKFFT gates Engine's VkFFT code paths -- enable PRIVATE on ses_solver
+# and sesolver_vkcheck (which instantiate Engine's VkFFT methods directly).
 find_package(glslang CONFIG QUIET)
 find_path(SES_GLSLANG_C_INCLUDE_DIR glslang_c_interface.h
           PATH_SUFFIXES glslang/Include)
-if(TARGET glslang::glslang AND SES_GLSLANG_C_INCLUDE_DIR)
+find_path(SES_VKFFT_INCLUDE_DIR vkFFT.h
+          PATH_SUFFIXES VkFFT)
+if(TARGET glslang::glslang AND SES_GLSLANG_C_INCLUDE_DIR AND SES_VKFFT_INCLUDE_DIR)
     set(SES_VKFFT_AVAILABLE ON)
     message(STATUS "VkFFT enabled (engine step-body 3D transforms).")
 else()
