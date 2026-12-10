@@ -308,4 +308,28 @@ TEST(BenzeneLcao, RankDeficientPlanarPiGridThrowsInvalidArgument) {
                  std::invalid_argument);
 }
 
+TEST(BenzeneLcao, ShortCarbonSpanThrowsAndCustomBasisProfilesDoNotCollideWithCache) {
+    const Grid3D g = make_grid(6.4, 32);
+    const std::vector<Vec3d> short_c = {{kRingR, 0.0, 0.0}, {-kRingR, 0.0, 0.0}};
+    EXPECT_THROW(ses::benzene_lcao_terms(g, short_c, kZC, 0),
+                 std::invalid_argument);
+
+    const std::vector<Vec3d> carbons = snapped_hexagon(g, kRingR);
+    const auto p_std = ses::lcao_detail::make_carbon_profiles(kZC, g.x.spacing());
+    auto p_alt = p_std;
+    for (double& u : p_alt.by_shell[static_cast<std::size_t>(ses::AtomicShell::P2)].u) {
+        u *= 0.25;
+    }
+    const ses::MirrorSector pi_sec{1, 1, -1};
+    const auto terms_std = ses::lcao_detail::solve_sector_roots_terms(
+        g, carbons, kZC, p_std, pi_sec, 0);
+    const auto terms_alt = ses::lcao_detail::solve_sector_roots_terms(
+        g, carbons, kZC, p_alt, pi_sec, 0);
+    ASSERT_FALSE(terms_std.empty());
+    ASSERT_FALSE(terms_alt.empty());
+    ASSERT_EQ(terms_std[0].size(), terms_alt[0].size());
+    EXPECT_GT(std::abs(terms_alt[0][0].weight - terms_std[0][0].weight),
+              0.5 * std::abs(terms_std[0][0].weight));
+}
+
 }  // namespace

@@ -101,4 +101,23 @@ TEST(TiltedSplitOperator1D, BlochOscillationReturnsInsteadOfRunningAway) {
     EXPECT_LT(std::abs(mean_x() - x0), 1.5);
 }
 
+TEST(LatticeBands, PeriodicAcrossMultipleBrillouinZones) {
+    const double kl = 1.0;
+    const double g2 = 2.0 * kl;
+    const double v0 = 1.2;
+    for (const double q0 : {-0.75, 0.0, 0.4, 1.0}) {
+        const std::vector<double> ref = ses::lattice_bands(v0, kl, q0, 3);
+        ASSERT_EQ(ref.size(), 3u);
+        for (const int p : {-20, -3, -1, 1, 4, 25}) {
+            const std::vector<double> shifted =
+                ses::lattice_bands(v0, kl, q0 + p * g2, 3);
+            ASSERT_EQ(shifted.size(), 3u);
+            for (std::size_t b = 0; b < 3; ++b) {
+                EXPECT_NEAR(shifted[b], ref[b], 1e-11)
+                    << "q0=" << q0 << " p=" << p << " band=" << b;
+            }
+        }
+    }
+}
+
 }  // namespace

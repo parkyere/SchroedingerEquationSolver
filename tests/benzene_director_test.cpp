@@ -549,6 +549,12 @@ TEST(BenzeneDirector, GpuRelaxationPacingIsDecoupledFromUnitRealTimeScale) {
     d.tick();
     d.run_frame();
     EXPECT_NEAR(d.sim_time() - t1, d.sim_dt(), 1e-12);
+    // Once live_lz has transitioned to fail-closed NaN, subsequent non-title
+    // real-time frames must not re-dirty the window title every frame.
+    (void)d.take_title_dirty();
+    d.tick();
+    d.run_frame();
+    EXPECT_FALSE(d.take_title_dirty());
 
     d.release_gpu();
 }

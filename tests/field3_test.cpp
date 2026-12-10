@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <numbers>
 import ses.grid;
 import ses.field;
@@ -68,6 +69,23 @@ TEST(Field3D, NormalizeMakesUnitNorm) {
     }
     normalize(f);
     EXPECT_NEAR(norm_sq(f), 1.0, 1e-12);
+}
+
+TEST(Field3D, NormalizeLargeFiniteFieldPreservesUnitNormAndGuardsNaN) {
+    Field3D f{kSmall};
+    for (int i = 0; i < f.size(); ++i) {
+        f.data()[static_cast<std::size_t>(i)] =
+            std::complex<double>{1.0e200 * (i + 1), -0.5e200 * i};
+    }
+    normalize(f);
+    EXPECT_NEAR(norm_sq(f), 1.0, 1e-12);
+
+    Field3D bad{kSmall};
+    bad.data()[0] = std::complex<double>{2.0, 0.0};
+    bad.data()[1] =
+        std::complex<double>{std::numeric_limits<double>::quiet_NaN(), 0.0};
+    normalize(bad);
+    EXPECT_EQ(bad.data()[0].real(), 2.0);
 }
 
 }  // namespace

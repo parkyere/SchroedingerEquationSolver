@@ -42,4 +42,24 @@ TEST(Qdot2DDirector, SpectrumOutsideTheStripReadsZero) {
     }
 }
 
+TEST(Qdot2DDirector, RelaxationPacingIsDecoupledFromRealTimeScaleAndCancelsGrab) {
+    ses_shell::Qdot2DDirector d1;
+    ses_shell::Qdot2DDirector d16;
+    ASSERT_TRUE(d1.qdot()->relaxing());
+    ASSERT_TRUE(d16.qdot()->relaxing());
+    d1.set_time_scale(1);
+    d16.set_time_scale(16);
+    d1.tick();
+    d1.run_frame();
+    d16.tick();
+    d16.run_frame();
+    EXPECT_DOUBLE_EQ(d1.qdot()->energy_meas(), d16.qdot()->energy_meas());
+
+    d1.qdot()->begin_grab(0.0, 3.0);
+    ASSERT_TRUE(d1.qdot()->grabbing());
+    d1.qdot()->relax_ground();
+    EXPECT_FALSE(d1.qdot()->grabbing());
+    EXPECT_TRUE(d1.qdot()->relaxing());
+}
+
 }  // namespace

@@ -23,4 +23,18 @@ TEST(Corral2DDirector, FermiWaveIsQuasiStationary) {
     EXPECT_GT(api->confinement(), 0.8 * conf0);
 }
 
+TEST(Corral2DDirector, RelaxationPacingIsDecoupledFromRealTimeScale) {
+    ses_shell::Corral2DDirector d1;
+    ses_shell::Corral2DDirector d16;
+    ASSERT_TRUE(d1.corral()->relaxing());
+    ASSERT_TRUE(d16.corral()->relaxing());
+    d1.set_time_scale(1);
+    d16.set_time_scale(16);
+    d1.tick();
+    d1.run_frame();
+    d16.tick();
+    d16.run_frame();
+    EXPECT_DOUBLE_EQ(d1.corral()->confinement(), d16.corral()->confinement());
+}
+
 }  // namespace

@@ -6,6 +6,7 @@
 
 import ses.scenario.tunneling1d_director;
 import ses.scenario.doubleslit2d_director;
+import ses.scenario.hydrogen_director;
 
 namespace {
 
@@ -43,6 +44,20 @@ TEST(TickPacing, CatchUpTicksDropInsteadOfBundling) {
     EXPECT_EQ(ses_shell::pending_after_tick(16, 16), 16);
     EXPECT_EQ(ses_shell::pending_after_tick(3, 8), 8);
     EXPECT_EQ(ses_shell::pending_after_tick(0, 1), 1);
+}
+
+TEST(HydrogenResetAndRotate, ResetClearsStaticElectricFieldAndPausedRotateStagesDisplay) {
+    ses_shell::HydrogenDirector d;
+    ses_shell::HydrogenApi* h = d.hydrogen();
+    ASSERT_NE(h, nullptr);
+    h->set_efield_e0(0.04);
+    ASSERT_DOUBLE_EQ(h->efield_e0(), 0.04);
+    d.reset_simulation();
+    EXPECT_DOUBLE_EQ(h->efield_e0(), 0.0);
+
+    (void)d.take_volume_dirty();
+    h->rotate_state(0, 0.5);
+    EXPECT_TRUE(d.take_volume_dirty());
 }
 
 }  // namespace

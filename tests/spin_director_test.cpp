@@ -169,4 +169,20 @@ TEST(SpinDirector, HahnEchoRefocusesForAnyFieldDirection) {
     }
 }
 
+TEST(SpinDirector, SpinEchoDisarmsRfAndPausedFramesPreserveStaticDisplay) {
+    ses_shell::SpinDirector d;
+    ses_shell::SpinApi* s = d.spin();
+    ASSERT_NE(s, nullptr);
+    s->toggle_rf();
+    ASSERT_TRUE(s->rf_on());
+    s->spin_echo();
+    EXPECT_FALSE(s->rf_on());
+
+    d.run_frame();
+    (void)d.take_volume_written();
+    // Paused frame (no tick): static Bloch display must not invalidate accumulation.
+    d.run_frame();
+    EXPECT_FALSE(d.take_volume_written());
+}
+
 }  // namespace

@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <limits>
 #include <numbers>
 import ses.grid;
 import ses.field;
@@ -74,6 +75,21 @@ TEST(Field1D, NormalizeZeroFieldStaysZeroNoNaN) {
         EXPECT_EQ(f[i].real(), 0.0);
         EXPECT_EQ(f[i].imag(), 0.0);
     }
+}
+
+TEST(Field1D, NormalizeLargeFiniteFieldPreservesUnitNormAndGuardsNaN) {
+    Field1D f{Grid1D{-4.0, 4.0, 32}};
+    for (int i = 0; i < f.size(); ++i) {
+        f[i] = std::complex<double>{1.0e200 * (i + 1), -1.0e200 * i};
+    }
+    normalize(f);
+    EXPECT_NEAR(norm_sq(f), 1.0, 1e-12);
+
+    Field1D bad{Grid1D{-4.0, 4.0, 8}};
+    bad[0] = std::complex<double>{1.0, 0.0};
+    bad[1] = std::complex<double>{std::numeric_limits<double>::quiet_NaN(), 0.0};
+    normalize(bad);
+    EXPECT_EQ(bad[0].real(), 1.0);
 }
 
 }  // namespace

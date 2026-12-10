@@ -36,4 +36,19 @@ TEST(H2PlusDirector, TheTitleNamesAnOrbitalOnlyWhileOneIsShown) {
     EXPECT_FALSE(names_an_orbital()) << d.title_text();
 }
 
+TEST(H2PlusDirector, ShownAndPreparedQueriesTrackPreparedOrbital) {
+    ses_shell::H2PlusDirector d;
+    ses_shell::MoleculeApi* ml = d.molecule();
+    ASSERT_NE(ml, nullptr);
+    ASSERT_GT(ml->state_count(), 2);
+    EXPECT_EQ(ml->shown(), -1);
+
+    ml->prepare(2);
+    EXPECT_EQ(ml->shown(), 2);
+    EXPECT_TRUE(ml->prepared(2));
+
+    d.measure_now();
+    EXPECT_EQ(ml->shown(), -1);
+}
+
 }  // namespace

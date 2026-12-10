@@ -58,4 +58,22 @@ TEST(Harmonic1DDirector, SpectrumOutsideTheStripReadsZero) {
     }
 }
 
+TEST(Harmonic1DDirector, ResetClearsPhotonLossJumpCount) {
+    ses_shell::Harmonic1DDirector d;
+    ses_shell::Ladder1dApi* ld = d.ladder1d();
+    ASSERT_NE(ld, nullptr);
+    ld->cat();
+    ld->toggle_loss();
+    d.set_time_scale(16);
+    int guards = 0;
+    while (ld->jump_count() == 0 && guards < 500) {
+        d.tick();
+        d.run_frame();
+        ++guards;
+    }
+    ASSERT_GT(ld->jump_count(), 0);
+    d.reset_simulation();
+    EXPECT_EQ(ld->jump_count(), 0);
+}
+
 }  // namespace
