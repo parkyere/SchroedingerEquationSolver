@@ -98,15 +98,50 @@ inline DipoleMatrixElement helicity_vector(const Vec3d& n, int lambda) noexcept 
                                {th.z * s2, l * ph.z * s2}};
 }
 
+namespace emission_detail {
+
+inline double dipole_max_abs(
+    const std::vector<DipoleMatrixElement>& dipoles) noexcept {
+    double m = 0.0;
+    for (const DipoleMatrixElement& d : dipoles) {
+        m = std::max({m, std::abs(d.x.real()), std::abs(d.x.imag()),
+                      std::abs(d.y.real()), std::abs(d.y.imag()),
+                      std::abs(d.z.real()), std::abs(d.z.imag())});
+    }
+    return m;
+}
+
+inline DipoleMatrixElement ldexp_dipole(const DipoleMatrixElement& d,
+                                        int shift) noexcept {
+    if (shift == 0) {
+        return d;
+    }
+    return DipoleMatrixElement{
+        {std::ldexp(d.x.real(), shift), std::ldexp(d.x.imag(), shift)},
+        {std::ldexp(d.y.real(), shift), std::ldexp(d.y.imag(), shift)},
+        {std::ldexp(d.z.real(), shift), std::ldexp(d.z.imag(), shift)}};
+}
+
+}  // namespace emission_detail
+
 // c_m ~ conj(e_lambda(n)) . D_m, normalized; all-zero dipoles stay all-zero.
 inline std::vector<std::complex<double>> conditioned_amplitudes(
     const std::vector<DipoleMatrixElement>& dipoles, const Vec3d& n,
     int lambda) {
-    const DipoleMatrixElement e = helicity_vector(n, lambda);
     std::vector<std::complex<double>> c(dipoles.size());
+    const double max_abs = emission_detail::dipole_max_abs(dipoles);
+    if (!(max_abs > 0.0) || !std::isfinite(max_abs)) {
+        return c;
+    }
+    int exp_shift = 0;
+    if (max_abs < 1.0e-100 || max_abs > 1.0e100) {
+        std::frexp(max_abs, &exp_shift);
+    }
+    const DipoleMatrixElement e = helicity_vector(n, lambda);
     double n2 = 0.0;
     for (std::size_t m = 0; m < dipoles.size(); ++m) {
-        const DipoleMatrixElement& d = dipoles[m];
+        const DipoleMatrixElement d =
+            emission_detail::ldexp_dipole(dipoles[m], -exp_shift);
         c[m] = std::conj(e.x) * d.x + std::conj(e.y) * d.y +
                std::conj(e.z) * d.z;
         n2 += std::norm(c[m]);
@@ -302,11 +337,21 @@ inline IntervalResult collective_decay_interval(
 template <class U01>
 inline PhotonRecord sample_photon_emission(
     const std::vector<DipoleMatrixElement>& dipoles, U01&& u01) {
+    const double max_abs = emission_detail::dipole_max_abs(dipoles);
+    if (!(max_abs > 0.0) || !std::isfinite(max_abs)) {
+        return PhotonRecord{Vec3d{0.0, 0.0, 1.0}, +1};  // forbidden guard
+    }
+    int exp_shift = 0;
+    if (max_abs < 1.0e-100 || max_abs > 1.0e100) {
+        std::frexp(max_abs, &exp_shift);
+    }
     double bound = 0.0;
-    for (const DipoleMatrixElement& d : dipoles) {
+    for (const DipoleMatrixElement& raw : dipoles) {
+        const DipoleMatrixElement d =
+            emission_detail::ldexp_dipole(raw, -exp_shift);
         bound += std::norm(d.x) + std::norm(d.y) + std::norm(d.z);
     }
-    if (bound <= 0.0) {
+    if (!(bound > 0.0)) {
         return PhotonRecord{Vec3d{0.0, 0.0, 1.0}, +1};  // forbidden guard
     }
     constexpr double kPi = std::numbers::pi;
@@ -319,7 +364,9 @@ inline PhotonRecord sample_photon_emission(
         for (int i = 0; i < 2; ++i) {
             const DipoleMatrixElement e = helicity_vector(n, i == 0 ? +1 : -1);
             double s = 0.0;
-            for (const DipoleMatrixElement& d : dipoles) {
+            for (const DipoleMatrixElement& raw : dipoles) {
+                const DipoleMatrixElement d =
+                    emission_detail::ldexp_dipole(raw, -exp_shift);
                 s += std::norm(std::conj(e.x) * d.x + std::conj(e.y) * d.y +
                                std::conj(e.z) * d.z);
             }

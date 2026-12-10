@@ -549,8 +549,7 @@ public:
             return std::nullopt;
         }
         BornParams bp{};
-        bp.u = std::min(static_cast<float>(std::clamp(u, 0.0, 1.0)),
-                        std::nextafter(1.0f, 0.0f));
+        bp.u = static_cast<float>(u);
         write_ubo(*ctx_, sample_ubo_, &bp, sizeof(bp));
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {

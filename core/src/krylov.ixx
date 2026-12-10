@@ -37,6 +37,18 @@ inline SymEigen jacobi_eigen(std::vector<double> a, int n) {
     for (int i = 0; i < n; ++i) {
         at(v, i, i) = 1.0;
     }
+    double max_abs = 0.0;
+    for (double x : a) {
+        max_abs = std::max(max_abs, std::abs(x));
+    }
+    int scale_exp = 0;
+    if (std::isfinite(max_abs) && max_abs > 0.0 &&
+        (max_abs < 1.0e-100 || max_abs > 1.0e100)) {
+        std::frexp(max_abs, &scale_exp);
+        for (double& x : a) {
+            x = std::ldexp(x, -scale_exp);
+        }
+    }
     constexpr int kMaxSweeps = 64;
     constexpr double kOffDiagonalFloor = 1e-30;  // off^2 / diag^2: done
     for (int sweep = 0; sweep < kMaxSweeps; ++sweep) {
@@ -48,7 +60,8 @@ inline SymEigen jacobi_eigen(std::vector<double> a, int n) {
                 off += at(a, i, j) * at(a, i, j);
             }
         }
-        if (off <= kOffDiagonalFloor * diag || off == 0.0) {
+        if (!std::isfinite(off) || !std::isfinite(diag) || off == 0.0 ||
+            off <= kOffDiagonalFloor * diag) {
             break;
         }
         for (int p = 0; p < n; ++p) {
@@ -97,7 +110,9 @@ inline SymEigen jacobi_eigen(std::vector<double> a, int n) {
     out.vectors.resize(static_cast<std::size_t>(n * n));
     for (int k = 0; k < n; ++k) {
         const int src = order[static_cast<std::size_t>(k)];
-        out.values[static_cast<std::size_t>(k)] = at(a, src, src);
+        const double ev = at(a, src, src);
+        out.values[static_cast<std::size_t>(k)] =
+            scale_exp != 0 ? std::ldexp(ev, scale_exp) : ev;
         for (int i = 0; i < n; ++i) {
             out.vectors[static_cast<std::size_t>(i * n + k)] = at(v, i, src);
         }
@@ -170,7 +185,7 @@ public:
             }
         }
         // U is positive: a theta <= 0 came from unusable input.
-        if (r.theta > 0.0) {
+        if (std::isfinite(r.theta) && r.theta > 0.0 && std::isfinite(beta_)) {
             r.residual =
                 std::abs(beta_ * r.y[static_cast<std::size_t>(n_ - 1)]) / r.theta;
         }
@@ -460,12 +475,17 @@ private:
         for (double& v : coeff_) {
             v *= scale;
         }
+        const double beta = scale * remainder_;
+        const bool finite_col =
+            std::isfinite(scale) && std::isfinite(beta) &&
+            std::all_of(coeff_.begin(), coeff_.end(),
+                        [](double v) { return std::isfinite(v); });
         // <q|U|q> > 0 for U = e^{-H tau}: anything else is a broken report.
-        if (!(std::isfinite(scale) && coeff_.back() > 0.0)) {
+        if (!(finite_col && coeff_.back() > 0.0)) {
             fail();
             return;
         }
-        ritz_.record(coeff_, scale * remainder_);
+        ritz_.record(coeff_, beta);
         pair_ = ritz_.top();
         const bool last = ritz_.full() || remainder_ < kBreakdown;
         if (last || converged()) {

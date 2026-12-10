@@ -95,15 +95,17 @@ inline double eig_from_top(const std::vector<double>& d,
 }
 
 // Eigenvector for e by shifted inverse iteration (Thomas solves of the
-// near-singular T - e).
+// near-singular T - e). Keeps the baseline 3-iteration uniform-seed solve
+// verbatim whenever parity holds (preserving baked-atlas sign/bit identity),
+// and falls back to a parity-projected solve only when quasi-degeneracy mixes
+// reflection sectors (stretched-bond H2+ doublets).
 inline std::vector<double> eigvec(const std::vector<double>& d,
-                                  const std::vector<double>& b, double e) {
+                                  const std::vector<double>& b, double e,
+                                  int parity_sign = 0) {
     const std::size_t n = d.size();
-    std::vector<double> x(n, 1.0);
     const double sigma = e + 1e-8 * (1.0 + std::abs(e));
     std::vector<double> c(n), rhs(n);
-    for (int iter = 0; iter < 3; ++iter) {
-        // Thomas solve (T - sigma) y = x.
+    const auto thomas_step = [&](std::vector<double>& x) {
         double piv = d[0] - sigma;
         if (std::abs(piv) < 1e-300) {
             piv = 1e-300;
@@ -122,11 +124,62 @@ inline std::vector<double> eigvec(const std::vector<double>& d,
         for (std::size_t i = n - 1; i-- > 0;) {
             x[i] = rhs[i] - c[i] * x[i + 1];
         }
+    };
+    const auto normalize_vec = [](std::vector<double>& x) {
         double s = 0.0;
         for (double v : x) {
             s += v * v;
         }
         const double inv = 1.0 / std::sqrt(s);
+        for (double& v : x) {
+            v *= inv;
+        }
+    };
+
+    std::vector<double> x(n, 1.0);
+    for (int iter = 0; iter < 3; ++iter) {
+        thomas_step(x);
+        normalize_vec(x);
+    }
+    if (parity_sign == 0) {
+        return x;
+    }
+
+    const double p = parity_sign > 0 ? 1.0 : -1.0;
+    double peak = 0.0;
+    double asym_err = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        peak = std::max(peak, std::abs(x[i]));
+        asym_err = std::max(asym_err, std::abs(x[i] - p * x[n - 1 - i]));
+    }
+    if (peak > 0.0 && asym_err <= 1e-6 * peak) {
+        return x;
+    }
+
+    const auto enforce_parity = [&]() {
+        for (std::size_t i = 0; i < n / 2; ++i) {
+            const double avg = 0.5 * (x[i] + p * x[n - 1 - i]);
+            x[i] = avg;
+            x[n - 1 - i] = p * avg;
+        }
+        if ((n & 1u) != 0u && parity_sign < 0) {
+            x[n / 2] = 0.0;
+        }
+    };
+    const double nd = static_cast<double>(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const double ramp = (2.0 * static_cast<double>(i) + 1.0 - nd) / nd;
+        x[i] = parity_sign > 0 ? 1.0 : ramp;
+    }
+    enforce_parity();
+    for (int iter = 0; iter < 4; ++iter) {
+        thomas_step(x);
+        enforce_parity();
+        double s = 0.0;
+        for (double v : x) {
+            s += v * v;
+        }
+        const double inv = s > 0.0 ? 1.0 / std::sqrt(s) : 0.0;
         for (double& v : x) {
             v *= inv;
         }
@@ -314,7 +367,7 @@ inline H2plusOrbital h2plus_orbital(double R, int m, int n_eta, int n_xi) {
     const double A = angular_A(p2, m, n_eta);
     std::vector<double> ad, ab;
     angular_operator(p2, m, o.eta, ad, ab);
-    o.M = eigvec(ad, ab, A);
+    o.M = eigvec(ad, ab, A, (n_eta % 2 == 0) ? +1 : -1);
     radial_p2(A, m, R, n_xi, xi_max, &o.xi, &o.lambda);
 
     // Sign: make the peak positive for reproducible display.

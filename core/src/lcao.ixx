@@ -7,6 +7,7 @@ module;
 #include <cstddef>
 #include <numbers>
 #include <span>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 export module ses.lcao;
@@ -338,10 +339,16 @@ inline std::vector<SalcBasisFn> build_sector_salcs(
 }
 
 // Solve generalized symmetric eigenproblem H c = E S c via Loewdin canonical
-// orthogonalization; returns column `root` of the eigenvectors c.
-inline std::vector<double> solve_generalized_ritz(const std::vector<double>& h,
-                                                  const std::vector<double>& s,
-                                                  int m, int root) {
+// orthogonalization ONCE for roots 0..max_root.
+inline std::vector<std::vector<double>> solve_generalized_ritz_roots(
+    const std::vector<double>& h, const std::vector<double>& s, int m,
+    int max_root) {
+    std::vector<std::vector<double>> cols(
+        static_cast<std::size_t>(std::max(0, max_root + 1)),
+        std::vector<double>(static_cast<std::size_t>(std::max(0, m)), 0.0));
+    if (m <= 0 || max_root < 0) {
+        return cols;
+    }
     const SymEigen se = jacobi_eigen(s, m);
     const double s_max = std::max(se.values.back(), 1e-30);
     const double floor = 1e-8 * s_max;
@@ -353,7 +360,10 @@ inline std::vector<double> solve_generalized_ritz(const std::vector<double>& h,
         }
     }
     const int rdim = static_cast<int>(kept.size());
-    assert(rdim > root);
+    if (rdim <= max_root) {
+        throw std::invalid_argument(
+            "solve_generalized_ritz_roots: rank-deficient LCAO overlap matrix");
+    }
 
     // X (m x rdim): X_{i, p} = U_{i, kept[p]} / sqrt(lambda_{kept[p]}).
     std::vector<double> x(static_cast<std::size_t>(m * rdim), 0.0);
@@ -384,15 +394,18 @@ inline std::vector<double> solve_generalized_ritz(const std::vector<double>& h,
     }
 
     const SymEigen he = jacobi_eigen(std::move(ht), rdim);
-    std::vector<double> c(static_cast<std::size_t>(m), 0.0);
-    for (int i = 0; i < m; ++i) {
-        double acc = 0.0;
-        for (int p = 0; p < rdim; ++p) {
-            acc += x[static_cast<std::size_t>(i * rdim + p)] * he.vec(p, root);
+    for (int root = 0; root <= max_root; ++root) {
+        std::vector<double>& c = cols[static_cast<std::size_t>(root)];
+        for (int i = 0; i < m; ++i) {
+            double acc = 0.0;
+            for (int p = 0; p < rdim; ++p) {
+                acc += x[static_cast<std::size_t>(i * rdim + p)] *
+                       he.vec(p, root);
+            }
+            c[static_cast<std::size_t>(i)] = acc;
         }
-        c[static_cast<std::size_t>(i)] = acc;
     }
-    return c;
+    return cols;
 }
 
 inline bool is_origin_symmetric_even(const Grid3D& g) noexcept {
@@ -409,12 +422,29 @@ struct HalfSample {
 };
 
 inline std::vector<HalfSample> exact_half_axis(const Grid1D& ax, int sign) {
+    if (ax.n <= 0) {
+        return {};
+    }
+    if (std::abs(ax.xmin + ax.xmax) > 1e-12) {
+        std::vector<HalfSample> full;
+        full.reserve(static_cast<std::size_t>(ax.n));
+        for (int i = 0; i < ax.n; ++i) {
+            full.push_back({i, 1.0});
+        }
+        return full;
+    }
+    if (ax.n == 1) {
+        return sign == 1 ? std::vector<HalfSample>{{0, 1.0}}
+                         : std::vector<HalfSample>{};
+    }
     const int mid = ax.n / 2;
     std::vector<HalfSample> out;
     out.reserve(static_cast<std::size_t>(mid + 2));
     if (sign == 1) {
         out.push_back({0, 1.0});
-        out.push_back({mid, 1.0});
+        if (ax.n % 2 == 0) {
+            out.push_back({mid, 1.0});
+        }
     }
     for (int i = mid + 1; i < ax.n; ++i) {
         out.push_back({i, 2.0});
@@ -570,11 +600,13 @@ inline std::vector<std::vector<AtomicTerm>> solve_sector_roots_terms(
         }
     }
 
+    const std::vector<std::vector<double>> all_coeffs =
+        solve_generalized_ritz_roots(h_mat, s_mat, m, max_root);
     std::vector<std::vector<AtomicTerm>> roots(
         static_cast<std::size_t>(max_root + 1));
     for (int r = 0; r <= max_root; ++r) {
-        const std::vector<double> coeff =
-            solve_generalized_ritz(h_mat, s_mat, m, r);
+        const std::vector<double>& coeff =
+            all_coeffs[static_cast<std::size_t>(r)];
         std::vector<AtomicTerm>& terms = roots[static_cast<std::size_t>(r)];
         for (int a = 0; a < m; ++a) {
             const double ca = coeff[static_cast<std::size_t>(a)];

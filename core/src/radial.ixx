@@ -164,15 +164,70 @@ inline RadialState radial_eigenstate(const RadialGrid& g, const RadialHamiltonia
     s.energy = bisect_kth_eigenvalue(
         lo, hi, k, 1e-13, [&](double mid) { return sturm_count_below(ham, mid); });
 
+    const std::size_t n = ham.diag.size();
+    bool symmetric = n >= 2;
+    for (std::size_t i = 0; symmetric && i < n / 2; ++i) {
+        const double a = ham.diag[i];
+        const double b = ham.diag[n - 1 - i];
+        if (std::abs(a - b) > 1e-12 * (1.0 + std::abs(a) + std::abs(b))) {
+            symmetric = false;
+        }
+    }
     const double sigma = s.energy + 1e-9 * (1.0 + std::abs(s.energy));
-    s.u.assign(ham.diag.size(), 1.0);
+    if (!symmetric) {
+        s.u.assign(n, 1.0);
+        radial_detail::normalize_u(s.u, g.h());
+        for (int it = 0; it < 4; ++it) {
+            radial_detail::shifted_thomas_solve(ham, sigma, s.u);
+            radial_detail::normalize_u(s.u, g.h());
+        }
+        // Sign convention: positive near the origin.
+        if (s.u[0] < 0.0) {
+            for (double& x : s.u) {
+                x = -x;
+            }
+        }
+        return s;
+    }
+
+    const double par = (k % 2 == 0) ? 1.0 : -1.0;
+    const auto enforce_parity = [&](std::vector<double>& u) {
+        for (std::size_t i = 0; i < n / 2; ++i) {
+            const double avg = 0.5 * (u[i] + par * u[n - 1 - i]);
+            u[i] = avg;
+            u[n - 1 - i] = par * avg;
+        }
+        if ((n & 1u) != 0u && par < 0.0) {
+            u[n / 2] = 0.0;
+        }
+    };
+    s.u.resize(n);
+    const double nd = static_cast<double>(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const double ramp = (2.0 * static_cast<double>(i) + 1.0 - nd) / nd;
+        s.u[i] = par > 0.0 ? 1.0 : ramp;
+    }
+    enforce_parity(s.u);
     radial_detail::normalize_u(s.u, g.h());
     for (int it = 0; it < 4; ++it) {
         radial_detail::shifted_thomas_solve(ham, sigma, s.u);
+        enforce_parity(s.u);
         radial_detail::normalize_u(s.u, g.h());
     }
-    // Sign convention: positive near the origin.
-    if (s.u[0] < 0.0) {
+    // Sign convention: positive on the leading inner lobe (immune to outer-wall
+    // underflow in wide 1D boxes where u[0] ~ 0).
+    double mx = 0.0;
+    for (double x : s.u) {
+        mx = std::max(mx, std::abs(x));
+    }
+    double lead = s.u[0];
+    for (double x : s.u) {
+        if (std::abs(x) > 1e-6 * mx) {
+            lead = x;
+            break;
+        }
+    }
+    if (lead < 0.0) {
         for (double& x : s.u) {
             x = -x;
         }

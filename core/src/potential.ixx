@@ -328,7 +328,7 @@ inline std::vector<double> absorbing_mask(const Grid1D& g, double width) {
     return m;
 }
 
-// Quadratic CAP frame on the x/y box edges (k = 0 plane; 2D scenes, nz = 1):
+// Quadratic CAP frame on the x/y box edges (replicated across all z slices):
 // w = w0 (1 - d/width)^2 inside the ramp, mask = exp(-w dt) per step.
 // Quadratic, not cos^2: cos^2 is too stiff for slow packets (~30% reflection
 // at k0 = 1).

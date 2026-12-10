@@ -30,6 +30,9 @@ namespace lattice2d_detail {
 // Uniform-axis cell bracket: largest i with coord(i) <= v < coord(i+1), -1 if
 // none. Index arithmetic; the +-1 sweep absorbs coord()/spacing() round-off.
 inline int bracket_cell(const Grid1D& ax, double v) noexcept {
+    if (!std::isfinite(v) || ax.n < 2) {
+        return -1;
+    }
     const double t = std::floor((v - ax.coord(0)) / ax.spacing());
     const int guess =
         static_cast<int>(std::clamp(t, -1.0, static_cast<double>(ax.n)));
@@ -289,7 +292,7 @@ double PeierlsLattice2D::energy(const Field3D& psi) const {
             }
         }
     }
-    return e / den;
+    return den > 0.0 ? e / den : 0.0;
 }
 
 namespace lattice2d_detail {
@@ -329,6 +332,9 @@ inline Field3D stencil2d(const Field3D& psi, Core&& core) {
 // 1/sqrt(B) << box, as the scene guarantees). UNNORMALIZED; callers renormalize.
 // CONTRACT: tests/lattice2d_test.cpp LandauLadderClimbsOneCyclotronQuantum.
 inline Field3D landau_ladder(const Field3D& psi, double b, Rung rung) {
+    if (!(b > 0.0)) {
+        return Field3D{psi.grid()};
+    }
     const bool up = rung == Rung::Raise;
     const double s = 1.0 / std::sqrt(2.0 * b);
     const std::complex<double> kI{0.0, 1.0};
@@ -358,10 +364,16 @@ inline Field3D ho2d_ladder(const Field3D& psi, double omega, Rung rung,
 
 inline std::vector<std::pair<double, double>> fock_darwin_spectrum(
     const Field3D& psi, double omega0, double b, double e_max) {
+    if (!std::isfinite(omega0) || !std::isfinite(b) || !(e_max >= 0.0)) {
+        return {};
+    }
     const Grid3D& g = psi.grid();
     const double om = std::sqrt(omega0 * omega0 + 0.25 * b * b);
     const double w_r = om - 0.5 * b;  // right = CCW cyclotron (slow)
     const double w_l = om + 0.5 * b;
+    if (!(w_r > 0.0) || !(w_l > 0.0)) {
+        return {};
+    }
     // Rotate the lattice-gauge state into the symmetric gauge: chi = -B x y/2.
     Field3D rot{g};
     for (int j = 0; j < g.y.n; ++j) {
@@ -416,6 +428,9 @@ inline std::vector<std::pair<double, double>> fock_darwin_spectrum(
 
 inline Field3D ho2d_ladder(const Field3D& psi, double omega, Rung rung,
                            Chirality chi) {
+    if (!(omega > 0.0)) {
+        return Field3D{psi.grid()};
+    }
     const double cx = std::sqrt(omega / 2.0);
     const double cd = 1.0 / std::sqrt(2.0 * omega);
     const double s = 1.0 / std::sqrt(2.0);

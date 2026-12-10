@@ -191,13 +191,21 @@ Pool& pool() {
 }
 
 // <= 64 chunks; boundaries depend only on n, never on worker count (determinism).
-// int64 intermediate: (n + 63) must not wrap for n near INT_MAX.
+// int64 intermediate: (n + 63) must not wrap for n near INT_MAX, and n <= 0 is a no-op.
 inline int chunk_size(int n) noexcept {
+    if (n <= 0) {
+        return 0;
+    }
     return static_cast<int>((static_cast<std::int64_t>(n) + 63) / 64);
 }
 inline int chunk_count(int n) noexcept {
     const int cs = chunk_size(n);
-    return cs == 0 ? 0 : (n + cs - 1) / cs;
+    if (cs <= 0) {
+        return 0;
+    }
+    return static_cast<int>(
+        (static_cast<std::int64_t>(n) + static_cast<std::int64_t>(cs) - 1) /
+        static_cast<std::int64_t>(cs));
 }
 
 }  // namespace ses::par_detail
@@ -210,10 +218,16 @@ inline int parallel_workers() { return par_detail::pool().workers(); }
 // body(i) once per i in [0, n); iterations must write disjoint memory.
 template <class Body>
 void parallel_for(int n, Body&& body) {
-    const int cs = par_detail::chunk_size(n);
+    if (n <= 0) {
+        return;
+    }
+    const std::int64_t cs = par_detail::chunk_size(n);
+    const std::int64_t nl = n;
     par_detail::pool().run(par_detail::chunk_count(n), [&](int c, int) {
-        const int end = (c + 1) * cs < n ? (c + 1) * cs : n;
-        for (int i = c * cs; i < end; ++i) {
+        const int begin = static_cast<int>(static_cast<std::int64_t>(c) * cs);
+        const std::int64_t next = static_cast<std::int64_t>(c + 1) * cs;
+        const int end = static_cast<int>(next < nl ? next : nl);
+        for (int i = begin; i < end; ++i) {
             body(i);
         }
     });
@@ -223,13 +237,19 @@ void parallel_for(int n, Body&& body) {
 // -> bitwise-deterministic reduction.
 template <class T, class Body>
 T parallel_sum(int n, T init, Body&& body) {
-    const int cs = par_detail::chunk_size(n);
+    if (n <= 0) {
+        return init;
+    }
+    const std::int64_t cs = par_detail::chunk_size(n);
+    const std::int64_t nl = n;
     const int chunks = par_detail::chunk_count(n);
     std::vector<T> partials(static_cast<std::size_t>(chunks), T{});
     par_detail::pool().run(chunks, [&](int c, int) {
-        const int end = (c + 1) * cs < n ? (c + 1) * cs : n;
+        const int begin = static_cast<int>(static_cast<std::int64_t>(c) * cs);
+        const std::int64_t next = static_cast<std::int64_t>(c + 1) * cs;
+        const int end = static_cast<int>(next < nl ? next : nl);
         T acc{};
-        for (int i = c * cs; i < end; ++i) {
+        for (int i = begin; i < end; ++i) {
             acc += body(i);
         }
         partials[static_cast<std::size_t>(c)] = acc;
@@ -246,10 +266,16 @@ T parallel_sum(int n, T init, Body&& body) {
 // only, never on worker.
 template <class Body>
 void parallel_ranges(int n, Body&& body) {
-    const int cs = par_detail::chunk_size(n);
+    if (n <= 0) {
+        return;
+    }
+    const std::int64_t cs = par_detail::chunk_size(n);
+    const std::int64_t nl = n;
     par_detail::pool().run(par_detail::chunk_count(n), [&](int c, int worker) {
-        const int end = (c + 1) * cs < n ? (c + 1) * cs : n;
-        body(worker, c * cs, end);
+        const int begin = static_cast<int>(static_cast<std::int64_t>(c) * cs);
+        const std::int64_t next = static_cast<std::int64_t>(c + 1) * cs;
+        const int end = static_cast<int>(next < nl ? next : nl);
+        body(worker, begin, end);
     });
 }
 

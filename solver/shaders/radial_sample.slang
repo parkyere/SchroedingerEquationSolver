@@ -1,6 +1,5 @@
 // Radial ladder r_i = (i+1)*h: origin pin (u(0)=0, l=0 limit u_0/h) + linear
-// interp with u(rmax)=0 outer pad. Shared by synth / mcwf_axpy /
-// project_deposit.
+// interp with u(rmax)=0 outer pad. Shared by synth and mcwf_axpy.
 module radial_sample;
 
 public struct RadialBin {
@@ -22,7 +21,8 @@ public RadialBin radial_bin(float r, float h) {
     return b;
 }
 
-// u(r)/r for one n_radial slot at base; caller guards r < rmax (i0 in range).
+// u(r)/r for one n_radial slot at base; returns 0 when b.i0 >= n_radial
+// (including fp32 r < rmax boundary round-up).
 public float radial_u_over_r(StructuredBuffer<float, Std430DataLayout> u,
                              int base, RadialBin b, float r, float h,
                              int n_radial) {

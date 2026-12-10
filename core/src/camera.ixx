@@ -60,8 +60,18 @@ inline constexpr Vec3d transform_point(const Mat4& a, Vec3d p) noexcept {
 
 // gluLookAt.
 inline Mat4 look_at(Vec3d eye, Vec3d center, Vec3d up) noexcept {
-    const Vec3d f = normalized(center - eye);
-    const Vec3d s = normalized(cross(f, up));
+    const Vec3d dir = center - eye;
+    const Vec3d f =
+        dot(dir, dir) > 0.0 ? normalized(dir) : Vec3d{0.0, 0.0, -1.0};
+    const Vec3d side = cross(f, up);
+    Vec3d s;
+    if (dot(side, side) > 0.0) {
+        s = normalized(side);
+    } else {
+        const Vec3d fallback = std::abs(f.x) < 0.9 ? Vec3d{1.0, 0.0, 0.0}
+                                                   : Vec3d{0.0, 1.0, 0.0};
+        s = normalized(cross(f, fallback));
+    }
     const Vec3d u = cross(s, f);
 
     Mat4 r = Mat4::identity();
@@ -114,20 +124,30 @@ struct StagePick {
 inline StagePick unproject_to_z0(double azimuth, double elevation,
                                  double distance, double fovy, double aspect,
                                  double ndc_x, double ndc_y) noexcept {
+    if (!(distance > 0.0) || !(fovy > 0.0) || !(aspect > 0.0)) {
+        return {};
+    }
     const Vec3d eye = orbit_eye(azimuth, elevation, distance, Vec3d{});
+    if (std::abs(eye.z) <= 1e-9 * distance) {
+        return {};  // eye sits in the z = 0 stage plane
+    }
     const Vec3d f = normalized(Vec3d{} - eye);
-    const Vec3d s = normalized(cross(f, Vec3d{0.0, 1.0, 0.0}));
+    const Vec3d side = cross(f, Vec3d{0.0, 1.0, 0.0});
+    if (!(dot(side, side) > 0.0)) {
+        return {};
+    }
+    const Vec3d s = normalized(side);
     const Vec3d u = cross(s, f);
     const double tf = std::tan(0.5 * fovy);
     const double cx = ndc_x * tf * aspect;
     const double cy = ndc_y * tf;
     const Vec3d dir{f.x + s.x * cx + u.x * cy, f.y + s.y * cx + u.y * cy,
                     f.z + s.z * cx + u.z * cy};
-    if (std::abs(dir.z) < 1e-12) {
+    if (!std::isfinite(dir.z) || std::abs(dir.z) < 1e-12) {
         return {};  // ray parallel to plane
     }
     const double t = -eye.z / dir.z;
-    if (t <= 0.0) {
+    if (!(t > 0.0)) {
         return {};  // behind the eye
     }
     return StagePick{true, eye.x + t * dir.x, eye.y + t * dir.y};

@@ -102,7 +102,26 @@ inline std::vector<double> povm_outcome_density(const Field3D& psi,
         if (n <= 1 || !(h > 0.0)) {
             continue;
         }
-        const int radius = static_cast<int>(std::ceil(4.0 * sigma_m / h));
+        const int stride = strides[a];
+        const int lines = nx * ny * nz / n;
+        const double radius_d = std::ceil(4.0 * sigma_m / h);
+        if (!(radius_d <= 16.0 * static_cast<double>(n))) {
+            const double inv_n = 1.0 / static_cast<double>(n);
+            parallel_for(lines, [&](int line) {
+                const int base = line % stride + (line / stride) * stride * n;
+                double acc = 0.0;
+                for (int p = 0; p < n; ++p) {
+                    acc += d[static_cast<std::size_t>(base + p * stride)];
+                }
+                const double avg = acc * inv_n;
+                for (int p = 0; p < n; ++p) {
+                    tmp[static_cast<std::size_t>(base + p * stride)] = avg;
+                }
+            });
+            d.swap(tmp);
+            continue;
+        }
+        const int radius = static_cast<int>(radius_d);
         std::vector<double> w(static_cast<std::size_t>(2 * radius + 1));
         double sum = 0.0;
         for (int t = -radius; t <= radius; ++t) {
@@ -114,8 +133,6 @@ inline std::vector<double> povm_outcome_density(const Field3D& psi,
         for (double& v : w) {
             v /= sum;
         }
-        const int stride = strides[a];
-        const int lines = nx * ny * nz / n;
         parallel_for(lines, [&](int line) {
             // reinsert axis-a into the flattened remaining-dims counter
             const int base = line % stride + (line / stride) * stride * n;

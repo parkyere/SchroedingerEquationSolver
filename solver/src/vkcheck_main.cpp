@@ -1605,12 +1605,26 @@ bool check_spin_measure_exact(ses_vk::DeviceContext& ctx) {
         const double mag = std::hypot(out[2 * k], out[2 * k + 1]);
         max_err = std::max(max_err, std::abs(mag - std::abs(st.c[k])));
     }
+    // Top-of-CDF draw: u in [0, 1) in double that narrows to 1.0f on GPU must
+    // still collapse onto the occupied basis state (33), never 65535u.
+    eng.upload(st.c);
+    const std::optional<std::uint32_t> m_top =
+        eng.measure_exact(n0, n1, n2, 1.0 - 1e-9);
+    eng.download_state();
+    const float* out_top = eng.state();
+    double max_err_top = 0.0;
+    for (std::size_t k = 0; k < eng.dim(); ++k) {
+        const double mag = std::hypot(out_top[2 * k], out_top[2 * k + 1]);
+        max_err_top = std::max(max_err_top, std::abs(mag - std::abs(st.c[k])));
+    }
     eng.destroy();
-    const bool pass = m.has_value() && *m == m_expect && max_err < 1e-4;
-    std::printf("spin measure exact (raw Vulkan, 2^16): m=%u (want %u), "
-                "idempotent |amp| err = %.3e  [%s]\n",
-                m.value_or(0xffffffffu), m_expect, max_err,
-                pass ? "PASS" : "FAIL");
+    const bool pass = m.has_value() && *m == m_expect && max_err < 1e-4 &&
+                      m_top.has_value() && *m_top == m_expect &&
+                      max_err_top < 1e-4;
+    std::printf("spin measure exact (raw Vulkan, 2^16): m=%u top=%u (want %u), "
+                "idempotent |amp| err = %.3e / %.3e  [%s]\n",
+                m.value_or(0xffffffffu), m_top.value_or(0xffffffffu), m_expect,
+                max_err, max_err_top, pass ? "PASS" : "FAIL");
     return pass;
 }
 
@@ -1713,35 +1727,47 @@ bool check_spin_hamiltonian(ses_vk::DeviceContext& ctx) {
 // GPU Chebyshev exp(-iH*dt) (SpinEngine::chebyshev_step) vs CPU chebyshev_evolve
 // on an entangled state -- the full recurrence + coefficient orchestration.
 bool check_spin_chebyshev(ses_vk::DeviceContext& ctx) {
-    const double bx = 0.1, by = -0.05, bz = 0.2, jj = 0.5, dt = 0.2;
+    const double bx = 0.1, by = -0.05, bz = 0.2, jj = 0.5;
     ses::SpinState16 st = ses::exact_from_product(neel_lattice());
     for (int k = 0; k < 6; ++k) {
         ses::exact_step(st, bx, by, bz, jj, 0.05);  // entangle
     }
-    ses::SpinState16 ref = st;
-    ses::chebyshev_evolve(ref, bx, by, bz, jj, dt);
 
     ses_vk::SpinEngine eng;
     if (!eng.initialize(ctx)) {
         std::printf("spin chebyshev: init FAIL\n");
         return false;
     }
-    eng.set_params(bx, by, bz, jj, dt);
-    eng.upload(st.c);
-    eng.chebyshev_step(dt);
-    eng.download_state();
-    const float* out = eng.state();
-    const double max_err = compare_interleaved(out, ref.c).max_err;
-    double norm = 0.0;
-    for (std::size_t m = 0; m < eng.dim(); ++m) {
-        norm += static_cast<double>(out[2 * m]) * out[2 * m] +
-                static_cast<double>(out[2 * m + 1]) * out[2 * m + 1];
+
+    double worst_err = 0.0;
+    double worst_inv = 0.0;
+    double worst_norm_err = 0.0;
+    for (const double dt : {0.2, 0.8}) {
+        ses::SpinState16 ref = st;
+        ses::chebyshev_evolve(ref, bx, by, bz, jj, dt);
+        eng.set_params(bx, by, bz, jj, dt);
+        eng.upload(st.c);
+        eng.chebyshev_step(dt);
+        eng.download_state();
+        const float* out = eng.state();
+        worst_err = std::max(worst_err, compare_interleaved(out, ref.c).max_err);
+        double norm = 0.0;
+        for (std::size_t m = 0; m < eng.dim(); ++m) {
+            norm += static_cast<double>(out[2 * m]) * out[2 * m] +
+                    static_cast<double>(out[2 * m + 1]) * out[2 * m + 1];
+        }
+        worst_norm_err = std::max(worst_norm_err, std::abs(norm - 1.0));
+        eng.chebyshev_step(-dt);
+        eng.download_state();
+        worst_inv =
+            std::max(worst_inv, compare_interleaved(eng.state(), st.c).max_err);
     }
     eng.destroy();
-    const bool pass = max_err < 2e-3 && std::abs(norm - 1.0) < 1e-3;
-    std::printf("spin chebyshev exp(-iHt) (raw Vulkan, 2^16): max |gpu - cpu| = "
-                "%.3e, norm %.6f  [%s]\n",
-                max_err, norm, pass ? "PASS" : "FAIL");
+    const bool pass =
+        worst_err < 2e-3 && worst_norm_err < 1e-3 && worst_inv < 2e-3;
+    std::printf("spin chebyshev exp(-iHt) (raw Vulkan, 2^16, dt=0.2,0.8): max "
+                "|gpu - cpu| = %.3e, inv = %.3e, |norm - 1| = %.3e  [%s]\n",
+                worst_err, worst_inv, worst_norm_err, pass ? "PASS" : "FAIL");
     return pass;
 }
 
@@ -2923,12 +2949,47 @@ bool check_engine_project(ses_vk::DeviceContext& ctx) {
     const bool redeposited = engine.project_psi();
     const std::complex<double> a2 = engine.project_amplitude(u_by_level[1], 1, 0);
     const bool deterministic = redeposited && a1 == a2;
-    const bool ok = deposited && finite && worst < 1e-3 && deterministic;
+
+    // Near-rmax fp32 straddler: cell (7,0,0) rounds to i0=71 on CPU g.x.coord(7)
+    // and to i0=72==nr (frac=0) on GPU cell_pos; weight must vanish, not jump to 1/r.
+    const ses::RadialGrid rg_s{8.0, 72};
+    const ses::Grid1D ax_sx{1.0 - std::ldexp(1.0, -18),
+                            8.0 - 1.51 * std::ldexp(1.0, -21), 8};
+    const ses::Grid1D ax_s0{0.0, 7.0, 8};
+    const ses::Grid3D g_s{ax_sx, ax_s0, ax_s0};
+    ses::Field3D psi_s{g_s};
+    psi_s(7, 0, 0) = {1.0, 0.0};
+    const std::vector<double> v_s(static_cast<std::size_t>(g_s.size()), 0.0);
+    std::vector<std::vector<double>> u_s(
+        1, std::vector<double>(static_cast<std::size_t>(rg_s.n), 1.0));
+    ses_vk::Engine eng_s;
+    bool straddler_ok = false;
+    double straddler_err = 1.0;
+    if (eng_s.initialize(ctx, g_s, engine_blobs_8(), v_s, 0.02, psi_s.data())) {
+        const ses::RadialBinIndex idx_s = ses::build_radial_bin_index(g_s, rg_s);
+        if (eng_s.set_projection_index(idx_s.sorted_cell, idx_s.bin_off, rg_s.n,
+                                       rg_s.h(), 0) &&
+            eng_s.project_psi()) {
+            const std::complex<double> gpu_s =
+                eng_s.project_amplitude(u_s[0], 0, 0);
+            const ses::RadialAngularProjection cpu_s =
+                ses::project_radial_angular(psi_s, rg_s, u_s, {{0, 0, 0}}, 0);
+            const std::complex<double> ref_s =
+                cpu_s.amp[0] * std::sqrt(cpu_s.norm2[0]);
+            straddler_err =
+                std::abs(gpu_s - ref_s) / g_s.cell_volume();
+            straddler_ok = std::isfinite(straddler_err) && straddler_err < 1e-4;
+        }
+        eng_s.destroy();
+    }
+
+    const bool ok = deposited && finite && worst < 1e-3 && deterministic &&
+                    straddler_ok;
     std::printf(
         "orbital-free projection <n|psi> (raw Vulkan): deposited %d, finite "
-        "%d, max rel = %.3e, deterministic = %d  [%s]\n",
-        deposited ? 1 : 0, finite ? 1 : 0, worst, deterministic ? 1 : 0,
-        ok ? "PASS" : "FAIL");
+        "%d, max rel = %.3e, straddler = %.3e, deterministic = %d  [%s]\n",
+        deposited ? 1 : 0, finite ? 1 : 0, worst, straddler_err,
+        deterministic ? 1 : 0, ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -3331,11 +3392,38 @@ bool check_engine_mcwf_axpy(ses_vk::DeviceContext& ctx) {
             max_err, static_cast<double>(std::abs(fused[i] - chain[i])));
     }
     const double tol = 1e-5;  // fp32 reorder between the two evaluations
-    const bool pass = max_err < tol;
+
+    // Near-rmax fp32 straddler: radial_u_over_r must not read slot 1 when
+    // r < rmax rounds i0 = int(r / h - 1) up to n_radial (72).
+    const ses::RadialGrid rg_s{8.0, 72};
+    const double x_s = static_cast<double>(std::nextafter(8.0f, 0.0f));
+    const ses::Grid1D ax_sx{x_s, x_s + 7.0, 8};
+    const ses::Grid1D ax_s0{0.0, 7.0, 8};
+    const ses::Grid3D g_s{ax_sx, ax_s0, ax_s0};
+    const ses::Field3D zero_s{g_s};
+    const std::vector<double> v_s(static_cast<std::size_t>(g_s.size()), 0.0);
+    const std::vector<double> u_zero(static_cast<std::size_t>(rg_s.n), 0.0);
+    const std::vector<double> u_poison(static_cast<std::size_t>(rg_s.n), 1000.0);
+    const std::vector<ses_vk::Engine::McwfTerm> strad_terms{
+        {&u_zero, 0, 0, 1.0, 0.0, 1.0},
+        {&u_poison, 0, 0, 0.0, 0.0, 1.0},
+    };
+    ses_vk::Engine eng_s;
+    double strad_leak = 1.0;
+    if (eng_s.initialize(ctx, g_s, engine_blobs_8(), v_s, 0.02, zero_s.data()) &&
+        eng_s.mcwf_axpy(strad_terms, rg_s.h(), rg_s.rmax, rg_s.n)) {
+        std::vector<float> out_s;
+        if (eng_s.readback(out_s) && out_s.size() >= 2) {
+            strad_leak = std::hypot(out_s[0], out_s[1]);
+        }
+        eng_s.destroy();
+    }
+
+    const bool pass = max_err < tol && strad_leak == 0.0;
     std::printf(
         "mcwf_axpy fused vs chain (raw Vulkan): max |diff| = %.3e (tol "
-        "%.0e)  [%s]\n",
-        max_err, tol, pass ? "PASS" : "FAIL");
+        "%.0e), straddler leak = %.3e  [%s]\n",
+        max_err, tol, strad_leak, pass ? "PASS" : "FAIL");
     return pass;
 }
 
@@ -3841,17 +3929,34 @@ bool check_fault_spin_measure(ses_vk::DeviceContext& ctx) {
     }
     eng.set_params(0.2, -0.1, 0.3, 0.4, 0.05);
     eng.upload(st.c);
+
+    // Transient begin failure on the sample/collapse OneShot (after n->z
+    // rotation ran): must report nullopt, stay live (!device_lost), and roll
+    // state_ back from z to n so the state is uncorrupted.
+    ctx.fault.begin_fail_after = 1;
+    const std::optional<std::uint32_t> m_begin =
+        eng.measure_exact(n0, n1, n2, 0.5);
+    const bool begin_consumed = ctx.fault.begin_fail_after < 0;
+    ctx.fault.begin_fail_after = -1;
+    const bool begin_live = !ctx.device_lost;
+    eng.download_state();
+    const double rollback_err = compare_interleaved(eng.state(), st.c).max_err;
+    const bool rollback_ok =
+        begin_consumed && begin_live && !m_begin.has_value() &&
+        rollback_err < 1e-5;
+
     ctx.fault.submit_fail_after = 1;  // n->z rotation passes; measurement fails
     const std::optional<std::uint32_t> m = eng.measure_exact(n0, n1, n2, 0.5);
     const bool consumed = ctx.fault.submit_fail_after < 0;
     ctx.fault.submit_fail_after = -1;
     const bool latched = take_latch(ctx);
     eng.destroy();
-    const bool pass = consumed && latched && !m.has_value();
-    std::printf("%s (raw Vulkan, 2^16): consumed %d, latched %d, outcome %s  "
-                "[%s]\n",
-                name, consumed, latched, m.has_value() ? "value" : "nullopt",
-                pass ? "PASS" : "FAIL");
+    const bool pass =
+        rollback_ok && consumed && latched && !m.has_value();
+    std::printf("%s (raw Vulkan, 2^16): rollback %d (err %.3e), consumed %d, "
+                "latched %d, outcome %s  [%s]\n",
+                name, rollback_ok ? 1 : 0, rollback_err, consumed, latched,
+                m.has_value() ? "value" : "nullopt", pass ? "PASS" : "FAIL");
     return pass;
 }
 

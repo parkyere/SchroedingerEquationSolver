@@ -91,7 +91,8 @@ public:
         state_changed();
     }
     void spin_echo() override {
-        ens_.assign(kSpEcho, ses::Spinor{});
+        const ses::Vec3d bh = ses::unit_or_z({b_[0], b_[1], b_[2]});
+        ens_.assign(kSpEcho, ses::spinor_from_bloch(bh.x, bh.y, bh.z));
         det_.resize(kSpEcho);
         std::uniform_real_distribution<double> d(-kSpEchoDet, kSpEchoDet);
         for (int i = 0; i < kSpEcho; ++i) {
@@ -347,9 +348,11 @@ private:
                     note_ = "echo: refocusing...";
                 } else {
                     measure_mean();
-                    echo_peak_ = std::hypot(mean_[0], mean_[1]);
+                    const ses::Vec3d bh = ses::unit_or_z({b_[0], b_[1], b_[2]});
+                    const ses::Vec3d m{mean_[0], mean_[1], mean_[2]};
+                    echo_peak_ = ses::length(m - ses::dot(m, bh) * bh);
                     echo_stage_ = 0;
-                    note_ = strf("ECHO |m_xy| = {:.2f}", echo_peak_);
+                    note_ = strf("ECHO |m_perp| = {:.2f}", echo_peak_);
                 }
                 title_dirty_ = true;
             }

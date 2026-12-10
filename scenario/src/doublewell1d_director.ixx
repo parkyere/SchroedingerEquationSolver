@@ -79,10 +79,9 @@ private:
         return ses::Grid1D{-kDw1dBox, kDw1dBox, kDw1dPoints};
     }
 
-    // psi_L = psi_0 +- psi_1, the sign picked so the two ADD on the left.
-    // It cannot come from the solver's sign rule: that reads u[0], ~e^-270
-    // deep in the confining wall here, so the odd state's sign is round-off
-    // (the boot state used to sit in the RIGHT well).
+    // psi_L = psi_0 +- psi_1, the sign picked from the left-half overlap
+    // <psi_0 | psi_1>_{x < 0} so the two states always interfere constructively
+    // in the left well regardless of the eigensolver's global sign choice.
     void prepare_left() {
         const std::vector<ses::Bound1D> s =
             ses::bound_states_1d(grid1d_, potential_, 2);
