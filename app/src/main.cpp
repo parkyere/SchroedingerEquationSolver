@@ -153,7 +153,8 @@ public:
                                   "ses_vk renderer initialization failed");
             }
             refresh_status();
-            sched_.poll(SDL_GetTicks());  // epoch = end of init (see below)
+            headless_now_ms_ = 0;
+            sched_.poll(0);  // virtual epoch = 0 (unthrottled headless ticks)
             return;
         }
 
@@ -254,7 +255,7 @@ public:
     }
 
     int run() {
-        last_tick_ = SDL_GetTicks();
+        last_tick_ = headless_ ? 0 : SDL_GetTicks();
         while (!exit_requested_) {
             pump_events();
             apply_pending_scene();
@@ -263,7 +264,11 @@ public:
                 // render below instead of stalling in present().
                 presenter_.acquire();
             }
-            const std::uint64_t now = SDL_GetTicks();
+            if (headless_ && compute_init_done_) {
+                headless_now_ms_ += kTickMs;
+            }
+            const std::uint64_t now =
+                headless_ ? headless_now_ms_ : SDL_GetTicks();
             // Fixed 16 ms ticks; coalesce after a stall instead of spiraling.
             if (now - last_tick_ > 8 * kTickMs) {
                 last_tick_ = now - kTickMs;
@@ -307,7 +312,6 @@ public:
             }
 
             if (headless_) {
-                SDL_Delay(1);  // don't busy-spin between fixed-cadence ticks
                 continue;
             }
 
@@ -887,6 +891,7 @@ private:
     bool exit_requested_ = false;
     int exit_code_ = 0;
     std::uint64_t last_tick_ = 0;
+    std::uint64_t headless_now_ms_ = 0;
 
     // Cross-section controls snapshot for the accumulation early-out.
     struct PlaneState {

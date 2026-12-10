@@ -153,8 +153,8 @@ struct CarbonBasisProfiles {
     }
 };
 
-inline CarbonBasisProfiles make_carbon_profiles(double z_carbon,
-                                                double grid_h) {
+// Module linkage (non-inline): one shared cache across all importing TUs.
+CarbonBasisProfiles make_carbon_profiles(double z_carbon, double grid_h) {
     struct Entry {
         double z = 0.0;
         double h = 0.0;
@@ -477,10 +477,106 @@ inline std::vector<HalfSample> exact_half_axis(const Grid1D& ax, int sign) {
 
 // Assemble S and H over the exact mirror-quotient octant (1/8 of the cells,
 // exact full-grid inner product to round-off) and return the Ritz-optimal
-// AtomicTerms for every root up to `max_root` in `sec`.
-inline std::vector<std::vector<AtomicTerm>> solve_sector_roots_terms(
+// AtomicTerms for every root up to `max_root` in `sec`. Sector (S, H, SALC)
+// matrices (~3 KB) are cached per exact (grid, carbons, z_carbon, sec) key so
+// multiple roots in the same D2h sector and repeated orbital requests share
+// one quadrature without caching 256^3 Field3D buffers.
+std::vector<std::vector<AtomicTerm>> solve_sector_roots_terms(
     const Grid3D& grid, std::span<const Vec3d> carbons, double z_carbon,
     const CarbonBasisProfiles& profs, MirrorSector sec, int max_root) {
+    struct SectorKey {
+        int nx = 0;
+        int ny = 0;
+        int nz = 0;
+        double xmin = 0.0;
+        double xmax = 0.0;
+        double ymin = 0.0;
+        double ymax = 0.0;
+        double zmin = 0.0;
+        double zmax = 0.0;
+        std::array<Vec3d, 6> carbons{};
+        double z_carbon = 0.0;
+        int sx = 0;
+        int sy = 0;
+        int sz = 0;
+
+        bool operator==(const SectorKey& o) const noexcept {
+            if (nx != o.nx || ny != o.ny || nz != o.nz || xmin != o.xmin ||
+                xmax != o.xmax || ymin != o.ymin || ymax != o.ymax ||
+                zmin != o.zmin || zmax != o.zmax || z_carbon != o.z_carbon ||
+                sx != o.sx || sy != o.sy || sz != o.sz) {
+                return false;
+            }
+            for (std::size_t i = 0; i < 6; ++i) {
+                if (carbons[i].x != o.carbons[i].x ||
+                    carbons[i].y != o.carbons[i].y ||
+                    carbons[i].z != o.carbons[i].z) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    };
+    struct SectorCacheEntry {
+        SectorKey key;
+        std::vector<SalcBasisFn> salcs;
+        std::vector<double> s_mat;
+        std::vector<double> h_mat;
+    };
+    static std::mutex sector_cache_mu;
+    static std::vector<SectorCacheEntry> sector_cache;
+
+    SectorKey key;
+    const bool use_cache = (carbons.size() == 6);
+    if (use_cache) {
+        key.nx = grid.x.n;
+        key.ny = grid.y.n;
+        key.nz = grid.z.n;
+        key.xmin = grid.x.xmin;
+        key.xmax = grid.x.xmax;
+        key.ymin = grid.y.xmin;
+        key.ymax = grid.y.xmax;
+        key.zmin = grid.z.xmin;
+        key.zmax = grid.z.xmax;
+        for (std::size_t i = 0; i < 6; ++i) {
+            key.carbons[i] = carbons[i];
+        }
+        key.z_carbon = z_carbon;
+        key.sx = sec.sx;
+        key.sy = sec.sy;
+        key.sz = sec.sz;
+        std::lock_guard<std::mutex> lock(sector_cache_mu);
+        for (const SectorCacheEntry& e : sector_cache) {
+            if (e.key == key) {
+                const int m = static_cast<int>(e.salcs.size());
+                assert(m > max_root);
+                const std::vector<std::vector<double>> all_coeffs =
+                    solve_generalized_ritz_roots(e.h_mat, e.s_mat, m, max_root);
+                std::vector<std::vector<AtomicTerm>> roots(
+                    static_cast<std::size_t>(max_root + 1));
+                for (int r = 0; r <= max_root; ++r) {
+                    const std::vector<double>& coeff =
+                        all_coeffs[static_cast<std::size_t>(r)];
+                    std::vector<AtomicTerm>& terms =
+                        roots[static_cast<std::size_t>(r)];
+                    for (int a = 0; a < m; ++a) {
+                        const double ca = coeff[static_cast<std::size_t>(a)];
+                        if (std::abs(ca) <= 1e-14) {
+                            continue;
+                        }
+                        for (const AtomicTerm& tm :
+                             e.salcs[static_cast<std::size_t>(a)].terms) {
+                            AtomicTerm scaled = tm;
+                            scaled.weight *= ca;
+                            terms.push_back(scaled);
+                        }
+                    }
+                }
+                return roots;
+            }
+        }
+    }
+
     const std::vector<SalcBasisFn> salcs =
         build_sector_salcs(carbons, z_carbon, profs, sec);
     const int m = static_cast<int>(salcs.size());
@@ -620,6 +716,19 @@ inline std::vector<std::vector<AtomicTerm>> solve_sector_roots_terms(
                 s_mat[ba] = s_mat[ab];
                 h_mat[ba] = h_mat[ab];
             }
+        }
+    }
+
+    if (use_cache) {
+        std::lock_guard<std::mutex> lock(sector_cache_mu);
+        const bool present = std::any_of(
+            sector_cache.begin(), sector_cache.end(),
+            [&](const SectorCacheEntry& e) { return e.key == key; });
+        if (!present) {
+            if (sector_cache.size() >= 16) {
+                sector_cache.erase(sector_cache.begin());
+            }
+            sector_cache.push_back({key, salcs, s_mat, h_mat});
         }
     }
 

@@ -2,6 +2,7 @@ module;
 #include <phase_multiply_spv.h>
 #include <half_mul_spv.h>
 #include <kin_mul_spv.h>
+#include <relax_kin_mul_spv.h>
 #include <damp_mul_spv.h>
 #include <phase_damp_mul_spv.h>
 #include <mcwf_axpy_spv.h>
@@ -57,6 +58,8 @@ inline EngineKernels engine_blobs(int n) {
     b.half_mul_size = k_half_mul_spv_size;
     b.kin_mul = k_kin_mul_spv;
     b.kin_mul_size = k_kin_mul_spv_size;
+    b.relax_kin_mul = k_relax_kin_mul_spv;
+    b.relax_kin_mul_size = k_relax_kin_mul_spv_size;
     b.damp = k_damp_mul_spv;
     b.damp_size = k_damp_mul_spv_size;
     b.pd = k_phase_damp_mul_spv;

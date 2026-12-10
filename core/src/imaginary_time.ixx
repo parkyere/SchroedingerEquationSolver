@@ -23,6 +23,13 @@ inline double exp_weight(double th) noexcept { return std::exp(th); }
 
 }  // namespace itp_detail
 
+// Half-step real potential weight exp(-0.5 * V * dtau) without allocating a 3D
+// kinetic table (GPU 1D separable relax_kin_mul computes kinetic axes directly).
+inline std::vector<double> half_potential_relax_weight(
+    const std::vector<double>& potential, double dtau) {
+    return build_half_potential_table(potential, dtau, itp_detail::exp_weight);
+}
+
 class ImaginaryTimePropagator1D {
 public:
     ImaginaryTimePropagator1D(const Grid1D& g, const std::vector<double>& potential,

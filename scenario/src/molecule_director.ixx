@@ -1366,21 +1366,41 @@ private:
 
     // Bound-well cap from the exact 1s sigma_g curve E(R) + 1/R; 0 = aborted.
     static int compute_j_max(std::stop_token st) {
-        std::vector<double> r;
-        std::vector<double> v;
-        for (int i = 0; i < kH2pScanSamples; ++i) {
+        static std::atomic<int> cached{0};
+        if (const int c = cached.load(std::memory_order_acquire); c > 0) {
+            return c;
+        }
+        std::vector<double> r_slot(kH2pScanSamples, 0.0);
+        std::vector<double> v_slot(kH2pScanSamples, 0.0);
+        std::vector<unsigned char> ok_slot(kH2pScanSamples, 0);
+        ses::parallel_for(kH2pScanSamples, [&](int i) {
             if (st.stop_requested()) {
-                return 0;
+                return;
             }
             const double R = kH2pScanRMin + kH2pScanRStep * i;
             const ses::H2plusOrbital o = ses::h2plus_orbital(R, 0, 0, 0);
-            if (!o.valid) {
-                continue;
+            if (o.valid) {
+                r_slot[static_cast<std::size_t>(i)] = R;
+                v_slot[static_cast<std::size_t>(i)] = o.energy + 1.0 / R;
+                ok_slot[static_cast<std::size_t>(i)] = 1;
             }
-            r.push_back(R);
-            v.push_back(o.energy + 1.0 / R);
+        });
+        if (st.stop_requested()) {
+            return 0;
         }
-        return ses::rotor_j_max(r, v, kH2pMu);
+        std::vector<double> r;
+        std::vector<double> v;
+        for (int i = 0; i < kH2pScanSamples; ++i) {
+            if (ok_slot[static_cast<std::size_t>(i)] != 0) {
+                r.push_back(r_slot[static_cast<std::size_t>(i)]);
+                v.push_back(v_slot[static_cast<std::size_t>(i)]);
+            }
+        }
+        const int jm = ses::rotor_j_max(r, v, kH2pMu);
+        if (jm > 0) {
+            cached.store(jm, std::memory_order_release);
+        }
+        return jm;
     }
 
     mutable std::vector<Mo> atlas_;

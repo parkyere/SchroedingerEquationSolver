@@ -89,7 +89,7 @@ inline constexpr ArcSpec kArcSpecs[] = {
 // 600 x 500 ms = 5 min, generous for the slowest supported GPU.
 template <typename ShellT, typename F>
 void run_when_manifold_ready(ShellT* shell, F fn, int polls = 0) {
-    constexpr int kMaxPolls = 600;
+    constexpr int kMaxPolls = 3000;
     if (shell->manifold_ready()) {
         fn();
         return;
@@ -101,7 +101,7 @@ void run_when_manifold_ready(ShellT* shell, F fn, int polls = 0) {
         shell->request_exit(1);
         return;
     }
-    shell->sched().after(500, [shell, fn, polls] {
+    shell->sched().after(100, [shell, fn, polls] {
         run_when_manifold_ready(shell, fn, polls + 1);
     });
 }
@@ -133,14 +133,14 @@ void selftest_scene_wait_running(ShellT* shell, const char* name, int polls,
 template <typename ShellT>
 void selftest_watch_streak(ShellT* shell, int polls,
                            std::shared_ptr<bool> seen) {
-    if (*seen || polls >= 100) {
+    if (*seen || polls >= 1000) {
         return;
     }
     if (shell->director().overlay_curve_count() > 0) {
         *seen = true;
         return;
     }
-    shell->sched().after(300, [shell, polls, seen] {
+    shell->sched().after(64, [shell, polls, seen] {
         selftest_watch_streak(shell, polls + 1, seen);
     });
 }
@@ -152,11 +152,11 @@ void selftest_wait_sim_time(ShellT* shell, double t_target, int polls,
         done(true);
         return;
     }
-    if (polls >= 120) {
+    if (polls >= 1200) {
         done(false);
         return;
     }
-    shell->sched().after(1000, [shell, t_target, polls, done] {
+    shell->sched().after(100, [shell, t_target, polls, done] {
         selftest_wait_sim_time(shell, t_target, polls + 1, done);
     });
 }
@@ -231,7 +231,7 @@ template <typename ShellT, typename Next>
 void benzene_wait_state(ShellT* shell, const char* name, int k,
                         std::uint64_t timeout_ms, Next next) {
     poll_until(
-        shell, 2000, timeout_ms,
+        shell, 160, timeout_ms,
         [shell, k] {
             auto* m = shell->ml();
             return m->shown() == k || m->pending() < 0;
@@ -2455,24 +2455,32 @@ void register_verification_arcs(ShellT* the_shell) {
         // >= 1 photon expected (tau_display ~ 8 au vs the window). Contract:
         // tests/trap_ladder_test.cpp.
         {"--selftest-trapdecay", +[](ShellT* shell, const char* name) {
-            shell->sched().after(2000, [shell, name] {
+            shell->sched().after(320, [shell, name] {
                 shell->press('5');  // 1p_z: one rung above ground
-                shell->sched().after(1000, [shell, name] {
+                shell->sched().after(320, [shell, name] {
                     const long long baseline = shell->director().photon_count();
                     shell->press('D');  // arm: the window starts now
+                    shell->set_time_scale(kTimeScaleMax);
                     auto streak = std::make_shared<bool>(false);
                     selftest_watch_streak(shell, 0, streak);
-                    shell->sched().after(30000, [shell, name, baseline, streak] {
+                    const auto finish = [shell, name, baseline, streak] {
                         const long long fresh =
                             shell->director().photon_count() - baseline;
-                        // The jump must also launch the photon streak overlay.
                         const bool pass = fresh >= 1 && *streak;
                         std::fprintf(
                             stderr, "%s: photons = %lld, streak %d  [%s]\n",
                             name, fresh, *streak ? 1 : 0,
                             pass ? "PASS" : "FAIL");
                         shell->request_exit(pass ? 0 : 1);
-                    });
+                    };
+                    poll_until(
+                        shell, 160, 60000,
+                        [shell, baseline, streak] {
+                            return (shell->director().photon_count() -
+                                    baseline) >= 1 &&
+                                   *streak;
+                        },
+                        finish, finish);
                 });
             });
         }},
@@ -2485,23 +2493,21 @@ void register_verification_arcs(ShellT* the_shell) {
             run_when_manifold_ready(shell, [shell, name] {
                 shell->hy()->set_decay(false);    // hold the prepared 2p
                 shell->hy()->relax_to_excited();  // caches ready: no block
-                shell->sched().after(13500, [shell, name] {
+                const auto armed = [shell, name] {
                     const long long baseline = shell->hy()->photon_count();
                     shell->set_real_time();
+                    shell->set_time_scale(kTimeScaleMax);
                     shell->hy()->set_decay(true);  // the window starts NOW
                     auto streak = std::make_shared<bool>(false);
                     selftest_watch_streak(shell, 0, streak);
-                    shell->sched().after(30000, [shell, name, baseline, streak] {
+                    const auto finish = [shell, name, baseline, streak] {
                         const long long fresh =
                             shell->hy()->photon_count() - baseline;
-                        // Spectrometer must record the 2p->1s line at
-                        // Lyman-alpha 10.20 eV.
                         const int nl = shell->hy()->spectro_count();
                         const double ev =
                             nl > 0 ? shell->hy()->spectro_ev(nl - 1) : 0.0;
                         const bool line_ok =
                             fresh < 1 || std::abs(ev - 10.20) < 0.15;
-                        // The jump must also launch the photon streak overlay.
                         const bool pass = fresh >= 1 && line_ok && *streak;
                         std::fprintf(stderr,
                                      "%s: photons = %lld, last line "
@@ -2509,8 +2515,22 @@ void register_verification_arcs(ShellT* the_shell) {
                                      name, fresh, ev, *streak ? 1 : 0,
                                      pass ? "PASS" : "FAIL");
                         shell->request_exit(pass ? 0 : 1);
-                    });
-                });
+                    };
+                    poll_until(
+                        shell, 160, 60000,
+                        [shell, baseline, streak] {
+                            return (shell->hy()->photon_count() - baseline) >=
+                                       1 &&
+                                   *streak;
+                        },
+                        finish, finish);
+                };
+                poll_until(
+                    shell, 160, 20000,
+                    [shell] {
+                        return !project_fault_title_has(shell, "relaxing");
+                    },
+                    armed, armed);
             });
         }},
 
@@ -2520,11 +2540,9 @@ void register_verification_arcs(ShellT* the_shell) {
             run_when_manifold_ready(shell, [shell, name] {
                 shell->hy()->set_decay(false);  // keep the relaxed state stationary
                 shell->hy()->set_relaxing();    // cool to 1s
-                // 20 s: the random n<=6 seed has ~1% weight in 1s; ITP needs
-                // the margin.
-                shell->sched().after(20000, [shell, name] {
+                const auto measure_leg = [shell, name] {
                     shell->hy()->measure_energy_now();
-                    shell->sched().after(1500, [shell, name] {
+                    shell->sched().after(160, [shell, name] {
                         const int idx = shell->hy()->last_measured_index();
                         const bool pass = idx == kS1;
                         std::fprintf(
@@ -2535,7 +2553,13 @@ void register_verification_arcs(ShellT* the_shell) {
                             pass ? "PASS" : "FAIL");
                         shell->request_exit(pass ? 0 : 1);
                     });
-                });
+                };
+                poll_until(
+                    shell, 160, 20000,
+                    [shell] {
+                        return !project_fault_title_has(shell, "relaxing");
+                    },
+                    measure_leg, measure_leg);
             });
         }},
 
@@ -2545,17 +2569,16 @@ void register_verification_arcs(ShellT* the_shell) {
             run_when_manifold_ready(shell, [shell, name] {
                 shell->hy()->set_decay(false);  // keep the state put
                 shell->hy()->set_relaxing();    // cool to 1s
-                shell->sched().after(20000, [shell, name] {
+                const auto after_cool = [shell, name] {
                     const double z0 = shell->hy()->mean_z();
                     shell->set_real_time();
+                    shell->set_time_scale(kTimeScaleMax);
                     shell->hy()->set_efield_e0(0.02);  // sub-ionization: clean polarization
-                    shell->sched().after(15000, [shell, name, z0] {
+                    const auto after_stark = [shell, name, z0] {
                         const double z1 = shell->hy()->mean_z();
                         const bool pol = std::abs(z1 - z0) > 0.03;
-                        // Field-dressed relax: cooling WITH E on must land on a
-                        // POLARIZED ground (relax tables ride the effective V).
                         shell->hy()->set_relaxing();
-                        shell->sched().after(15000, [shell, name, z0, z1, pol] {
+                        const auto finish = [shell, name, z0, z1, pol] {
                             const double z2 = shell->hy()->mean_z();
                             const bool relax_pol = std::abs(z2 - z0) > 0.03;
                             const bool pass = pol && relax_pol;
@@ -2565,9 +2588,28 @@ void register_verification_arcs(ShellT* the_shell) {
                                          name, z0, z1, z2,
                                          pass ? "PASS" : "FAIL");
                             shell->request_exit(pass ? 0 : 1);
-                        });
-                    });
-                });
+                        };
+                        poll_until(
+                            shell, 160, 20000,
+                            [shell] {
+                                return !project_fault_title_has(shell,
+                                                                "relaxing");
+                            },
+                            finish, finish);
+                    };
+                    poll_until(
+                        shell, 160, 15000,
+                        [shell, z0] {
+                            return std::abs(shell->hy()->mean_z() - z0) > 0.03;
+                        },
+                        after_stark, after_stark);
+                };
+                poll_until(
+                    shell, 160, 20000,
+                    [shell] {
+                        return !project_fault_title_has(shell, "relaxing");
+                    },
+                    after_cool, after_cool);
             });
         }},
 
@@ -2578,13 +2620,11 @@ void register_verification_arcs(ShellT* the_shell) {
             run_when_manifold_ready(shell, [shell, name] {
                 shell->hy()->set_decay(false);  // study the clean coherent flop
                 shell->hy()->set_relaxing();    // cool to 1s
-                shell->sched().after(20000, [shell, name] {
+                const auto pump_leg = [shell, name] {
                     shell->set_real_time();
                     shell->set_time_scale(kTimeScaleMax);  // explicit dial (no hidden pump boost)
                     shell->hy()->set_laser_axis(LaserAxis::Z);  // cached: instant
-                    // 256^3 lands ~3 au/s regardless of the dial; the half-flop
-                    // (pi/Omega ~ 79 au) needs most of this window.
-                    shell->sched().after(60000, [shell, name] {
+                    const auto fluor_leg = [shell, name] {
                         const double peak =
                             shell->hy()->peak_excited_population();
                         std::fprintf(stderr, "%s: peak P(2pz) = %.3f  [%s]\n",
@@ -2595,16 +2635,36 @@ void register_verification_arcs(ShellT* the_shell) {
                         }
                         const long long baseline = shell->hy()->photon_count();
                         shell->hy()->set_decay(true);  // back ON: fluorescence
-                        shell->sched().after(180000, [shell, name, baseline] {
+                        const auto finish = [shell, name, baseline] {
                             const long long fresh =
                                 shell->hy()->photon_count() - baseline;
                             std::fprintf(stderr, "%s: photons = %lld  [%s]\n",
                                          name, fresh,
                                          fresh >= 2 ? "PASS" : "FAIL");
                             shell->request_exit(fresh >= 2 ? 0 : 1);
-                        });
-                    });
-                });
+                        };
+                        poll_until(
+                            shell, 160, 180000,
+                            [shell, baseline] {
+                                return (shell->hy()->photon_count() -
+                                        baseline) >= 2;
+                            },
+                            finish, finish);
+                    };
+                    poll_until(
+                        shell, 160, 60000,
+                        [shell] {
+                            return shell->hy()->peak_excited_population() >=
+                                   0.5;
+                        },
+                        fluor_leg, fluor_leg);
+                };
+                poll_until(
+                    shell, 160, 20000,
+                    [shell] {
+                        return !project_fault_title_has(shell, "relaxing");
+                    },
+                    pump_leg, pump_leg);
             });
         }},
 
@@ -2650,7 +2710,7 @@ void register_verification_arcs(ShellT* the_shell) {
                     // The atlas makes prepared(0) immediate; the cap's E(R)
                     // scan (~10 s, background) must have landed too.
                     poll_until(
-                        shell, 500, 300000,
+                        shell, 160, 300000,
                         [shell] {
                             return shell->ml()->prepared(0) &&
                                    shell->ro()->j_max() > 0;
@@ -2713,7 +2773,7 @@ void register_verification_arcs(ShellT* the_shell) {
                 shell->hy()->excite_n3();  // first in the cycle: 3d_z2
                 shell->set_time_scale(kTimeScaleMax);
                 poll_until(
-                    shell, 1000, 120000,
+                    shell, 160, 120000,
                     [shell, baseline] {
                         return shell->hy()->photon_count() - baseline >= 2;
                     },
@@ -2741,6 +2801,7 @@ void register_verification_arcs(ShellT* the_shell) {
             run_when_manifold_ready(shell, [shell, name] {
                 shell->hy()->set_decay(false);  // pure orbital beat
                 shell->hy()->seed_kepler();
+                shell->set_time_scale(kTimeScaleMax);
                 struct Orbit {
                     double phi_prev = 0.0;
                     double phi_acc = 0.0;
@@ -2752,7 +2813,7 @@ void register_verification_arcs(ShellT* the_shell) {
                 };
                 auto ob = std::make_shared<Orbit>();
                 const double pi = std::numbers::pi;
-                const int probe = shell->sched().every(1500, [shell, ob, pi] {
+                const auto sample = [shell, ob, pi] {
                     const double x = shell->hy()->mean_x();
                     const double y = shell->hy()->mean_y();
                     const double phi = std::atan2(y, x);
@@ -2772,12 +2833,8 @@ void register_verification_arcs(ShellT* the_shell) {
                     }
                     ob->t_last = t;
                     ob->phi_prev = phi;
-                });
-                shell->sched().after(90000, [shell, name, ob, probe] {
-                    shell->sched().cancel(probe);
-                    // The phase stops accumulating at the LAST probe: measure
-                    // the time to there, not to this deadline (up to one
-                    // 1.5 s probe period later -- the rate read 1-2 % low).
+                };
+                const auto finish = [shell, name, ob] {
                     const double dt = ob->t_last - ob->t0;
                     const double n_bar = kKeplerNBar;
                     const double w_pred = 1.0 / (n_bar * n_bar * n_bar);
@@ -2796,7 +2853,14 @@ void register_verification_arcs(ShellT* the_shell) {
                                  name, ob->phi_acc, dt, rate, w_pred, ob->r_lo,
                                  ob->r_hi, ob->z_hi, pass ? "PASS" : "FAIL");
                     shell->request_exit(pass ? 0 : 1);
-                });
+                };
+                poll_until(
+                    shell, 320, 90000,
+                    [sample, ob] {
+                        sample();
+                        return ob->t0 >= 0.0 && (ob->t_last - ob->t0) >= 48.0;
+                    },
+                    finish, finish);
             });
         }},
 
@@ -2806,21 +2870,22 @@ void register_verification_arcs(ShellT* the_shell) {
             run_when_manifold_ready(shell, [shell, name] {
                 shell->hy()->set_decay(false);  // pure precession
                 shell->hy()->debug_prepare_state(kP2X);
-                // Modest field: large B diamagnetically deforms the state and
-                // caps the overlap. Magnetic stepping is slow (~0.4 au/s),
-                // hence the long window.
                 shell->hy()->set_bfield_b(0.08);
+                shell->set_time_scale(kTimeScaleMax);
                 auto max_py = std::make_shared<double>(0.0);
-                const int probe = shell->sched().every(1500, [shell, max_py] {
-                    *max_py =
-                        std::max(*max_py, shell->hy()->probe_population(kP2Y));
-                });
-                shell->sched().after(90000, [shell, name, max_py, probe] {
-                    shell->sched().cancel(probe);
+                const auto finish = [shell, name, max_py] {
                     std::fprintf(stderr, "%s: max P(2p_y) = %.3f  [%s]\n", name,
                                  *max_py, *max_py > 0.3 ? "PASS" : "FAIL");
                     shell->request_exit(*max_py > 0.3 ? 0 : 1);
-                });
+                };
+                poll_until(
+                    shell, 160, 90000,
+                    [shell, max_py] {
+                        *max_py = std::max(
+                            *max_py, shell->hy()->probe_population(kP2Y));
+                        return *max_py > 0.35;
+                    },
+                    finish, finish);
             });
         }},
 
@@ -2873,23 +2938,33 @@ void register_verification_arcs(ShellT* the_shell) {
                     return;
                 }
                 shell->hy()->set_relaxing();  // cool to 1s for the X-pol pump
-                shell->sched().after(20000, [shell, name] {
+                const auto pump_leg = [shell, name] {
                     shell->set_real_time();
                     shell->set_time_scale(kTimeScaleMax);  // explicit dial (no hidden pump boost)
                     shell->hy()->set_laser_axis(LaserAxis::X);  // cached: no block
                     const long long baseline = shell->hy()->photon_count();
-                    // Two X-pol photons need ~170 au (~2 half-flops +
-                    // accelerated lifetimes); 180 s gives margin at the
-                    // slowest throughput.
-                    shell->sched().after(180000, [shell, name, baseline] {
+                    const auto finish = [shell, name, baseline] {
                         const long long fresh =
                             shell->hy()->photon_count() - baseline;
                         std::fprintf(stderr,
                                      "%s: x-pol photons = %lld  [%s]\n", name,
                                      fresh, fresh >= 2 ? "PASS" : "FAIL");
                         shell->request_exit(fresh >= 2 ? 0 : 1);
-                    });
-                });
+                    };
+                    poll_until(
+                        shell, 160, 180000,
+                        [shell, baseline] {
+                            return (shell->hy()->photon_count() - baseline) >=
+                                   2;
+                        },
+                        finish, finish);
+                };
+                poll_until(
+                    shell, 160, 20000,
+                    [shell] {
+                        return !project_fault_title_has(shell, "relaxing");
+                    },
+                    pump_leg, pump_leg);
             });
         }},
 
@@ -3292,8 +3367,8 @@ void register_verification_arcs(ShellT* the_shell) {
         }},
 
         // 1D tunneling arc: same physics as the 3D arc on its textbook axis.
-        // CPU steps are cheap (time_scale 8, ~40 au/s); assert a classically-
-        // forbidden T in a sane band.
+        // Sim-time polled like 3D tunnel (64k-point CPU steps cost real ms);
+        // assert a classically-forbidden T in a sane band.
         {"--selftest-tunnel1d", +[](ShellT* shell, const char* name) {
             shell->sched().after(1000, [shell, name] {
                 selftest_scene_wait_running(shell, "tunnel1d", 0, [shell, name](
@@ -3302,14 +3377,22 @@ void register_verification_arcs(ShellT* the_shell) {
                         nullptr) {
                         return;
                     }
-                    shell->set_time_scale(8);
-                    shell->sched().after(20000, [shell, name] {
+                    shell->set_time_scale(kTimeScaleMax);
+                    const auto finish = [shell, name] {
                         const double t = shell->tn()->transmitted_max();
                         const bool pass = t > 1e-3 && t < 0.5;
                         std::fprintf(stderr, "%s: max T = %.4f  [%s]\n", name,
                                      t, pass ? "PASS" : "FAIL");
                         shell->request_exit(pass ? 0 : 1);
-                    });
+                    };
+                    poll_until(
+                        shell, 160, 60000,
+                        [shell] {
+                            const double t = shell->tn()->transmitted_max();
+                            return shell->director().sim_time() >= 110.0 &&
+                                   t > 1e-3 && t < 0.5;
+                        },
+                        finish, finish);
                 });
             });
         }},
@@ -3670,7 +3753,7 @@ void register_verification_arcs(ShellT* the_shell) {
                 // directly (bounded: 240 x 1 s).
                 shell->set_time_scale(kTimeScaleMax);
                 poll_until(
-                    shell, 1000, 240000,
+                    shell, 160, 240000,
                     [shell] {
                         auto* c = shell->cr();
                         return !(c->relaxing() || c->captured() < 1);
@@ -3712,7 +3795,7 @@ void register_verification_arcs(ShellT* the_shell) {
                     }
                     shell->set_time_scale(kTimeScaleMax);
                     poll_until(
-                        shell, 1000, 0,
+                        shell, 160, 0,
                         [shell] { return !shell->qd()->relaxing(); },
                         [shell, name] {
                             auto* q = shell->qd();
@@ -3720,7 +3803,7 @@ void register_verification_arcs(ShellT* the_shell) {
                             const double o1 = q->energy_pred();
                             q->set_field(0.0);  // re-relax at B = 0
                             poll_until(
-                                shell, 1000, 0,
+                                shell, 160, 0,
                                 [shell] { return !shell->qd()->relaxing(); },
                                 [shell, name, e1, o1] {
                                     auto* q2 = shell->qd();
@@ -3759,7 +3842,7 @@ void register_verification_arcs(ShellT* the_shell) {
                     shell->set_time_scale(kTimeScaleMax);
                     ml->prepare(1);  // atlas: 1sigma_g, then 1sigma_u*
                     poll_until(
-                        shell, 2000, 60000,
+                        shell, 160, 60000,
                         [shell] { return shell->ml()->prepared(1); },
                         [shell, name] {
                             auto* m = shell->ml();
@@ -3809,7 +3892,7 @@ void register_verification_arcs(ShellT* the_shell) {
                     shell->set_time_scale(kTimeScaleMax);
                     ml->prepare(2);  // chain: sigma_g, sigma_u*, pi_u
                     poll_until(
-                        shell, 2000, 300000,
+                        shell, 160, 300000,
                         [shell] { return shell->ml()->prepared(2); },
                         [shell, name] {
                             auto* m = shell->ml();
@@ -4098,10 +4181,10 @@ void register_verification_arcs(ShellT* the_shell) {
                     return;
                 }
                 shell->set_time_scale(kTimeScaleMax);
-                shell->sched().after(120000, [shell, name] {
+                const auto finish = [shell, name] {
                     auto* r = shell->director().rutherford();
                     const double rmin = r->turning_point();
-                    const double closest = r->closest_approach();  // min <r> seen
+                    const double closest = r->closest_approach();
                     const double back = r->backscattered_fraction();
                     const bool approached =
                         closest > 0.8 * rmin && closest < 28.0;
@@ -4113,7 +4196,17 @@ void register_verification_arcs(ShellT* the_shell) {
                                  name, rmin, closest, back,
                                  pass ? "PASS" : "FAIL");
                     shell->request_exit(pass ? 0 : 1);
-                });
+                };
+                poll_until(
+                    shell, 320, 120000,
+                    [shell] {
+                        auto* r = shell->director().rutherford();
+                        const double rmin = r->turning_point();
+                        const double closest = r->closest_approach();
+                        return closest > 0.8 * rmin && closest < 28.0 &&
+                               r->backscattered_fraction() > 0.1;
+                    },
+                    finish, finish);
             });
         }},
 
@@ -4122,13 +4215,22 @@ void register_verification_arcs(ShellT* the_shell) {
         // classically-forbidden transmitted fraction in a sane band.
         {"--selftest-tunnel", +[](ShellT* shell, const char* name) {
             run_when_manifold_ready(shell, [shell, name] {
-                shell->sched().after(180000, [shell, name] {
+                shell->set_time_scale(kTimeScaleMax);
+                const auto finish = [shell, name] {
                     const double t = shell->tn()->transmitted_max();
                     const bool pass = t > 1e-3 && t < 0.9;
                     std::fprintf(stderr, "%s: max T = %.4f  [%s]\n", name, t,
                                  pass ? "PASS" : "FAIL");
                     shell->request_exit(pass ? 0 : 1);
-                });
+                };
+                poll_until(
+                    shell, 320, 180000,
+                    [shell] {
+                        const double t = shell->tn()->transmitted_max();
+                        return shell->director().sim_time() >= 110.0 &&
+                               t > 1e-3 && t < 0.9;
+                    },
+                    finish, finish);
             });
         }},
     };

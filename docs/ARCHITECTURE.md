@@ -101,8 +101,11 @@ Contracts every family obeys:
 - **Pacing:** `tick()` supplies at most ONE tick's worth of steps
   (`pending = min(pending + per_tick, per_tick)`) — catch-up ticks drop
   instead of bundling; `run_frame()` consumes all pending once per paint.
-  The Time-scale dial multiplies steps per frame (`dt` untouched, clamp
-  1..16) and is the ONLY pacing multiplier — no mode may add a hidden one.
+  For physical real-time evolution, the Time-scale dial multiplies steps per
+  frame (`dt` untouched, clamp 1..16) and is the ONLY real-time pacing
+  multiplier. Imaginary-time relaxation (an eigenstate solver procedure, not
+  real-time dynamics) is decoupled from display `time_scale` and runs dedicated
+  multi-step solver batches per frame.
 - **Real time = x1:** `ScenarioDirector::set_real_time()` is a non-virtual
   NVI wrapper — `do_set_real_time()` then `set_time_scale(1)` — so every
   route back to real time structurally clears the dial.

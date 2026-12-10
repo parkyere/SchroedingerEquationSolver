@@ -2619,8 +2619,28 @@ bool check_engine_mirror_project(ses_vk::DeviceContext& ctx) {
             batch_diff,
             static_cast<double>(std::abs(single_out[i] - batch_out[i])));
     }
-    const double gain_diff = std::abs(single_gain - batch_gain);
-    const double e_diff = std::abs(single_st.energy - batch_st.energy);
+    // 3-arg 1D-separable set_relax_tables(half_w, dtau, dV) parity against 4-arg.
+    const std::vector<double> half_only =
+        ses::half_potential_relax_weight(v, dtau);
+    if (!engine.set_relax_tables(half_only, dtau, g.cell_volume()) ||
+        !engine.upload_state(psi0.data())) {
+        return false;
+    }
+    double sep_gain = 0.0;
+    const ses_vk::Engine::RelaxStats sep_st = engine.relax_step(5, &sep_gain);
+    std::vector<float> sep_out;
+    if (!engine.readback(sep_out)) {
+        return false;
+    }
+    for (std::size_t i = 0; i < single_out.size(); ++i) {
+        batch_diff = std::max(
+            batch_diff,
+            static_cast<double>(std::abs(single_out[i] - sep_out[i])));
+    }
+    const double gain_diff = std::max(std::abs(single_gain - batch_gain),
+                                      std::abs(single_gain - sep_gain));
+    const double e_diff = std::max(std::abs(single_st.energy - batch_st.energy),
+                                   std::abs(single_st.energy - sep_st.energy));
     const bool pass = worst_proj < 1e-6 && cap_err < 1e-6 &&
                       batch_diff == 0.0 && gain_diff < 1e-14 && e_diff < 1e-14;
     std::printf("engine mirror/capture/batch-relax (raw Vulkan): proj=%.3e "

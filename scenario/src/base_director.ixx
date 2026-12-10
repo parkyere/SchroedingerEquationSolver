@@ -45,6 +45,7 @@ enum class BaseStepping { RealTime, Relaxing, RelaxingExcited };
 
 constexpr int kBaseStepsPerTick = 1;
 constexpr int kBaseRelaxStepsPerTick = 1;
+constexpr int kBaseRelaxStepsPerFrame = 16;
 constexpr double kBaseRelaxDtau = 0.05;
 constexpr double kBaseIsoFraction = 0.25;
 constexpr double kBaseMeasureSigma = 1.25;  // Bohr
@@ -186,9 +187,12 @@ public:
 
     void tick() override {
         if (use_gpu_path()) {
-            // ONE tick's supply per frame (catch-up drops); time_scale_ is the
-            // ONLY pacing dial -- no mode may add a hidden multiplier.
-            const int per_tick = steps_per_tick() * time_scale_;
+            // ONE tick's supply per frame (catch-up drops). Real-time display
+            // pacing follows time_scale_; imaginary-time relaxation is an
+            // eigenstate solver procedure decoupled from display time_scale_.
+            const int per_tick = stepping_ == BaseStepping::RealTime
+                                     ? steps_per_tick() * time_scale_
+                                     : relax_steps_per_frame();
             pending_gpu_steps_ =
                 pending_after_tick(pending_gpu_steps_, per_tick);
             if (++ticks_ % 10 == 0) {
@@ -405,6 +409,9 @@ protected:
     virtual void before_step_batch(int) {}  // run_frame, before a real-time batch
     virtual void after_step_batch() {}   // run_frame, after a real-time batch
     virtual int steps_per_tick() const { return kBaseStepsPerTick; }
+    virtual int relax_steps_per_frame() const {
+        return kBaseRelaxStepsPerFrame;
+    }
     virtual bool relax_allowed() const { return true; }
 
     static bool take(bool& flag) { return std::exchange(flag, false); }
@@ -828,10 +835,9 @@ protected:
             return true;
         }
         const double dtau = relax_dtau();
-        const ses::ImaginaryTimePropagator3D relaxer{sim_.grid(),
-                                                     relax_potential(), dtau};
-        if (!engine_.set_relax_tables(relaxer.half_potential_weight(),
-                                      relaxer.kinetic_weight(), dtau,
+        const std::vector<double> half_w =
+            ses::half_potential_relax_weight(relax_potential(), dtau);
+        if (!engine_.set_relax_tables(half_w, dtau,
                                       sim_.grid().cell_volume())) {
             std::fprintf(stderr, "engine: relax table upload failed\n");
             return false;
