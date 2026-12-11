@@ -559,5 +559,53 @@ TEST(BenzeneDirector, GpuRelaxationPacingIsDecoupledFromUnitRealTimeScale) {
     d.release_gpu();
 }
 
+TEST(BenzeneDirector, FailedChiralActivationMidRelaxCancelsRelaxCleanly) {
+    ses_vk::DeviceContext ctx;
+    const ses_vk::Boot boot = ctx.create(false);
+    if (boot == ses_vk::Boot::no_driver) {
+        GTEST_SKIP() << "no Vulkan driver";
+    }
+    ASSERT_EQ(boot, ses_vk::Boot::ok);
+
+    ses_shell::BenzeneDirector d;
+    ses_shell::MoleculeApi* ml = d.molecule();
+    ASSERT_NE(ml, nullptr);
+    d.init_compute(ctx, true, 0);
+    if (!d.gpu_ok()) {
+        d.release_gpu();
+        GTEST_SKIP() << "256^3 GPU engine unavailable";
+    }
+
+    for (const int rung : {13, 14}) {
+        ml->prepare(rung);
+        for (int f = 0; f < 200 && ml->pending() >= 0; ++f) {
+            d.tick();
+            d.run_frame();
+        }
+        ASSERT_TRUE(ml->prepared(rung));
+    }
+
+    // Start relaxing rung 12 so krylov_ and cursor_.pending() are live, then
+    // trigger a readback failure inside prepare_chiral(13, +1)'s first
+    // coupling readback (copy_into_psi consumes 1 begin; readback hits the
+    // injected failure).
+    ml->prepare(12);
+    ASSERT_EQ(ml->pending(), 12);
+    d.tick();
+    d.run_frame();
+    ASSERT_EQ(ml->pending(), 12);
+
+    // activate_chiral runs copy_into_psi (#0), scale (#1), add_state_into_psi
+    // (#2), then norm_and_peak (#3): failing #3 forces activate_chiral to
+    // abort and return false.
+    ctx.fault.begin_fail_after = 3;
+    EXPECT_FALSE(ml->prepare_chiral(13, +1));
+    ctx.fault.begin_fail_after = -1;
+    EXPECT_EQ(ml->pending(), -1);
+    EXPECT_EQ(d.title_text().find("relaxing"), std::string::npos);
+
+    d.release_gpu();
+}
+
 
 }  // namespace

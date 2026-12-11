@@ -62,4 +62,27 @@ TEST(Qdot2DDirector, RelaxationPacingIsDecoupledFromRealTimeScaleAndCancelsGrab)
     EXPECT_TRUE(d1.qdot()->relaxing());
 }
 
+TEST(Qdot2DDirector, StationaryGrabFreezesEvolutionAndDoesNotRemeshDisplay) {
+    ses_shell::Qdot2DDirector d;
+    ses_shell::QdotApi* q = d.qdot();
+    ASSERT_NE(q, nullptr);
+    q->begin_grab(0.0, 3.0);
+    d.run_frame();
+    (void)d.take_mesh_dirty();
+    (void)d.take_volume_written();
+    const double t0 = d.sim_time();
+    d.tick();
+    d.run_frame();
+    EXPECT_DOUBLE_EQ(d.sim_time(), t0);
+    EXPECT_FALSE(d.take_mesh_dirty());
+    EXPECT_FALSE(d.take_volume_written());
+
+    q->relax_ground();
+    ASSERT_TRUE(q->relaxing());
+    d.set_time_scale(16);
+    d.set_real_time();
+    EXPECT_FALSE(q->relaxing());
+    EXPECT_EQ(d.time_scale(), 1);
+}
+
 }  // namespace

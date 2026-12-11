@@ -37,4 +37,15 @@ TEST(Corral2DDirector, RelaxationPacingIsDecoupledFromRealTimeScale) {
     EXPECT_DOUBLE_EQ(d1.corral()->confinement(), d16.corral()->confinement());
 }
 
+TEST(Corral2DDirector, SetRealTimeExitsRelaxationAndRestoresUnitScale) {
+    ses_shell::Corral2DDirector d;
+    ASSERT_TRUE(d.corral()->relaxing());
+    d.set_time_scale(16);
+    (void)d.take_title_dirty();
+    d.set_real_time();
+    EXPECT_FALSE(d.corral()->relaxing());
+    EXPECT_EQ(d.time_scale(), 1);
+    EXPECT_TRUE(d.take_title_dirty());
+}
+
 }  // namespace
