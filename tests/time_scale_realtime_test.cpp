@@ -118,14 +118,15 @@ TEST(HydrogenResetAndRotate, PausedMutationsDirtyTitleUpdatePeakAndSeparateConti
     h->set_bfield_b(0.0);
     h->set_decay(false);
 
-    // Paused energy collapse on (1s + 6h_+5)/sqrt(2) must immediately refresh
-    // peak() to the collapsed eigenstate instead of holding the pre-collapse peak.
-    h->debug_prepare_superposition(0, 90);
+    // Paused energy collapse on cusp-free (2p_z + 6h_+5)/sqrt(2) must
+    // immediately refresh peak() to the collapsed eigenstate (~2x on 2p_z or
+    // ~1e-3x on 6h_+5) instead of holding the pre-collapse superposition peak.
+    h->debug_prepare_superposition(3, 90);
     const double peak_super = d.peak();
-    ASSERT_GT(peak_super, 0.01);
+    ASSERT_GT(peak_super, 1e-3);
     h->measure_energy_now();
     d.run_frame();
-    EXPECT_GT(std::abs(d.peak() - peak_super), 0.2 * peak_super);
+    EXPECT_GT(std::abs(d.peak() - peak_super), 0.8 * peak_super);
 
     // Partial m measurement: continuum ("outside tracked manifold") sentinel
     // must stay disjoint from valid magnetic quantum numbers m in [-5, +5]
