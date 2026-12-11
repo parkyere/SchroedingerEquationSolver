@@ -85,16 +85,21 @@ public:
         fire();
     }
 
-    // B = 0 spectral scene: GPU is the split-operator Engine at nz = 1 (VkFFT
-    // 2D), certified by vkcheck check_engine_planar. The right-edge CAP tally
-    // (transmitted fraction) is a delicate contract, so the CAP + tally stay on
-    // the CPU exactly as before; only the propagation moves to the GPU.
+    // B = 0 spectral scene: GPU runs the split-operator Engine at nz = 1 (VkFFT
+    // 2D) with batched pre-absorber weighted-norm CAP tallying + CAP damping on
+    // the device (one submission per frame instead of per-step PCIe roundtrips).
     void init_compute(ses_vk::DeviceContext& ctx, bool device_ok,
                       std::int64_t /*free_vram*/) override {
         compute_attempted_ = true;
-        eng_ok_ = device_ok &&
-                  eng_.initialize(ctx, phys_grid_, ses_vk::engine_blobs(kQp2dN),
-                                  v_, kQp2dDt, psi_.data());
+        if (device_ok &&
+            eng_.initialize(ctx, phys_grid_, ses_vk::engine_blobs(kQp2dN),
+                            v_, kQp2dDt, psi_.data())) {
+            eng_ok_ = eng_.set_absorber(cap_) &&
+                      eng_.set_tally_weights(build_tally_weights());
+            if (!eng_ok_) {
+                eng_.destroy();
+            }
+        }
         eng_dirty_ = false;
     }
     void release_gpu() override {
@@ -176,13 +181,11 @@ protected:
         rebuild_surface(psi_, kQp2dSurfH, kQp2dMeshStride);
     }
 
-    // right-of-wall CAP absorption tallied as transmitted fraction. The GPU
-    // does the propagation; the CAP edits psi_ on the CPU each step (contract
-    // parity), so re-upload before the next GPU step.
-    // The GPU path is left at the first call that fails, with psi_ still the
-    // last state that is known good; the CPU finishes the batch from there.
-    // A refused readback leaves rb_ as it was (empty on the first batch):
-    // never unpack it, and never tally the CAP on a state that did not step.
+    // Right-of-wall CAP absorption tallied as transmitted fraction. On the GPU,
+    // step_and_tally batches all `n` Strang steps, pre-absorber weighted-norm
+    // tallies, and CAP damping into a single submission, followed by one
+    // end-of-frame readback for surface meshing; any failure leaves psi_ at the
+    // last known-good state and finishes on the CPU.
     void do_steps(int n) override {
         if (eng_ok_ && eng_.device_lost()) {
             eng_ok_ = false;
@@ -194,22 +197,20 @@ protected:
                 eng_ok_ = false;
             }
         }
-        int left = n;
-        while (eng_ok_ && left > 0) {
-            eng_.step(1);
-            if (!eng_.readback(rb_)) {
+        bool stepped = false;
+        if (eng_ok_) {
+            double gained = 0.0;
+            if (eng_.step_and_tally(n, {.absorb = true}, &gained) &&
+                eng_.readback(rb_)) {
+                unpack_interleaved(rb_.data(), psi_.data());
+                transmitted_ += gained;
+                stepped = true;
+            } else {
                 eng_ok_ = false;
-                break;
-            }
-            unpack_interleaved(rb_.data(), psi_.data());
-            apply_cap_and_tally();
-            --left;
-            if (!eng_.upload_state(psi_.data())) {  // psi_ damped: re-sync
-                eng_ok_ = false;  // the damped psi_ is the truth; the CPU goes on
             }
         }
-        if (!eng_ok_) {
-            for (int s = 0; s < left; ++s) {
+        if (!stepped) {
+            for (int s = 0; s < n; ++s) {
                 prop_->step(psi_, 1);
                 apply_cap_and_tally();
             }
@@ -219,6 +220,22 @@ protected:
     }
 
 private:
+    std::vector<double> build_tally_weights() const {
+        const double cell = phys_grid_.x.spacing() * phys_grid_.y.spacing() *
+                            phys_grid_.z.spacing();
+        std::vector<double> w(cap_.size(), 0.0);
+        for (int j = 0; j < kQp2dN; ++j) {
+            const std::size_t row = static_cast<std::size_t>(j) * kQp2dN;
+            for (int i = 0; i < kQp2dN; ++i) {
+                const std::size_t c = row + static_cast<std::size_t>(i);
+                const double m = cap_[c];
+                if (m < 1.0 && phys_grid_.x.coord(i) > kQp2dWallHi) {
+                    w[c] = (1.0 - m * m) * cell;
+                }
+            }
+        }
+        return w;
+    }
     void apply_cap_and_tally() {
         const double cell = phys_grid_.x.spacing() * phys_grid_.y.spacing() *
                             phys_grid_.z.spacing();

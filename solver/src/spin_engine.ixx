@@ -73,11 +73,11 @@ public:
         }
         const int n_sites = ses::kExactSites;
         // 2*sites (half+full field) + bonds; +3 reduce/sample/collapse
-        // +4 Chebyshev (2 matvec + first + next; next uses a dynamic UBO).
+        // +8 Chebyshev (state matvec + first + 3-slot ring of matvec + next).
         const int n_sets = 2 * n_sites + nbonds_;
-        if (!arena_.create(ctx, static_cast<std::uint32_t>(n_sets + 7),
-                           static_cast<std::uint32_t>(n_sets + 20),
-                           static_cast<std::uint32_t>(n_sets + 6), 1)) {
+        if (!arena_.create(ctx, static_cast<std::uint32_t>(n_sets + 11),
+                           static_cast<std::uint32_t>(n_sets + 34),
+                           static_cast<std::uint32_t>(n_sets + 10), 3)) {
             return false;
         }
         site_ubo_.resize(static_cast<std::size_t>(n_sites));
@@ -252,25 +252,38 @@ public:
                                VK_WHOLE_SIZE);
         }
         mv_state_set_ = arena_.allocate(ctx, ham_k_.set_layout());
-        mv_cur_set_ = arena_.allocate(ctx, ham_k_.set_layout());
         first_set_ = arena_.allocate(ctx, first_k_.set_layout());
-        next_set_ = arena_.allocate(ctx, next_k_.set_layout());
-        if (mv_state_set_ == VK_NULL_HANDLE || mv_cur_set_ == VK_NULL_HANDLE ||
-            first_set_ == VK_NULL_HANDLE || next_set_ == VK_NULL_HANDLE) {
+        if (mv_state_set_ == VK_NULL_HANDLE || first_set_ == VK_NULL_HANDLE) {
             return false;
         }
         write_matvec_set(ctx, mv_state_set_, state_.buf);
-        write_matvec_set(ctx, mv_cur_set_, t_cur_.buf);
         arena_.write_buffer(ctx, first_set_, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, state_.buf);
         arena_.write_buffer(ctx, first_set_, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, hbuf_.buf);
         arena_.write_buffer(ctx, first_set_, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, t_cur_.buf);
         arena_.write_buffer(ctx, first_set_, 3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, result_.buf);
         arena_.write_buffer(ctx, first_set_, 4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, first_ubo_.buf, sizeof(ChebFirst));
-        arena_.write_buffer(ctx, next_set_, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, hbuf_.buf);
-        arena_.write_buffer(ctx, next_set_, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, t_prev_.buf);
-        arena_.write_buffer(ctx, next_set_, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, t_next_.buf);
-        arena_.write_buffer(ctx, next_set_, 3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, result_.buf);
-        arena_.write_buffer(ctx, next_set_, 4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, cheb_dyn_ubo_.buf, kChebSlot);
+        const VkBuffer ring[3] = {t_prev_.buf, t_cur_.buf, t_next_.buf};
+        for (int r = 0; r < 3; ++r) {
+            mv_ring_set_[r] = arena_.allocate(ctx, ham_k_.set_layout());
+            next_ring_set_[r] = arena_.allocate(ctx, next_k_.set_layout());
+            if (mv_ring_set_[r] == VK_NULL_HANDLE ||
+                next_ring_set_[r] == VK_NULL_HANDLE) {
+                return false;
+            }
+            write_matvec_set(ctx, mv_ring_set_[r], ring[(r + 1) % 3]);
+            arena_.write_buffer(ctx, next_ring_set_[r], 0,
+                                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, hbuf_.buf);
+            arena_.write_buffer(ctx, next_ring_set_[r], 1,
+                                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, ring[r]);
+            arena_.write_buffer(ctx, next_ring_set_[r], 2,
+                                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                ring[(r + 2) % 3]);
+            arena_.write_buffer(ctx, next_ring_set_[r], 3,
+                                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, result_.buf);
+            arena_.write_buffer(ctx, next_ring_set_[r], 4,
+                                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+                                cheb_dyn_ubo_.buf, kChebSlot);
+        }
         ready_ = true;
         return true;
     }
@@ -294,6 +307,12 @@ public:
         reduce_set_ = VK_NULL_HANDLE;
         sample_set_ = VK_NULL_HANDLE;
         collapse_set_ = VK_NULL_HANDLE;
+        mv_state_set_ = VK_NULL_HANDLE;
+        first_set_ = VK_NULL_HANDLE;
+        for (int r = 0; r < 3; ++r) {
+            mv_ring_set_[r] = VK_NULL_HANDLE;
+            next_ring_set_[r] = VK_NULL_HANDLE;
+        }
         arena_.destroy(*ctx_);
         site_k_.destroy(*ctx_);
         bond_k_.destroy(*ctx_);
@@ -497,20 +516,14 @@ public:
         vkCmdDispatch(cb, groups, 1, 1);
         barrier_compute_to_compute(cb);
         for (int k = 2; k <= K; ++k) {
-            ham_k_.bind(cb, mv_cur_set_);  // hbuf = H*T_{k-1}
+            const int r = (k - 2) % 3;
+            ham_k_.bind(cb, mv_ring_set_[r]);  // hbuf = H*T_{k-1}
             vkCmdDispatch(cb, groups, 1, 1);
             barrier_compute_to_compute(cb);
-            next_k_.bind(cb, next_set_,
+            next_k_.bind(cb, next_ring_set_[r],
                          static_cast<std::uint32_t>(k) * kChebSlot);
-            vkCmdDispatch(cb, groups, 1, 1);  // T_k -> t_next, result += c_k T_k
-            barrier_compute_to_transfer(cb);
-            vkCmdCopyBuffer(cb, t_cur_.buf, t_prev_.buf, 1, &full);
-            memory_barrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                           VK_ACCESS_2_TRANSFER_READ_BIT,
-                           VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                           VK_ACCESS_2_TRANSFER_WRITE_BIT);
-            vkCmdCopyBuffer(cb, t_next_.buf, t_cur_.buf, 1, &full);
-            barrier_transfer_to_compute(cb);
+            vkCmdDispatch(cb, groups, 1, 1);  // T_k -> ring[(r+2)%3], result += c_k T_k
+            barrier_compute_to_compute(cb);
         }
         memory_barrier(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                        VK_ACCESS_2_SHADER_WRITE_BIT,
@@ -781,9 +794,11 @@ private:
     Buffer t_prev_{}, t_cur_{}, t_next_{}, hbuf_{}, result_{};
     Buffer bonds_buf_{}, matvec_ubo_{}, first_ubo_{}, cheb_dyn_ubo_{};
     VkDescriptorSet mv_state_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet mv_cur_set_ = VK_NULL_HANDLE;
     VkDescriptorSet first_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet next_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet mv_ring_set_[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                       VK_NULL_HANDLE};
+    VkDescriptorSet next_ring_set_[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                         VK_NULL_HANDLE};
     double f_bx_ = 0.0, f_by_ = 0.0, f_bz_ = 0.0, f_j_ = 0.0;
     double dt_ = 0.0;
     bool has_field_ = false;

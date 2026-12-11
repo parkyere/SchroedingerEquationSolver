@@ -33,11 +33,12 @@ public:
         : grid_(cfg.grid),
           dt_(cfg.dt),
           potential_(std::move(cfg.potential)),
-          propagator_(cfg.grid, potential_, cfg.dt),
-          psi_(gaussian_wavepacket(cfg.grid, cfg.r0, cfg.sigma, cfg.k0)) {}
+          psi_(gaussian_wavepacket(cfg.grid, cfg.r0, cfg.sigma, cfg.k0)) {
+        assert(static_cast<int>(potential_.size()) == grid_.size());
+    }
 
     void advance(int nsteps) {
-        propagator_.step(psi_, nsteps);
+        ensure_propagator().step(psi_, nsteps);
         steps_ += nsteps;
     }
 
@@ -66,7 +67,7 @@ public:
     const Grid3D& grid() const noexcept { return grid_; }
     const Field3D& psi() const noexcept { return psi_; }
     const std::vector<double>& potential() const noexcept { return potential_; }
-    const SplitOperator3D& propagator() const noexcept { return propagator_; }
+    const SplitOperator3D& propagator() const { return ensure_propagator(); }
 
     // Inject a GPU-evolved field back into this CPU session.
     void set_psi(const Field3D& psi) {
@@ -76,10 +77,17 @@ public:
     std::vector<double> density() const { return probability_density(psi_); }
 
 private:
+    const SplitOperator3D& ensure_propagator() const {
+        if (!propagator_) {
+            propagator_.emplace(grid_, potential_, dt_);
+        }
+        return *propagator_;
+    }
+
     Grid3D grid_;
     double dt_;
     std::vector<double> potential_;
-    SplitOperator3D propagator_;
+    mutable std::optional<SplitOperator3D> propagator_;
     Field3D psi_;
     long long steps_ = 0;
     std::optional<ImaginaryTimePropagator3D> relaxer_;

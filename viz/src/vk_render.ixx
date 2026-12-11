@@ -515,17 +515,19 @@ public:
         }
 
         // Glassy marker balls: depth-test on, depth-write off, drawn after the
-        // overlays so the arrows and rings inside stay readable through them.
-        if (in.marker_count > 0 && marker_vertex_count_ > 0 &&
+        // overlays as instanced unit spheres (no per-frame VBO rebuild/idle).
+        if (marker_instance_count_ > 0 && marker_vertex_count_ > 0 &&
             marker_pipe_ != VK_NULL_HANDLE) {
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
                               marker_pipe_);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     mesh_pl_, 0, 1, &scene_set_, 0,
                                     nullptr);
-            vkCmdBindVertexBuffers(cb, 0, 1, &marker_vbuf_.buf, &zero_off);
+            const VkBuffer vbs[2] = {marker_vbuf_.buf, marker_inst_vbuf_.buf};
+            const VkDeviceSize offs[2] = {0, 0};
+            vkCmdBindVertexBuffers(cb, 0, 2, vbs, offs);
             vkCmdDraw(cb, static_cast<std::uint32_t>(marker_vertex_count_),
-                      1, 0, 0);
+                      static_cast<std::uint32_t>(marker_instance_count_), 0, 0);
         }
 
         // XYZ gizmo, bottom-left corner, over both views. Its viewport depth
@@ -655,6 +657,7 @@ public:
         ctx_->destroy_buffer(&scene_ubuf_);
         ctx_->destroy_buffer(&gizmo_ubuf_);
         ctx_->destroy_buffer(&volume_ubuf_);
+        ctx_->destroy_buffer(&marker_inst_vbuf_);
         ctx_->destroy_buffer(&marker_vbuf_);
         ctx_->destroy_buffer(&gizmo_vbuf_);
         ctx_->destroy_buffer(&cube_vbuf_);
@@ -696,11 +699,8 @@ public:
         particles_set_ = VK_NULL_HANDLE;
         flow_set_ = VK_NULL_HANDLE;
         overlay_set_ = VK_NULL_HANDLE;
-        // Marker memo trio: a byte-identical default marker list on the next
-        // scene would otherwise skip ensure_marker_vbuf's rebuild and draw
-        // from the destroyed (VK_NULL_HANDLE) vertex buffer.
-        marker_cached_count_ = -1;
         marker_vertex_count_ = 0;
+        marker_instance_count_ = 0;
         ctx_ = nullptr;
     }
 
@@ -1230,18 +1230,21 @@ private:
             blobs.slice_vert, blobs.slice_frag, vol_pl_, nullptr, nullptr, 0,
             /*depth=*/false, VK_CULL_MODE_NONE, kBlendPremultiplied,
             VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-        const VkVertexInputBindingDescription marker_bind{
-            0, ses::kShellStride * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX};
-        const VkVertexInputAttributeDescription marker_attrs[3] = {
+        const VkVertexInputBindingDescription marker_binds[2] = {
+            {0, 6 * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX},
+            {1, 8 * sizeof(float), VK_VERTEX_INPUT_RATE_INSTANCE},
+        };
+        const VkVertexInputAttributeDescription marker_attrs[4] = {
             {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
             {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 3 * sizeof(float)},
-            {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 6 * sizeof(float)},
+            {2, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
+            {3, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 4 * sizeof(float)},
         };
         marker_pipe_ = build_pipeline(
-            blobs.marker_vert, blobs.marker_frag, mesh_pl_, &marker_bind,
-            marker_attrs, 3,
+            blobs.marker_vert, blobs.marker_frag, mesh_pl_, marker_binds,
+            marker_attrs, 4,
             /*depth=*/true, VK_CULL_MODE_NONE, kBlendPremultiplied,
-            VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, DepthWrite::Off);
+            VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, DepthWrite::Off, 2);
         return mesh_pipe_ != VK_NULL_HANDLE && volume_pipe_ != VK_NULL_HANDLE &&
                slice_pipe_ != VK_NULL_HANDLE &&
                marker_pipe_ != VK_NULL_HANDLE;
@@ -1257,7 +1260,8 @@ private:
                               std::uint32_t attr_count, bool depth,
                               VkCullModeFlags cull, BlendMode blend,
                               VkPrimitiveTopology topo,
-                              DepthWrite depth_write = DepthWrite::Follow) {
+                              DepthWrite depth_write = DepthWrite::Follow,
+                              std::uint32_t bind_count = 0) {
         VkShaderModule vs = make_module(vs_blob.data, vs_blob.size);
         VkShaderModule fs = make_module(fs_blob.data, fs_blob.size);
         if (vs == VK_NULL_HANDLE || fs == VK_NULL_HANDLE) {
@@ -1283,7 +1287,8 @@ private:
         VkPipelineVertexInputStateCreateInfo vin{};
         vin.sType =
             VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-        vin.vertexBindingDescriptionCount = (bind != nullptr) ? 1 : 0;
+        vin.vertexBindingDescriptionCount =
+            (bind == nullptr) ? 0 : (bind_count > 0 ? bind_count : 1);
         vin.pVertexBindingDescriptions = bind;
         vin.vertexAttributeDescriptionCount = attr_count;
         vin.pVertexAttributeDescriptions = attrs;
@@ -1814,53 +1819,72 @@ private:
         return true;
     }
 
-    // Glass-shell marker balls (both views): one combined triangle soup of
-    // UV-spheres (ses::shell_soup). Rebuilt when a ball's geometry, colour
-    // or opacity changes: every frame while a rotor scene moves the nuclei
-    // or a dial is dragged, device-idle wait included (backlog C: instanced
-    // unit spheres).
+    // Glass-shell marker balls (both views): drawn as instanced unit spheres
+    // from one static unit-sphere VBO + a persistent 2 KB host-mapped instance
+    // VBO (zero vkDeviceWaitIdle or CPU sphere tessellation per frame).
     bool ensure_marker_vbuf(const FrameInput& in) {
+        marker_instance_count_ = 0;
+        if (marker_vbuf_.buf == VK_NULL_HANDLE ||
+            marker_inst_vbuf_.mapped == nullptr) {
+            return false;
+        }
         const int n = std::min(in.marker_count, kMaxMarkers);
-        const auto same_mesh = [](const Marker& a, const Marker& b) {
-            return a.x == b.x && a.y == b.y && a.z == b.z &&
-                   a.radius == b.radius && a.r == b.r && a.g == b.g &&
-                   a.b == b.b && a.opacity == b.opacity;
-        };
-        bool same = n == marker_cached_count_;
-        for (int m = 0; same && m < n; ++m) {
-            same = same_mesh(in.markers[m], marker_cached_[m]);
-        }
-        if (same) {
+        if (n <= 0) {
             return true;
         }
-        vkDeviceWaitIdle(ctx_->device);
-        ctx_->destroy_buffer(&marker_vbuf_);
-        marker_vertex_count_ = 0;
-        marker_cached_count_ = n;
-        for (int m = 0; m < n; ++m) {
-            marker_cached_[m] = in.markers[m];
-        }
-        if (n == 0) {
-            return true;
-        }
-        std::vector<ses::ShellBall> balls(static_cast<std::size_t>(n));
+        float* dst = static_cast<float*>(marker_inst_vbuf_.mapped);
+        int lit = 0;
         for (int m = 0; m < n; ++m) {
             const Marker& mk = in.markers[m];
-            balls[static_cast<std::size_t>(m)] = {
-                ses::Vec3d{mk.x, mk.y, mk.z}, mk.radius, mk.r, mk.g, mk.b,
-                mk.opacity};
+            if (!(mk.opacity > 0.0f) || !(mk.radius > 0.0f)) {
+                continue;
+            }
+            float* row = dst + static_cast<std::size_t>(lit) * 8u;
+            row[0] = mk.x;
+            row[1] = mk.y;
+            row[2] = mk.z;
+            row[3] = mk.radius;
+            row[4] = mk.r;
+            row[5] = mk.g;
+            row[6] = mk.b;
+            row[7] = mk.opacity;
+            ++lit;
         }
-        const std::vector<float> iv = ses::shell_soup(balls, 16, 24);
-        marker_vertex_count_ =
-            static_cast<int>(iv.size() / ses::kShellStride);
-        if (iv.empty()) {
-            return true;  // every ball at opacity 0
+        marker_instance_count_ = lit;
+        if (lit > 0) {
+            vmaFlushAllocation(ctx_->allocator, marker_inst_vbuf_.alloc, 0,
+                               static_cast<VkDeviceSize>(lit) * 8u *
+                                   sizeof(float));
         }
-        return upload_device_vbuf(&marker_vbuf_, iv.data(),
-                                  iv.size() * sizeof(float));
+        return true;
     }
 
     bool create_static_geometry() {
+        // Static unit UV sphere + persistent per-instance marker VBO.
+        {
+            const ses::Mesh unit =
+                ses::sphere_mesh(ses::Vec3d{0.0, 0.0, 0.0}, 1.0, 16, 24);
+            std::vector<float> uv;
+            uv.reserve(unit.vertices.size() * 6u);
+            for (std::size_t i = 0; i < unit.vertices.size(); ++i) {
+                const ses::Vec3d& p = unit.vertices[i];
+                const ses::Vec3d& n = unit.normals[i];
+                uv.push_back(static_cast<float>(p.x));
+                uv.push_back(static_cast<float>(p.y));
+                uv.push_back(static_cast<float>(p.z));
+                uv.push_back(static_cast<float>(n.x));
+                uv.push_back(static_cast<float>(n.y));
+                uv.push_back(static_cast<float>(n.z));
+            }
+            marker_vertex_count_ = static_cast<int>(unit.vertices.size());
+            if (!upload_device_vbuf(&marker_vbuf_, uv.data(),
+                                    uv.size() * sizeof(float)) ||
+                !ctx_->create_host_buffer(
+                    static_cast<VkDeviceSize>(kMaxMarkers) * 8u * sizeof(float),
+                    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &marker_inst_vbuf_)) {
+                return false;
+            }
+        }
         // XYZ gizmo: three colored arrows.
         {
             struct Axis {
@@ -2356,6 +2380,7 @@ private:
     Buffer gizmo_ubuf_{};
     Buffer volume_ubuf_{};
     Buffer marker_vbuf_{};
+    Buffer marker_inst_vbuf_{};
     Buffer gizmo_vbuf_{};
     Buffer cube_vbuf_{};
     Buffer zlabel_vbuf_{};
@@ -2366,8 +2391,7 @@ private:
     DeviceContext::Image phase_tex_{};
     DeviceContext::Image fallback_tex_{};
     int marker_vertex_count_ = 0;
-    int marker_cached_count_ = -1;  // -1: no list seen yet (force build)
-    Marker marker_cached_[kMaxMarkers]{};
+    int marker_instance_count_ = 0;
     int gizmo_vertex_count_ = 0;
     int mesh_vertex_count_ = 0;
 };

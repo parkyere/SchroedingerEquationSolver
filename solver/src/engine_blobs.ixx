@@ -32,6 +32,7 @@ module;
 #include <pack_half_spv.h>
 #include <unpack_half_spv.h>
 #include <mirror_project_spv.h>
+#include <weighted_norm_spv.h>
 #include <fft_line8_spv.h>
 #include <fft_line64_spv.h>
 #include <fft_line128_spv.h>
@@ -118,6 +119,8 @@ inline EngineKernels engine_blobs(int n) {
     b.unpack_size = k_unpack_half_spv_size;
     b.mirror_project = k_mirror_project_spv;
     b.mirror_project_size = k_mirror_project_spv_size;
+    b.weighted_norm = k_weighted_norm_spv;
+    b.weighted_norm_size = k_weighted_norm_spv_size;
     switch (n) {
         case 8:
             b.fft = k_fft_line8_spv;

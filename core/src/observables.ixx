@@ -367,32 +367,87 @@ inline void project_mirror_parity(Field3D& f, int axis, int sign) {
 }
 
 // Sector whose component has the lowest <H> among those holding at least
-// `floor` of the norm (fewer than two such: the heaviest one). For a level
-// pair split across two sectors that is the lower member when each component
-// is one level; `floor` keeps a trace of some deeper state from being taken
-// for one.
+// `floor` of the norm (fewer than two such: the heaviest one). Lattice mirror
+// flips i <-> (n - i) % n commute identically with the periodic DFT, so one 3D
+// FFT evaluates the kinetic and potential energy of every candidate sector
+// without allocating per-sector 3D fields.
 inline MirrorSector lowest_mirror_sector(const Field3D& f,
                                          const std::vector<double>& potential,
                                          double floor) {
     const std::array<MirrorSector, 8> sectors = mirror_sectors(f);
-    const auto heavy = [floor](const MirrorSector& s) {
-        return s.weight >= floor;
-    };
-    if (std::count_if(sectors.begin(), sectors.end(), heavy) < 2) {
+    std::array<int, 8> cands{};
+    int n_cand = 0;
+    for (int q = 0; q < 8; ++q) {
+        if (sectors[static_cast<std::size_t>(q)].weight >= floor) {
+            cands[static_cast<std::size_t>(n_cand++)] = q;
+        }
+    }
+    if (n_cand < 2) {
         return heaviest_mirror_sector(sectors);
     }
+
+    const Grid3D& g = f.grid();
+    std::array<double, 8> num_v{};
+    std::array<double, 8> den_x{};
+    for_each_cell(g, [&](int i, int j, int k) {
+        const std::size_t flat = static_cast<std::size_t>(g.flat(i, j, k));
+        std::complex<double> fx[8];
+        for (int m = 0; m < 8; ++m) {
+            fx[m] = f.data()[mirror_detail::image(g, i, j, k, m)];
+        }
+        const double v = potential[flat];
+        for (int c = 0; c < n_cand; ++c) {
+            const int q = cands[static_cast<std::size_t>(c)];
+            const MirrorSector& s = sectors[static_cast<std::size_t>(q)];
+            std::complex<double> acc{};
+            for (int m = 0; m < 8; ++m) {
+                acc += mirror_detail::character(m, s.sx, s.sy, s.sz) * fx[m];
+            }
+            const double w = std::norm(acc * 0.125);
+            num_v[static_cast<std::size_t>(q)] += v * w;
+            den_x[static_cast<std::size_t>(q)] += w;
+        }
+    });
+
+    Field3D phi = f;
+    fft(phi);
+    const std::vector<double> kx = wavenumbers(g.x);
+    const std::vector<double> ky = wavenumbers(g.y);
+    const std::vector<double> kz = wavenumbers(g.z);
+    std::array<double, 8> num_t{};
+    std::array<double, 8> den_k{};
+    for_each_cell(g, [&](int i, int j, int k) {
+        std::complex<double> fk[8];
+        for (int m = 0; m < 8; ++m) {
+            fk[m] = phi.data()[mirror_detail::image(g, i, j, k, m)];
+        }
+        const double kxx = kx[static_cast<std::size_t>(i)];
+        const double kyy = ky[static_cast<std::size_t>(j)];
+        const double kzz = kz[static_cast<std::size_t>(k)];
+        const double t_kin = 0.5 * (kxx * kxx + kyy * kyy + kzz * kzz);
+        for (int c = 0; c < n_cand; ++c) {
+            const int q = cands[static_cast<std::size_t>(c)];
+            const MirrorSector& s = sectors[static_cast<std::size_t>(q)];
+            std::complex<double> acc{};
+            for (int m = 0; m < 8; ++m) {
+                acc += mirror_detail::character(m, s.sx, s.sy, s.sz) * fk[m];
+            }
+            const double w = std::norm(acc * 0.125);
+            num_t[static_cast<std::size_t>(q)] += t_kin * w;
+            den_k[static_cast<std::size_t>(q)] += w;
+        }
+    });
+
     MirrorSector best;
     double best_energy = std::numeric_limits<double>::infinity();
-    for (const MirrorSector& s : sectors) {
-        if (!heavy(s)) {
-            continue;
-        }
-        Field3D part = f;
-        project_mirror_sector(part, s);
-        const double e = mean_energy(part, potential);
+    for (int c = 0; c < n_cand; ++c) {
+        const std::size_t uq =
+            static_cast<std::size_t>(cands[static_cast<std::size_t>(c)]);
+        const double e =
+            obs_ratio(num_v[uq], den_x[uq]) + obs_ratio(num_t[uq], den_k[uq]);
         if (e < best_energy) {
             best_energy = e;
-            best = s;
+            best = sectors[uq];
         }
     }
     return best;

@@ -4487,6 +4487,154 @@ bool check_engine_two_center_rotating_batch(ses_vk::DeviceContext& ctx) {
     return pass;
 }
 
+// Batched Lattice2DEngine::step_and_tap_column must reproduce step-by-step
+// step(1) + download() bitwise on both the tapped column history and final psi.
+bool check_lattice2d_column_tap(ses_vk::DeviceContext& ctx) {
+    const ses::Grid3D g{ses::Grid1D{-6.0, 6.0, 32},
+                        ses::Grid1D{-6.0, 6.0, 32},
+                        ses::Grid1D{-1.0, 1.0, 1}};
+    std::vector<double> v(static_cast<std::size_t>(g.size()), 0.0);
+    for (int j = 0; j < 32; ++j) {
+        for (int i = 14; i <= 16; ++i) {
+            if (std::abs(j - 16) <= 2) {
+                v[static_cast<std::size_t>(j * 32 + i)] = 8.0;
+            }
+        }
+    }
+    const std::vector<double> mask = ses::quadratic_cap_mask(g, 1.5, 2.0, 0.02);
+    const ses::Field3D psi0 = ses::gaussian_wavepacket(
+        g, ses::Vec3d{-2.5, 0.2, 0.0}, ses::Vec3d{1.1, 1.4, 1.0},
+        ses::Vec3d{1.5, 0.0, 0.0});
+    constexpr int kSteps = 12;
+    constexpr int kCol = 24;
+
+    ses_vk::Lattice2DEngine ref;
+    ses_vk::Lattice2DEngine bat;
+    if (!ref.initialize(ctx) || !ref.set_lattice(g, v, 0.02) ||
+        !ref.set_solenoid(0.7, 0.0, 0.0) || !ref.set_absorber(mask) ||
+        !ref.upload(psi0.data()) ||
+        !bat.initialize(ctx) || !bat.set_lattice(g, v, 0.02) ||
+        !bat.set_solenoid(0.7, 0.0, 0.0) || !bat.set_absorber(mask) ||
+        !bat.upload(psi0.data())) {
+        std::printf("lattice2d column tap: setup FAIL\n");
+        return false;
+    }
+
+    std::vector<float> ref_taps(static_cast<std::size_t>(kSteps * 32 * 2));
+    for (int s = 0; s < kSteps; ++s) {
+        ref.step(1);
+        if (!ref.download()) {
+            return false;
+        }
+        const float* st = ref.state();
+        for (int j = 0; j < 32; ++j) {
+            ref_taps[static_cast<std::size_t>((s * 32 + j) * 2)] =
+                st[(j * 32 + kCol) * 2];
+            ref_taps[static_cast<std::size_t>((s * 32 + j) * 2 + 1)] =
+                st[(j * 32 + kCol) * 2 + 1];
+        }
+    }
+    std::vector<float> bat_taps;
+    if (!bat.step_and_tap_column(kSteps, kCol, bat_taps)) {
+        std::printf("lattice2d column tap: batch FAIL\n");
+        return false;
+    }
+    const bool taps_eq = (bat_taps.size() == ref_taps.size()) &&
+                         std::memcmp(bat_taps.data(), ref_taps.data(),
+                                     ref_taps.size() * sizeof(float)) == 0;
+    const bool state_eq =
+        std::memcmp(bat.state(), ref.state(),
+                    static_cast<std::size_t>(g.size()) * 2u * sizeof(float)) ==
+        0;
+    const bool pass = taps_eq && state_eq;
+    std::printf("lattice2d batched column tap (raw Vulkan): taps_bitwise=%d "
+                "state_bitwise=%d  [%s]\n",
+                taps_eq ? 1 : 0, state_eq ? 1 : 0, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// Batched Engine::step_and_tally must match the CPU double SplitOperator3D +
+// pre-absorber CAP flux tally oracle on a planar 64x64x1 scattering grid.
+bool check_engine_weighted_tally(ses_vk::DeviceContext& ctx) {
+    const ses::Grid1D ax{-8.0, 8.0, 64};
+    const ses::Grid3D g{ax, ax, ses::Grid1D{-1.0, 1.0, 1}};
+    constexpr double kDt = 0.03;
+    constexpr double kWallHi = 0.5;
+    std::vector<double> v(static_cast<std::size_t>(g.size()), 0.0);
+    for (int j = 0; j < 64; ++j) {
+        for (int i = 0; i < 64; ++i) {
+            const double x = g.x.coord(i);
+            const double y = g.y.coord(j);
+            if (x >= 0.0 && x <= kWallHi && std::abs(y) > 2.0) {
+                v[static_cast<std::size_t>(j * 64 + i)] = 12.0;
+            }
+        }
+    }
+    const std::vector<double> cap = ses::quadratic_cap_mask(g, 2.5, 3.0, kDt);
+    const double cell = g.cell_volume();
+    std::vector<double> tally_w(cap.size(), 0.0);
+    for (int j = 0; j < 64; ++j) {
+        for (int i = 0; i < 64; ++i) {
+            const std::size_t c = static_cast<std::size_t>(j * 64 + i);
+            if (cap[c] < 1.0 && g.x.coord(i) > kWallHi) {
+                tally_w[c] = (1.0 - cap[c] * cap[c]) * cell;
+            }
+        }
+    }
+    ses::Field3D cpu = ses::gaussian_wavepacket(
+        g, ses::Vec3d{-2.5, 0.0, 0.0}, ses::Vec3d{1.1, 2.2, 1.0},
+        ses::Vec3d{3.5, 0.0, 0.0});
+    ses_vk::Engine eng;
+    ses_vk::Engine eng_split;
+    if (!eng.initialize(ctx, g, ses_vk::engine_blobs(64), v, kDt, cpu.data()) ||
+        !eng.set_absorber(cap) || !eng.set_tally_weights(tally_w) ||
+        !eng_split.initialize(ctx, g, ses_vk::engine_blobs(64), v, kDt,
+                              cpu.data()) ||
+        !eng_split.set_absorber(cap) || !eng_split.set_tally_weights(tally_w)) {
+        std::printf("engine weighted tally: setup FAIL\n");
+        return false;
+    }
+
+    constexpr int kSteps = 120;
+    double gpu_tally = 0.0;
+    std::vector<float> gpu_psi;
+    double split_a = 0.0;
+    double split_b = 0.0;
+    std::vector<float> split_psi;
+    if (!eng.step_and_tally(kSteps, {.absorb = true}, &gpu_tally) ||
+        !eng.readback(gpu_psi) ||
+        !eng_split.step_and_tally(50, {.absorb = true}, &split_a) ||
+        !eng_split.step_and_tally(kSteps - 50, {.absorb = true}, &split_b) ||
+        !eng_split.readback(split_psi)) {
+        std::printf("engine weighted tally: step_and_tally FAIL\n");
+        return false;
+    }
+    const double split_diff = std::abs(gpu_tally - (split_a + split_b));
+    const bool split_psi_eq = (gpu_psi == split_psi);
+
+    const ses::SplitOperator3D prop{g, v, kDt};
+    double cpu_tally = 0.0;
+    for (int s = 0; s < kSteps; ++s) {
+        prop.step(cpu, 1);
+        for (std::size_t c = 0; c < cap.size(); ++c) {
+            if (tally_w[c] > 0.0) {
+                cpu_tally += std::norm(cpu.data()[c]) * tally_w[c];
+            }
+            cpu.data()[c] *= cap[c];
+        }
+    }
+    const ErrStats cmp = compare_interleaved(gpu_psi.data(), cpu.data());
+    const double tally_err = std::abs(gpu_tally - cpu_tally);
+    const bool pass = cmp.max_err < cmp.tol(2e-4, 5e-5) && tally_err < 1e-4 &&
+                      cpu_tally > 0.1 && split_diff <= 1e-12 && split_psi_eq;
+    std::printf("engine batched weighted tally (raw Vulkan): tally=%.6f vs "
+                "cpu=%.6f (|diff|=%.2e), split_diff=%.2e, psi_eq=%d, "
+                "psi |diff|=%.2e  [%s]\n",
+                gpu_tally, cpu_tally, tally_err, split_diff,
+                split_psi_eq ? 1 : 0, cmp.max_err, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
 }  // namespace
 
 int main() {
@@ -4557,10 +4705,12 @@ int main() {
         {"lattice2d_step", check_lattice2d_step},
         {"lattice2d_relax", check_lattice2d_relax},
         {"lattice2d_absorb_solenoid", check_lattice2d_absorb_solenoid},
+        {"lattice2d_column_tap", check_lattice2d_column_tap},
         {"engine_step", check_engine_step},
         {"engine_planar", check_engine_planar},
         {"engine_planar_mass", check_engine_planar_mass},
         {"engine_absorber", check_engine_absorber},
+        {"engine_weighted_tally", check_engine_weighted_tally},
         {"engine_relax", check_engine_relax},
         {"engine_driven", check_engine_driven},
         {"engine_magnetic", check_engine_magnetic},

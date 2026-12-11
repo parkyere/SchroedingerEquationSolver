@@ -364,25 +364,31 @@ private:
                 eng_ok_ = false;
             }
         }
-        for (int s = 0; s < n; ++s) {
-            bool stepped = false;
-            if (eng_ok_) {
-                // GPU step + edge CAP (no renorm: norm = electron on stage).
-                // Read back every step for the screen integral; the CAP is on
-                // the GPU so the state stays in sync -- no re-upload.
-                eng_.step(1);
-                if (eng_.download()) {
-                    unpack_interleaved(eng_.state(), psi_.data());
-                    stepped = true;
-                } else {
-                    // Nothing came down: state() would show the staging
-                    // buffer's last use (possibly the solenoid's link phases
-                    // or the mask). psi_ is still the state before this
-                    // step; the CPU takes it from here.
-                    eng_ok_ = false;
+        bool stepped_gpu = false;
+        if (eng_ok_) {
+            // Batch all `n` steps + edge CAP + screen-column taps into one
+            // submission, downloading the full plane once at batch end.
+            if (eng_.step_and_tap_column(n, i_scr_, col_taps_)) {
+                unpack_interleaved(eng_.state(), psi_.data());
+                for (int s = 0; s < n; ++s) {
+                    const float* col =
+                        col_taps_.data() +
+                        static_cast<std::size_t>(s) *
+                            static_cast<std::size_t>(kDs2dNy) * 2u;
+                    for (int j = 0; j < kDs2dNy; ++j) {
+                        const double re = col[2 * j];
+                        const double im = col[2 * j + 1];
+                        screen_[static_cast<std::size_t>(j)] +=
+                            (re * re + im * im) * kDs2dDt;
+                    }
                 }
+                stepped_gpu = true;
+            } else {
+                eng_ok_ = false;
             }
-            if (!stepped) {
+        }
+        if (!stepped_gpu) {
+            for (int s = 0; s < n; ++s) {
                 prop_->step(psi_);
                 ses::parallel_for(kDs2dNy, [&](int j) {
                     const std::size_t row = static_cast<std::size_t>(j) *
@@ -393,10 +399,10 @@ private:
                             mask_[static_cast<std::size_t>(j * kDs2dNx + i)];
                     }
                 });
-            }
-            for (int j = 0; j < kDs2dNy; ++j) {
-                screen_[static_cast<std::size_t>(j)] +=
-                    std::norm(psi_(i_scr_, j, 0)) * kDs2dDt;
+                for (int j = 0; j < kDs2dNy; ++j) {
+                    screen_[static_cast<std::size_t>(j)] +=
+                        std::norm(psi_(i_scr_, j, 0)) * kDs2dDt;
+                }
             }
         }
         double pk = 0.0;
@@ -486,6 +492,7 @@ private:
     std::vector<double> wallv_;                    // wall potential (for engine)
     std::vector<double> mask_;
     std::vector<double> screen_;
+    std::vector<float> col_taps_;
     std::vector<float> staging_;
     std::vector<float> wall_curve_;
     std::vector<float> solenoid_curve_;

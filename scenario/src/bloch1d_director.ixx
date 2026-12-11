@@ -196,6 +196,14 @@ private:
         const double e_top = e_ref[static_cast<std::size_t>(kBl1dBands)];
         y_scale_ = 13.0 / std::max(e_top, 1e-6);
         y_off_ = 12.0;
+        std::vector<std::vector<double>> samples(
+            static_cast<std::size_t>(kBl1dQSamples));
+        for (int idx = 0; idx < kBl1dQSamples; ++idx) {
+            const double q =
+                -kBl1dKl + 2.0 * kBl1dKl * idx / (kBl1dQSamples - 1);
+            samples[static_cast<std::size_t>(idx)] =
+                ses::lattice_bands(v0_, kBl1dKl, q, kBl1dBands);
+        }
         for (int band = 0; band < kBl1dBands; ++band) {
             for (int s = 0; s < kBl1dQSamples; ++s) {
                 const int idx =
@@ -203,8 +211,8 @@ private:
                 const double q =
                     -kBl1dKl +
                     2.0 * kBl1dKl * idx / (kBl1dQSamples - 1);
-                const std::vector<double> e =
-                    ses::lattice_bands(v0_, kBl1dKl, q, band + 1);
+                const std::vector<double>& e =
+                    samples[static_cast<std::size_t>(idx)];
                 band_curve_.push_back(static_cast<float>(band_x(q)));
                 band_curve_.push_back(static_cast<float>(
                     y_off_ + y_scale_ * e[static_cast<std::size_t>(band)]));

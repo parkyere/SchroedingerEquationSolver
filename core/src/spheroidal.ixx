@@ -3,11 +3,13 @@ module;
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <span>
 #include <vector>
 export module ses.spheroidal;
 export import ses.grid;
 export import ses.field;
 export import ses.vec;
+import ses.parallel;
 
 
 // Exact prolate-spheroidal separation of the H2+ electronic Schrodinger
@@ -336,22 +338,43 @@ inline H2plusOrbital h2plus_orbital(double R, int m, int n_eta, int n_xi) {
         return radial_p2(A, m, R, n_xi, xi_max, nullptr, nullptr) - p2;
     };
 
-    // Bracket: scan p^2 up for a sign change of g (g>0 at small p^2, g<0 once
-    // p^2 overshoots).
+    // Bracket: g'(p^2) = <xi^-2> <eta^2> - 1 in (-1, 0), so g is strictly
+    // decreasing everywhere. Binary-search the 0.05*k grid to land on the
+    // exact same 0.05 sub-interval [lo, hi] as a linear 0.05 scan in O(log N)
+    // Sturm solves instead of O(N).
     double lo = 1e-4;
     double glo = g(lo);
     double hi = lo;
     const double p2_ceiling = R * R + 8.0;  // bound branch crosses below this
+    const int n_grid = static_cast<int>(std::floor(p2_ceiling / 0.05));
     bool bracketed = false;
-    for (double p2 = 0.05; p2 <= p2_ceiling; p2 += 0.05) {
-        const double gp = g(p2);
-        if (glo * gp <= 0.0) {
-            hi = p2;
+    if (n_grid >= 1) {
+        if (glo == 0.0) {
+            hi = 0.05;
             bracketed = true;
-            break;
+        } else {
+            const double g_sign = glo > 0.0 ? 1.0 : -1.0;
+            const double g_top = g(0.05 * static_cast<double>(n_grid));
+            if (g_sign * g_top <= 0.0) {
+                int k_lo = 0;  // k = 0 -> p2 = 1e-4, g = glo
+                int k_hi = n_grid;
+                double g_klo = glo;
+                while (k_hi - k_lo > 1) {
+                    const int k_mid = k_lo + (k_hi - k_lo) / 2;
+                    const double gm = g(0.05 * static_cast<double>(k_mid));
+                    if (g_sign * gm <= 0.0) {
+                        k_hi = k_mid;
+                    } else {
+                        k_lo = k_mid;
+                        g_klo = gm;
+                    }
+                }
+                lo = (k_lo == 0) ? 1e-4 : 0.05 * static_cast<double>(k_lo);
+                glo = g_klo;
+                hi = 0.05 * static_cast<double>(k_hi);
+                bracketed = true;
+            }
         }
-        lo = p2;
-        glo = gp;
     }
     double p2 = 0.5 * (lo + hi);
     if (bracketed) {
@@ -532,6 +555,208 @@ inline Field3D synthesize_h2plus(const Grid3D& g, const H2plusOrbital& o,
                                  int partner) {
     return synthesize_h2plus(g, o, partner, Vec3d{1.0, 0.0, 0.0},
                              Vec3d{0.0, 1.0, 0.0});
+}
+
+struct H2plusTerm {
+    const H2plusOrbital* orb = nullptr;
+    int partner = 0;
+    std::complex<double> weight{};
+};
+
+// Accumulate sum_t weight_t * (|orb_t> / ||orb_t||_grid) directly into one
+// Field3D, sharing the two-center (xi, eta, u, v) coordinate transform across
+// all terms on a shared internuclear R (avoids allocating one 268 MB Field3D
+// per atlas member at 256^3).
+inline Field3D synthesize_h2plus_superposition(const Grid3D& g,
+                                               std::span<const H2plusTerm> terms,
+                                               Vec3d n, Vec3d e1) {
+    Field3D acc{g};
+    if (terms.empty()) {
+        return acc;
+    }
+    const double R = terms.front().orb->R;
+    for (const H2plusTerm& t : terms) {
+        if (t.orb == nullptr || t.orb->R != R) {
+            for (const H2plusTerm& s : terms) {
+                if (s.orb == nullptr) {
+                    continue;
+                }
+                const Field3D o =
+                    synthesize_h2plus(g, *s.orb, s.partner, n, e1);
+                for (int c = 0; c < acc.size(); ++c) {
+                    acc.data()[static_cast<std::size_t>(c)] +=
+                        s.weight * o.data()[static_cast<std::size_t>(c)];
+                }
+            }
+            normalize(acc);
+            return acc;
+        }
+    }
+
+    const std::size_t mcount = terms.size();
+    struct Prepared {
+        const H2plusOrbital* orb = nullptr;
+        int partner = 0;
+        int m = 0;
+        std::vector<double> lam_smooth;
+        std::vector<double> m_smooth;
+        const std::vector<double>* lam_tab = nullptr;
+        const std::vector<double>* m_tab = nullptr;
+    };
+    std::vector<Prepared> prep(mcount);
+    int max_m = 0;
+    for (std::size_t idx = 0; idx < mcount; ++idx) {
+        Prepared& p = prep[idx];
+        p.orb = terms[idx].orb;
+        p.partner = terms[idx].partner;
+        p.m = p.orb->m;
+        max_m = std::max(max_m, p.m);
+        if (p.m > 0) {
+            p.lam_smooth = spheroidal_detail::smooth_part(
+                p.orb->xi, p.orb->lambda, p.m, true);
+            p.m_smooth = spheroidal_detail::smooth_part(
+                p.orb->eta, p.orb->M, p.m, false);
+            p.lam_tab = &p.lam_smooth;
+            p.m_tab = &p.m_smooth;
+        } else {
+            p.lam_tab = &p.orb->lambda;
+            p.m_tab = &p.orb->M;
+        }
+    }
+
+    auto interp = [](const std::vector<double>& xs,
+                     const std::vector<double>& ys, double x, bool high_zero) {
+        const int sz = static_cast<int>(xs.size());
+        if (sz == 0) {
+            return 0.0;
+        }
+        if (x <= xs.front()) {
+            return ys.front();
+        }
+        if (x >= xs.back()) {
+            return high_zero ? 0.0 : ys.back();
+        }
+        const double dx = xs[1] - xs[0];
+        const double t = (x - xs[0]) / dx;
+        const int i = std::clamp(static_cast<int>(t), 0, sz - 2);
+        const double frac = t - i;
+        return ys[static_cast<std::size_t>(i)] * (1.0 - frac) +
+               ys[static_cast<std::size_t>(i + 1)] * frac;
+    };
+
+    const double half = 0.5 * R;
+    const Vec3d e2 = cross(n, e1);
+    const Vec3d na = (-half) * n;
+    const Vec3d nb = half * n;
+    const double two_over_r = 2.0 / R;
+    const int nz = g.z.n;
+    const int ny = g.y.n;
+    const int nx = g.x.n;
+
+    std::vector<double> slab_norm2(static_cast<std::size_t>(nz) * mcount, 0.0);
+    parallel_for(nz, [&](int k) {
+        double* row_n2 =
+            slab_norm2.data() + static_cast<std::size_t>(k) * mcount;
+        std::vector<double> pow_re(static_cast<std::size_t>(max_m + 1), 1.0);
+        std::vector<double> pow_im(static_cast<std::size_t>(max_m + 1), 0.0);
+        const double z = g.z.coord(k);
+        for (int j = 0; j < ny; ++j) {
+            const double y = g.y.coord(j);
+            for (int i = 0; i < nx; ++i) {
+                const Vec3d r{g.x.coord(i), y, z};
+                const Vec3d da = r - na;
+                const Vec3d db = r - nb;
+                const double rA = std::sqrt(dot(da, da));
+                const double rB = std::sqrt(dot(db, db));
+                const double xi = std::max(1.0, (rA + rB) / R);
+                const double eta = std::clamp((rA - rB) / R, -1.0, 1.0);
+                if (max_m > 0) {
+                    const double u = two_over_r * dot(r, e1);
+                    const double v = two_over_r * dot(r, e2);
+                    double re = 1.0;
+                    double im = 0.0;
+                    for (int q = 1; q <= max_m; ++q) {
+                        const double t = re * u - im * v;
+                        im = re * v + im * u;
+                        re = t;
+                        pow_re[static_cast<std::size_t>(q)] = re;
+                        pow_im[static_cast<std::size_t>(q)] = im;
+                    }
+                }
+                for (std::size_t idx = 0; idx < mcount; ++idx) {
+                    const Prepared& p = prep[idx];
+                    const double ang =
+                        p.m == 0 ? 1.0
+                                 : (p.partner == 0
+                                        ? pow_re[static_cast<std::size_t>(p.m)]
+                                        : pow_im[static_cast<std::size_t>(p.m)]);
+                    const double val =
+                        interp(p.orb->xi, *p.lam_tab, xi, true) *
+                        interp(p.orb->eta, *p.m_tab, eta, false) * ang;
+                    row_n2[idx] += val * val;
+                }
+            }
+        }
+    });
+
+    const double dv = g.cell_volume();
+    std::vector<std::complex<double>> scale(mcount);
+    for (std::size_t idx = 0; idx < mcount; ++idx) {
+        double sum = 0.0;
+        for (int k = 0; k < nz; ++k) {
+            sum += slab_norm2[static_cast<std::size_t>(k) * mcount + idx];
+        }
+        const double nrm = sum * dv;
+        scale[idx] = nrm > 0.0 ? terms[idx].weight * (1.0 / std::sqrt(nrm))
+                               : std::complex<double>{};
+    }
+
+    parallel_for(nz, [&](int k) {
+        std::vector<double> pow_re(static_cast<std::size_t>(max_m + 1), 1.0);
+        std::vector<double> pow_im(static_cast<std::size_t>(max_m + 1), 0.0);
+        const double z = g.z.coord(k);
+        for (int j = 0; j < ny; ++j) {
+            const double y = g.y.coord(j);
+            for (int i = 0; i < nx; ++i) {
+                const Vec3d r{g.x.coord(i), y, z};
+                const Vec3d da = r - na;
+                const Vec3d db = r - nb;
+                const double rA = std::sqrt(dot(da, da));
+                const double rB = std::sqrt(dot(db, db));
+                const double xi = std::max(1.0, (rA + rB) / R);
+                const double eta = std::clamp((rA - rB) / R, -1.0, 1.0);
+                if (max_m > 0) {
+                    const double u = two_over_r * dot(r, e1);
+                    const double v = two_over_r * dot(r, e2);
+                    double re = 1.0;
+                    double im = 0.0;
+                    for (int q = 1; q <= max_m; ++q) {
+                        const double t = re * u - im * v;
+                        im = re * v + im * u;
+                        re = t;
+                        pow_re[static_cast<std::size_t>(q)] = re;
+                        pow_im[static_cast<std::size_t>(q)] = im;
+                    }
+                }
+                std::complex<double> sum{};
+                for (std::size_t idx = 0; idx < mcount; ++idx) {
+                    const Prepared& p = prep[idx];
+                    const double ang =
+                        p.m == 0 ? 1.0
+                                 : (p.partner == 0
+                                        ? pow_re[static_cast<std::size_t>(p.m)]
+                                        : pow_im[static_cast<std::size_t>(p.m)]);
+                    const double val =
+                        interp(p.orb->xi, *p.lam_tab, xi, true) *
+                        interp(p.orb->eta, *p.m_tab, eta, false) * ang;
+                    sum += scale[idx] * val;
+                }
+                acc(i, j, k) = sum;
+            }
+        }
+    });
+    normalize(acc);
+    return acc;
 }
 
 // A SAMPLED member is not a grid eigenstate (h = 0.31: the cusp's high-k

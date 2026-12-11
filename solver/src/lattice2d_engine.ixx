@@ -8,6 +8,7 @@ module;
 #include <norm_finalize_spv.h>
 #include <scale_buf_spv.h>
 #include <damp_mul_spv.h>
+#include <lat2d_col_tap_spv.h>
 #include <algorithm>
 #include <cmath>
 #include <complex>
@@ -63,11 +64,15 @@ public:
             !scalebuf_k_.create(ctx, k_scale_buf_spv, k_scale_buf_spv_size,
                                 ssb_ubo_ssb) ||
             !damp_k_.create(ctx, k_damp_mul_spv, k_damp_mul_spv_size,
-                            ssb_ssb_ubo)) {
+                            ssb_ssb_ubo) ||
+            !tap_k_.create(ctx, k_lat2d_col_tap_spv, k_lat2d_col_tap_spv_size,
+                           {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                            {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC}})) {
             return false;
         }
-        // 14 sets (RT: phase+2sx+2sy; IT: phase+2sx+2sy; 3 norm; damp); headroom.
-        if (!arena_.create(ctx, 24, 64, 32)) {
+        // 15 sets (RT: phase+2sx+2sy; IT: phase+2sx+2sy; 3 norm; damp; tap); headroom.
+        if (!arena_.create(ctx, 24, 64, 32, 2)) {
             return false;
         }
         ready_ = true;
@@ -90,6 +95,7 @@ public:
         normfinal_k_.destroy(*ctx_);
         scalebuf_k_.destroy(*ctx_);
         damp_k_.destroy(*ctx_);
+        tap_k_.destroy(*ctx_);
         free_lattice();
         ctx_ = nullptr;
         ready_ = false;
@@ -309,6 +315,92 @@ public:
         shot.submit_and_wait(*ctx_);
     }
 
+    // Run `nsteps` real-time steps in batched command buffers, tapping column
+    // `col_x` (ny interleaved re/im floats per step) after each step's optional
+    // absorber pass, and downloading the final `state_` into `state()` at the
+    // end of the batch (eliminating per-step PCIe full-field downloads).
+    [[nodiscard]] bool step_and_tap_column(int nsteps, int col_x,
+                                           std::vector<float>& out_taps) {
+        if (n_cells_ == 0 || col_x < 0 || col_x >= nx_) {
+            return false;
+        }
+        if (nsteps <= 0) {
+            out_taps.clear();
+            return download();
+        }
+        if (!ensure_tap_buffers()) {
+            return false;
+        }
+        out_taps.resize(static_cast<std::size_t>(nsteps) *
+                        static_cast<std::size_t>(ny_) * 2u);
+        const std::uint32_t tap_groups =
+            group_count(static_cast<std::uint64_t>(ny_));
+        const VkDeviceSize col_bytes =
+            static_cast<VkDeviceSize>(ny_) * 2u * sizeof(float);
+        const VkDeviceSize state_bytes =
+            static_cast<VkDeviceSize>(n_cells_) * 2u * sizeof(float);
+        int done = 0;
+        while (done < nsteps) {
+            const int m = std::min(nsteps - done, kMaxTapSteps);
+            char* ubo_base = static_cast<char*>(tap_dyn_ubo_.mapped);
+            for (int s = 0; s < m; ++s) {
+                const TapParams tp{static_cast<std::uint32_t>(nx_),
+                                   static_cast<std::uint32_t>(ny_),
+                                   static_cast<std::uint32_t>(col_x),
+                                   static_cast<std::uint32_t>(s)};
+                std::memcpy(ubo_base + static_cast<std::size_t>(s) * kTapSlot,
+                            &tp, sizeof(tp));
+            }
+            vmaFlushAllocation(ctx_->allocator, tap_dyn_ubo_.alloc, 0,
+                               static_cast<VkDeviceSize>(m) * kTapSlot);
+
+            OneShot shot;
+            if (!shot.begin_compute(*ctx_)) {
+                return false;
+            }
+            VkCommandBuffer cb = shot.cb();
+            for (int s = 0; s < m; ++s) {
+                palindrome(cb, phase_set_, sx_set_, sy_set_);
+                if (has_absorber_) {
+                    damp_k_.bind(cb, damp_set_);
+                    vkCmdDispatch(cb, cell_groups(), 1, 1);
+                    barrier_compute_to_compute(cb);
+                }
+                tap_k_.bind(cb, tap_set_,
+                            static_cast<std::uint32_t>(s) * kTapSlot);
+                vkCmdDispatch(cb, tap_groups, 1, 1);
+                barrier_compute_to_compute(cb);
+            }
+            const VkDeviceSize chunk_bytes =
+                static_cast<VkDeviceSize>(m) * col_bytes;
+            barrier_compute_to_transfer(cb);
+            const VkBufferCopy tap_cp{0, 0, chunk_bytes};
+            vkCmdCopyBuffer(cb, tap_dev_.buf, tap_host_.buf, 1, &tap_cp);
+            const bool last_chunk = (done + m == nsteps);
+            if (last_chunk) {
+                const VkBufferCopy st_cp{0, 0, state_bytes};
+                vkCmdCopyBuffer(cb, state_.buf, staging_.buf, 1, &st_cp);
+            }
+            barrier_transfer_to_host(cb);
+            if (!shot.submit_and_wait(*ctx_)) {
+                return false;
+            }
+            vmaInvalidateAllocation(ctx_->allocator, tap_host_.alloc, 0,
+                                    chunk_bytes);
+            if (last_chunk) {
+                vmaInvalidateAllocation(ctx_->allocator, staging_.alloc, 0,
+                                        VK_WHOLE_SIZE);
+            }
+            std::memcpy(out_taps.data() +
+                            static_cast<std::size_t>(done) *
+                                static_cast<std::size_t>(ny_) * 2u,
+                        tap_host_.mapped,
+                        static_cast<std::size_t>(chunk_bytes));
+            done += m;
+        }
+        return true;
+    }
+
     // n imaginary-time steps, each renormalized to <psi|psi> = 1 (cell measure).
     void relax(int n) {
         if (n <= 0) {
@@ -339,6 +431,13 @@ private:
     static constexpr std::uint32_t kGroups = 256;
     static_assert(kGroups <= 256,
                   "norm_finalize.comp folds the partials in ONE 256-lane group");
+
+    static constexpr int kMaxTapSteps = 256;
+    static constexpr std::uint32_t kTapSlot = 256;  // >= max minUniformBufferOffsetAlignment
+
+    struct TapParams {
+        std::uint32_t nx, ny, col_x, slot;
+    };
 
     struct NParams {
         std::uint32_t n, pad0, pad1, pad2;
@@ -472,6 +571,47 @@ private:
         normfinal_set_ = VK_NULL_HANDLE;
         scale_set_ = VK_NULL_HANDLE;
         damp_set_ = VK_NULL_HANDLE;
+        tap_set_ = VK_NULL_HANDLE;
+    }
+
+    bool ensure_tap_buffers() {
+        const VkDeviceSize tap_bytes =
+            static_cast<VkDeviceSize>(kMaxTapSteps) *
+            static_cast<VkDeviceSize>(ny_) * 2u * sizeof(float);
+        if (tap_dev_.buf == VK_NULL_HANDLE || tap_ny_ != ny_) {
+            ctx_->destroy_buffer(&tap_dev_);
+            ctx_->destroy_buffer(&tap_host_);
+            tap_ny_ = 0;
+            if (!ctx_->create_device_buffer(tap_bytes, &tap_dev_) ||
+                !ctx_->create_host_buffer(tap_bytes,
+                                          VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                          &tap_host_)) {
+                ctx_->destroy_buffer(&tap_dev_);
+                ctx_->destroy_buffer(&tap_host_);
+                return false;
+            }
+            tap_ny_ = ny_;
+        }
+        if (tap_dyn_ubo_.buf == VK_NULL_HANDLE &&
+            !ctx_->create_host_buffer(
+                static_cast<VkDeviceSize>(kMaxTapSteps) * kTapSlot,
+                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &tap_dyn_ubo_)) {
+            return false;
+        }
+        if (tap_set_ == VK_NULL_HANDLE) {
+            tap_set_ = arena_.allocate(*ctx_, tap_k_.set_layout());
+            if (tap_set_ == VK_NULL_HANDLE) {
+                return false;
+            }
+        }
+        arena_.write_buffer(*ctx_, tap_set_, 0,
+                            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, state_.buf);
+        arena_.write_buffer(*ctx_, tap_set_, 1,
+                            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, tap_dev_.buf);
+        arena_.write_buffer(*ctx_, tap_set_, 2,
+                            VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+                            tap_dyn_ubo_.buf, sizeof(TapParams));
+        return true;
     }
 
     bool allocate_sets() {
@@ -553,9 +693,11 @@ private:
                           &partials_, &renorm_, &mask_, &staging_, &phase_ubo_,
                           &np_ubo_, &nf_ubo_, &sc_ubo_, &sx_ubo_[0], &sx_ubo_[1],
                           &sy_ubo_[0], &sy_ubo_[1], &sx_it_ubo_[0],
-                          &sx_it_ubo_[1], &sy_it_ubo_[0], &sy_it_ubo_[1]}) {
+                          &sx_it_ubo_[1], &sy_it_ubo_[0], &sy_it_ubo_[1],
+                          &tap_dev_, &tap_host_, &tap_dyn_ubo_}) {
             ctx_->destroy_buffer(b);
         }
+        tap_ny_ = 0;
         has_absorber_ = false;
         n_cells_ = 0;
     }
@@ -574,8 +716,10 @@ private:
     Kernel normfinal_k_;
     Kernel scalebuf_k_;
     Kernel damp_k_;
+    Kernel tap_k_;
     DescriptorArena arena_;
     bool has_absorber_ = false;
+    int tap_ny_ = 0;
 
     Buffer state_;
     Buffer link_x_;
@@ -594,6 +738,9 @@ private:
     Buffer sy_ubo_[2];
     Buffer sx_it_ubo_[2];
     Buffer sy_it_ubo_[2];
+    Buffer tap_dev_;
+    Buffer tap_host_;
+    Buffer tap_dyn_ubo_;
 
     VkDescriptorSet phase_set_ = VK_NULL_HANDLE;
     VkDescriptorSet phase_it_set_ = VK_NULL_HANDLE;
@@ -605,6 +752,7 @@ private:
     VkDescriptorSet normfinal_set_ = VK_NULL_HANDLE;
     VkDescriptorSet scale_set_ = VK_NULL_HANDLE;
     VkDescriptorSet damp_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet tap_set_ = VK_NULL_HANDLE;
 };
 
 }  // namespace ses_vk

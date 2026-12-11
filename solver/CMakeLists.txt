@@ -12,14 +12,14 @@ foreach(_k IN ITEMS phase_multiply scale norm_peak norm_finalize scale_buf
         dipole pack_half unpack_half conj_scale
         shear axpy copy_state synth project_deposit
         bridge_store bridge_load flow_velocity
-        half_mul kin_mul relax_kin_mul damp_mul phase_damp_mul
+        half_mul kin_mul relax_kin_mul damp_mul phase_damp_mul weighted_norm
         mcwf_axpy mirror_project
         mc_density mc_classify mc_scan mc_emit
         spin_site_gate spin_bond_gate spin_site_bloch spin_fused_gate
         spin_permute spin_mf_snapshot spin_mf_sweep spin_mf_measure
         spin_born_sample spin_collapse_basis spin_hamiltonian
         spin_cheb_first spin_cheb_next
-        lat2d_sweep_x lat2d_sweep_y)
+        lat2d_sweep_x lat2d_sweep_y lat2d_col_tap)
     ses_bake_shader(_ses_solver_hdrs "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
                     "${_ses_solver_spv_dir}" "${_k}.comp" compute "${_k}")
 endforeach()

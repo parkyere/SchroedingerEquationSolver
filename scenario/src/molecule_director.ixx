@@ -1056,19 +1056,16 @@ protected:
         if (atlas_.empty()) {
             return;
         }
-        ses::Field3D acc{sim_.grid()};
         std::mt19937_64 rng{rand_seed_++};
         std::normal_distribution<double> gauss(0.0, 1.0);
+        std::vector<ses::H2plusTerm> terms;
+        terms.reserve(atlas_.size());
         for (const Mo& mo : atlas_) {
-            const ses::Field3D o =
-                ses::synthesize_h2plus(sim_.grid(), mo.orb, mo.partner, rotor_.n, e1_);
             const std::complex<double> c{gauss(rng), gauss(rng)};
-            for (int i = 0; i < acc.size(); ++i) {
-                acc.data()[static_cast<std::size_t>(i)] +=
-                    c * o.data()[static_cast<std::size_t>(i)];
-            }
+            terms.push_back({&mo.orb, mo.partner, c});
         }
-        ses::normalize(acc);
+        const ses::Field3D acc = ses::synthesize_h2plus_superposition(
+            sim_.grid(), terms, rotor_.n, e1_);
         showing_random_ = true;
         cur_ = -1;
         set_state_field(acc);  // sampled members, unflushed (see title)

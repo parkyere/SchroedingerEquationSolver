@@ -23,13 +23,18 @@ struct Heightfield {
     std::vector<Rgb> colors;
 };
 
-// amp_threshold > 0 crops the mesh to the |psi|^2 >= amp_threshold*norm
-// bounding box (+1-cell skirt), skipping the negligible remainder -- for a
-// compact packet in a large box this is a large triangle-count cut. 0 = whole
-// grid. Cropped coords stay in the source lattice frame (rendered in place).
-inline Heightfield heightfield_surface(const Field3D& psi, double z_scale,
-                                       double norm, int stride = 1,
-                                       double amp_threshold = 0.0) {
+struct HeightfieldScratch {
+    std::vector<double> hgt;
+    std::vector<Rgb> col;
+    std::vector<Vec3d> nrm;
+};
+
+// In-place workspace-reusing surface builder (zero steady-state heap
+// allocations across frames; phase_color evaluated once per sample).
+inline void heightfield_surface(const Field3D& psi, double z_scale,
+                                double norm, Heightfield& out,
+                                HeightfieldScratch& scratch, int stride = 1,
+                                double amp_threshold = 0.0) {
     const Grid3D& g = psi.grid();
     const int st = std::max(1, stride);
     const int sx = 1 + (g.x.n - 1) / st;
@@ -57,7 +62,10 @@ inline Heightfield heightfield_surface(const Field3D& psi, double z_scale,
             }
         }
         if (hi_i < 0) {
-            return {};  // all negligible: nothing to draw
+            out.mesh.vertices.clear();
+            out.mesh.normals.clear();
+            out.colors.clear();
+            return;
         }
         wi0 = std::max(0, lo_i - 1);
         wi1 = std::min(sx - 1, hi_i + 1);
@@ -74,49 +82,51 @@ inline Heightfield heightfield_surface(const Field3D& psi, double z_scale,
     };
 
     // Window-local (li,lj) -> sample (wi0+li, wj0+lj); disjoint rows.
-    std::vector<double> hgt(samples);
-    std::vector<double> phs(samples);
+    scratch.hgt.resize(samples);
+    scratch.col.resize(samples);
     parallel_for(wy, [&](int lj) {
         const int j = (wj0 + lj) * st;
         for (int li = 0; li < wx; ++li) {
             const std::complex<double> z = psi((wi0 + li) * st, j, 0);
             const std::size_t o = idx(li, lj);
-            hgt[o] = std::norm(z) * gain;
-            phs[o] = std::arg(z);
+            scratch.hgt[o] = std::norm(z) * gain;
+            scratch.col[o] = phase_color(std::arg(z));
         }
     });
 
     // Height finite-diff normals; one-sided at window edges.
     const double hx = st * g.x.spacing();
     const double hy = st * g.y.spacing();
-    std::vector<Vec3d> nrm(samples);
+    scratch.nrm.resize(samples);
     parallel_for(wy, [&](int lj) {
         for (int li = 0; li < wx; ++li) {
             auto at = [&](int a, int b) {
                 a = std::clamp(a, 0, wx - 1);
                 b = std::clamp(b, 0, wy - 1);
-                return hgt[idx(a, b)];
+                return scratch.hgt[idx(a, b)];
             };
             const double sxw = li > 0 && li < wx - 1 ? 2.0 : 1.0;
             const double syw = lj > 0 && lj < wy - 1 ? 2.0 : 1.0;
             const double dhx = (at(li + 1, lj) - at(li - 1, lj)) / (sxw * hx);
             const double dhy = (at(li, lj + 1) - at(li, lj - 1)) / (syw * hy);
-            nrm[idx(li, lj)] = normalized(Vec3d{-dhx, -dhy, 1.0});
+            scratch.nrm[idx(li, lj)] = normalized(Vec3d{-dhx, -dhy, 1.0});
         }
     });
 
     // Two tris per cell: a,b,d and a,d,c (corners a b / c d).
     const int cx = wx - 1;
     const int cy = wy - 1;
-    Heightfield hf;
     if (cx <= 0 || cy <= 0) {
-        return hf;  // window too thin for a cell
+        out.mesh.vertices.clear();
+        out.mesh.normals.clear();
+        out.colors.clear();
+        return;
     }
     const std::size_t nvert = static_cast<std::size_t>(cx) *
                               static_cast<std::size_t>(cy) * 6;
-    hf.mesh.vertices.resize(nvert);
-    hf.mesh.normals.resize(nvert);
-    hf.colors.resize(nvert);
+    out.mesh.vertices.resize(nvert);
+    out.mesh.normals.resize(nvert);
+    out.colors.resize(nvert);
     parallel_for(cy, [&](int lj) {
         for (int li = 0; li < cx; ++li) {
             const std::size_t base =
@@ -130,14 +140,26 @@ inline Heightfield heightfield_surface(const Field3D& psi, double z_scale,
                 const int ci = corner_i[pick[v]];
                 const int cj = corner_j[pick[v]];
                 const std::size_t s = idx(ci, cj);
-                hf.mesh.vertices[base + v] = Vec3d{g.x.coord((wi0 + ci) * st),
-                                                   g.y.coord((wj0 + cj) * st),
-                                                   hgt[s]};
-                hf.mesh.normals[base + v] = nrm[s];
-                hf.colors[base + v] = phase_color(phs[s]);
+                out.mesh.vertices[base + v] = Vec3d{g.x.coord((wi0 + ci) * st),
+                                                    g.y.coord((wj0 + cj) * st),
+                                                    scratch.hgt[s]};
+                out.mesh.normals[base + v] = scratch.nrm[s];
+                out.colors[base + v] = scratch.col[s];
             }
         }
     });
+}
+
+// amp_threshold > 0 crops the mesh to the |psi|^2 >= amp_threshold*norm
+// bounding box (+1-cell skirt), skipping the negligible remainder -- for a
+// compact packet in a large box this is a large triangle-count cut. 0 = whole
+// grid. Cropped coords stay in the source lattice frame (rendered in place).
+inline Heightfield heightfield_surface(const Field3D& psi, double z_scale,
+                                       double norm, int stride = 1,
+                                       double amp_threshold = 0.0) {
+    Heightfield hf;
+    HeightfieldScratch scratch;
+    heightfield_surface(psi, z_scale, norm, hf, scratch, stride, amp_threshold);
     return hf;
 }
 

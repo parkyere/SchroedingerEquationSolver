@@ -120,6 +120,8 @@ struct EngineKernels {
     std::size_t unpack_size = 0;
     const unsigned char* mirror_project = nullptr;  // mirror_project.comp
     std::size_t mirror_project_size = 0;
+    const unsigned char* weighted_norm = nullptr;   // weighted_norm.comp
+    std::size_t weighted_norm_size = 0;
 };
 
 struct HalfMulParams {
@@ -452,6 +454,19 @@ public:
                 return false;
             }
             relax_kin_ok_ = true;
+        }
+        // Optional weighted-norm reduction kernel (batched CAP tally).
+        if (blobs.weighted_norm != nullptr) {
+            const auto storage = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            if (!weighted_norm_.create(
+                    ctx, blobs.weighted_norm, blobs.weighted_norm_size,
+                    {{0, storage},
+                     {1, storage},
+                     {2, storage},
+                     {3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}})) {
+                return false;
+            }
+            weighted_norm_ok_ = true;
         }
 
         // std140 parameter blocks in host-mapped UBOs. The ones rewritten after
@@ -1020,8 +1035,7 @@ public:
             !ctx_->create_device_buffer(cells_ * sizeof(float), &damp_buf_)) {
             return false;
         }
-        const std::vector<float> mf = to_f32(mask);
-        if (!upload_raw(damp_buf_, mf.data(), cells_ * sizeof(float))) {
+        if (!upload_f64_as_f32(damp_buf_, mask)) {
             return false;
         }
         if (damp_set_ == VK_NULL_HANDLE) {
@@ -1065,6 +1079,119 @@ public:
             };
             wire(pd_full_set_, fullp_ubo_);
             wire(pd_half_set_, halfp_ubo_);
+        }
+        return true;
+    }
+
+    // Upload per-cell real R32 weights for batched pre-absorber flux tallies
+    // (e.g. QPC right-of-wall CAP transmission: w_c = (1 - m_c^2) * dV).
+    [[nodiscard]] bool set_tally_weights(const std::vector<double>& weights) {
+        tally_ready_ = false;
+        if (!weighted_norm_ok_ || weights.size() != cells_) {
+            return false;
+        }
+        if (tally_w_buf_.buf == VK_NULL_HANDLE &&
+            !ctx_->create_device_buffer(cells_ * sizeof(float), &tally_w_buf_)) {
+            return false;
+        }
+        if (tally_partials_.buf == VK_NULL_HANDLE &&
+            !ctx_->create_device_buffer(kGroups * sizeof(float),
+                                        &tally_partials_)) {
+            return false;
+        }
+        if (!upload_f64_as_f32(tally_w_buf_, weights)) {
+            return false;
+        }
+        if (tally_set_ == VK_NULL_HANDLE) {
+            tally_set_ = arena_.allocate(*ctx_, weighted_norm_.set_layout());
+            if (tally_set_ == VK_NULL_HANDLE) {
+                return false;
+            }
+            const auto storage = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            arena_.write_buffer(*ctx_, tally_set_, 0, storage, psi_.buf);
+            arena_.write_buffer(*ctx_, tally_set_, 1, storage,
+                                tally_w_buf_.buf);
+            arena_.write_buffer(*ctx_, tally_set_, 2, storage,
+                                tally_partials_.buf);
+            arena_.write_buffer(*ctx_, tally_set_, 3,
+                                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                                muln_ubo_.buf, sizeof(MulParams));
+        }
+        tally_ready_ = true;
+        return true;
+    }
+
+    // Run `nsteps` Strang steps in one batched submission while accumulating
+    // sum_{s, c} |psi_s[c]|^2 * tally_weight[c] BEFORE each step's absorber
+    // damping (matching CPU step-by-step CAP tallying without PCIe roundtrips).
+    [[nodiscard]] bool step_and_tally(int nsteps, StepFlags flags,
+                                      double* out_tally) {
+        if (out_tally != nullptr) {
+            *out_tally = 0.0;
+        }
+        wait_async();
+        if (ctx_ == nullptr || ctx_->device_lost || !tally_ready_) {
+            return false;
+        }
+        if (nsteps <= 0) {
+            return true;
+        }
+        constexpr VkDeviceSize kTallyBytes = kGroups * sizeof(float);
+        const int cap =
+            std::max(1, static_cast<int>(staging_bytes_ / kTallyBytes));
+        if (!ensure_staging(static_cast<VkDeviceSize>(std::min(nsteps, cap)) *
+                            kTallyBytes)) {
+            return false;
+        }
+        double total = 0.0;
+        int done = 0;
+        while (done < nsteps) {
+            const int m = std::min(nsteps - done, cap);
+            OneShot shot;
+            if (!shot.begin_compute(*ctx_)) {
+                return false;
+            }
+            VkCommandBuffer cb = shot.cb();
+            Recorder r{cb, true};
+            for (int s = 0; s < m; ++s) {
+                run_step_body(r, half_mul_, halfv_set_, kin_mul_, kin3_set_);
+                r.dispatch(weighted_norm_, tally_set_, kGroups);
+                barrier_compute_to_transfer(cb);
+                const VkBufferCopy cp{0,
+                                      static_cast<VkDeviceSize>(s) *
+                                          kTallyBytes,
+                                      kTallyBytes};
+                vkCmdCopyBuffer(cb, tally_partials_.buf, staging_.buf, 1, &cp);
+                barrier_transfer_to_compute(cb);
+                r.mark_barrier_emitted();
+                record_absorb(r, flags.absorb);
+            }
+            const bool last_chunk = (done + m == nsteps);
+            const bool bridged =
+                last_chunk && record_bridge_tail(cb, flags.bridge);
+            barrier_transfer_to_host(cb);
+            if (!shot.submit_and_wait(*ctx_)) {
+                return false;
+            }
+            if (bridged) {
+                flip_volume();
+            }
+            vmaInvalidateAllocation(ctx_->allocator, staging_.alloc, 0,
+                                    static_cast<VkDeviceSize>(m) * kTallyBytes);
+            const float* p = static_cast<const float*>(staging_.mapped);
+            for (int s = 0; s < m; ++s) {
+                const float* row =
+                    p + static_cast<std::size_t>(s) * kGroups;
+                double step_sum = 0.0;
+                for (std::uint32_t g = 0; g < kGroups; ++g) {
+                    step_sum += row[g];
+                }
+                total += step_sum;
+            }
+            done += m;
+        }
+        if (out_tally != nullptr) {
+            *out_tally = total;
         }
         return true;
     }
@@ -2716,6 +2843,7 @@ public:
         states_.clear();
         free_full_states_.clear();
         arena_.destroy(*ctx_);
+        weighted_norm_.destroy(*ctx_);
         mirror_project_.destroy(*ctx_);
         unpack_.destroy(*ctx_);
         pack_.destroy(*ctx_);
@@ -2759,6 +2887,8 @@ public:
         ctx_->destroy_buffer(&mcwf_radial_);
         ctx_->destroy_buffer(&mcwf_ubo_);
         ctx_->destroy_buffer(&mirror_ubo_);
+        ctx_->destroy_buffer(&tally_partials_);
+        ctx_->destroy_buffer(&tally_w_buf_);
         ctx_->destroy_buffer(&relax_kz_);
         ctx_->destroy_buffer(&relax_ky_);
         ctx_->destroy_buffer(&relax_kx_);
@@ -2831,7 +2961,7 @@ private:
               &norm_set_, &scale_set_, &finalize_set_, &scale_buf_set_,
               &conjA_set_, &kick_set_,
               &relax_half_set_, &relax_kin_set_, &relax_kin_1d_set_,
-              &mirror_set_, &force_set_,
+              &mirror_set_, &tally_set_, &force_set_,
               &dipole_set_,
               &proj_set_, &pack_set_, &unpack_set_, &inner_any_set_,
               &synth_any_set_, &norm_any_set_, &scale_any_set_, &load_set_[0],
@@ -2854,6 +2984,8 @@ private:
         mc_kernel_ok_ = false;
         mirror_kernel_ok_ = false;
         relax_kin_ok_ = false;
+        weighted_norm_ok_ = false;
+        tally_ready_ = false;
         mc_buffers_ok_ = false;
         mc_overflow_warned_ = false;
         async_pending_ = false;
@@ -3052,21 +3184,13 @@ private:
         return set;
     }
 
-    bool upload_field(Buffer& dst,
-                      const std::vector<std::complex<double>>& src) {
-        if (src.size() != cells_) {
-            return false;  // a larger src would copy past dst
-        }
-        const std::vector<float> f = to_rg32f(src);
-        return upload_raw(dst, f.data(), f.size() * sizeof(float));
-    }
-
-    bool upload_raw(Buffer& dst, const void* data, VkDeviceSize bytes) {
+    template <typename Pack>
+    bool upload_staged(Buffer& dst, VkDeviceSize bytes, Pack&& pack) {
         wait_async();  // the batch may still read/write dst
         if (!ensure_staging(bytes)) {
             return false;
         }
-        std::memcpy(staging_.mapped, data, bytes);
+        pack(static_cast<float*>(staging_.mapped));
         vmaFlushAllocation(ctx_->allocator, staging_.alloc, 0, VK_WHOLE_SIZE);
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
@@ -3075,8 +3199,57 @@ private:
         const VkBufferCopy up{0, 0, bytes};
         vkCmdCopyBuffer(shot.cb(), staging_.buf, dst.buf, 1, &up);
         barrier_transfer_to_compute(shot.cb());
-        const bool ok = shot.submit_and_wait(*ctx_);
-        return ok;
+        return shot.submit_and_wait(*ctx_);
+    }
+
+    bool upload_field(Buffer& dst,
+                      const std::vector<std::complex<double>>& src) {
+        if (src.size() != cells_) {
+            return false;  // a larger src would copy past dst
+        }
+        return upload_staged(
+            dst, field_bytes_, [&src](float* out) {
+                if (src.size() >= 4096 &&
+                    src.size() <=
+                        static_cast<std::size_t>(
+                            std::numeric_limits<int>::max())) {
+                    ses::parallel_for(static_cast<int>(src.size()), [&](int i) {
+                        const std::size_t idx = static_cast<std::size_t>(i);
+                        out[2 * idx] = static_cast<float>(src[idx].real());
+                        out[2 * idx + 1] = static_cast<float>(src[idx].imag());
+                    });
+                    return;
+                }
+                for (std::size_t i = 0; i < src.size(); ++i) {
+                    out[2 * i] = static_cast<float>(src[i].real());
+                    out[2 * i + 1] = static_cast<float>(src[i].imag());
+                }
+            });
+    }
+
+    bool upload_f64_as_f32(Buffer& dst, const std::vector<double>& src) {
+        return upload_staged(
+            dst, src.size() * sizeof(float), [&src](float* out) {
+                if (src.size() >= 4096 &&
+                    src.size() <=
+                        static_cast<std::size_t>(
+                            std::numeric_limits<int>::max())) {
+                    ses::parallel_for(static_cast<int>(src.size()), [&](int i) {
+                        const std::size_t idx = static_cast<std::size_t>(i);
+                        out[idx] = static_cast<float>(src[idx]);
+                    });
+                    return;
+                }
+                for (std::size_t i = 0; i < src.size(); ++i) {
+                    out[i] = static_cast<float>(src[i]);
+                }
+            });
+    }
+
+    bool upload_raw(Buffer& dst, const void* data, VkDeviceSize bytes) {
+        return upload_staged(dst, bytes, [data, bytes](float* out) {
+            std::memcpy(out, data, static_cast<std::size_t>(bytes));
+        });
     }
 
     // A resident state: its buffer (fp32, or fp16-packed at half footprint)
@@ -3988,8 +4161,7 @@ private:
         if (v.size() != cells_) {
             return false;  // cells_ floats are read below
         }
-        const std::vector<float> vf = to_f32(v);
-        return upload_raw(v_buf_, vf.data(), cells_ * sizeof(float));
+        return upload_f64_as_f32(v_buf_, v);
     }
     bool upload_k2_tables(const ses::Grid3D& grid) {
         // Per-axis lengths: a planar z axis has ONE bin (DC = 0); looping to
@@ -4256,6 +4428,7 @@ private:
     Kernel pack_;
     Kernel unpack_;
     Kernel mirror_project_;
+    Kernel weighted_norm_;
     DescriptorArena arena_;
     // Dedicated async-batch objects (compute family): step_async records
     // here so the shared OneShot cb is never in flight unwaited.
@@ -4338,6 +4511,8 @@ private:
     Buffer relax_ky_{};
     Buffer relax_kz_{};
     Buffer mirror_ubo_{};
+    Buffer tally_w_buf_{};
+    Buffer tally_partials_{};
 
     VkDescriptorSet halfv_set_ = VK_NULL_HANDLE;
     VkDescriptorSet fullv_set_ = VK_NULL_HANDLE;
@@ -4419,8 +4594,11 @@ private:
     VkDescriptorSet relax_kin_set_ = VK_NULL_HANDLE;
     VkDescriptorSet relax_kin_1d_set_ = VK_NULL_HANDLE;
     VkDescriptorSet mirror_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet tally_set_ = VK_NULL_HANDLE;
     bool mirror_kernel_ok_ = false;
     bool relax_kin_ok_ = false;
+    bool weighted_norm_ok_ = false;
+    bool tally_ready_ = false;
     VkDescriptorSet force_set_ = VK_NULL_HANDLE;
     Buffer tc_ubo_;                                    // TwoCenterParams (host-visible)
     Buffer tc_sched_ubo_;                              // per-step slots (ubo_slot_stride_)

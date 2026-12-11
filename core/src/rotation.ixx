@@ -2,12 +2,14 @@ module;
 #include <complex>
 #include <cmath>
 #include <cstddef>
+#include <stdexcept>
 #include <vector>
 export module ses.rotation;
 export import ses.grid;
 export import ses.spectral;
 export import ses.fft;
 export import ses.field;
+import ses.parallel;
 
 
 // Exact unitary axis rotation via Paeth three-shear (norm-conserving, no
@@ -27,10 +29,17 @@ inline void axis_shear(Field3D& f, int freq_axis, int coord_axis, double coeff) 
     const Grid3D& g = f.grid();
     const int n[3] = {g.x.n, g.y.n, g.z.n};
     const int s[3] = {1, g.x.n, g.x.n * g.y.n};  // x-fastest strides
+    const int nf = n[freq_axis];
+    if ((nf & (nf - 1)) != 0) {
+        throw std::invalid_argument("ses::fft: size must be a power of two");
+    }
+    if (nf < 2) {
+        return;
+    }
     const Grid1D& ca = axis_grid(g, coord_axis);
     const std::vector<double> kf = wavenumbers(axis_grid(g, freq_axis));
-    const int nf = n[freq_axis];
     const int sf = s[freq_axis];
+    const std::size_t unf = static_cast<std::size_t>(nf);
 
     int perp[2];
     int pc = 0;
@@ -40,31 +49,56 @@ inline void axis_shear(Field3D& f, int freq_axis, int coord_axis, double coeff) 
         }
     }
 
-    std::vector<std::complex<double>> line(static_cast<std::size_t>(nf));
+    const std::vector<std::complex<double>> w = fft_twiddles(unf);
+    const int nc = n[coord_axis];
+    std::vector<std::complex<double>> phase_tab(
+        static_cast<std::size_t>(nc) * unf);
+    for (int c = 0; c < nc; ++c) {
+        const double d = coeff * ca.coord(c);
+        std::complex<double>* row =
+            phase_tab.data() + static_cast<std::size_t>(c) * unf;
+        for (int t = 0; t < nf; ++t) {
+            const double ph = -kf[static_cast<std::size_t>(t)] * d;
+            row[static_cast<std::size_t>(t)] =
+                std::complex<double>{std::cos(ph), std::sin(ph)};
+        }
+    }
+
+    const int n0 = n[perp[0]];
+    const int n1 = n[perp[1]];
+    const int total_lines = n0 * n1;
+    std::vector<std::vector<std::complex<double>>> scratch(
+        static_cast<std::size_t>(parallel_workers()));
     std::vector<std::complex<double>>& a = f.data();
-    for (int v = 0; v < n[perp[1]]; ++v) {
-        for (int u = 0; u < n[perp[0]]; ++u) {
+
+    parallel_ranges(total_lines, [&](int worker, int begin, int end) {
+        std::vector<std::complex<double>>& line =
+            scratch[static_cast<std::size_t>(worker)];
+        line.resize(unf);
+        for (int idx = begin; idx < end; ++idx) {
+            const int v = idx / n0;
+            const int u = idx % n0;
             const int base = u * s[perp[0]] + v * s[perp[1]];
             const int cidx = (coord_axis == perp[0]) ? u : v;
-            const double d = coeff * ca.coord(cidx);
+            const std::complex<double>* row =
+                phase_tab.data() + static_cast<std::size_t>(cidx) * unf;
             for (int t = 0; t < nf; ++t) {
                 line[static_cast<std::size_t>(t)] =
                     a[static_cast<std::size_t>(base + t * sf)];
             }
-            fft(line);
+            fft(line.data(), unf, w.data());
             for (int t = 0; t < nf; ++t) {
-                const double ph = -kf[static_cast<std::size_t>(t)] * d;
                 line[static_cast<std::size_t>(t)] =
                     line[static_cast<std::size_t>(t)] *
-                    std::complex<double>{std::cos(ph), std::sin(ph)};
+                    row[static_cast<std::size_t>(t)];
             }
-            ifft(line);
+            ifft(line.data(), unf, w.data());
             for (int t = 0; t < nf; ++t) {
                 a[static_cast<std::size_t>(base + t * sf)] =
                     line[static_cast<std::size_t>(t)];
             }
         }
-    }
+    });
 }
 
 // In-plane axes for rotation about `axis`, right-handed: b x c = axis.

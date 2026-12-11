@@ -98,9 +98,10 @@ public:
                 const std::complex<double> c = inner_product(*phi, psi);
                 std::vector<std::complex<double>>& p = psi.data();
                 const std::vector<std::complex<double>>& q = phi->data();
-                for (std::size_t i = 0; i < p.size(); ++i) {
-                    p[i] = p[i] - c * q[i];
-                }
+                parallel_for(static_cast<int>(p.size()), [&](int i) {
+                    const std::size_t idx = static_cast<std::size_t>(i);
+                    p[idx] = p[idx] - c * q[idx];
+                });
             }
             normalize(psi);
         }

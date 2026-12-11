@@ -1,9 +1,11 @@
-// mesh.vert plus the ball's opacity in color.a. Ubo must byte-match the
-// fragment stage's UBO; eye is vec4-padded (.xyz payload).
+// Instanced unit-sphere glass-shell markers: binding 0 carries unit-sphere
+// position and normal; binding 1 carries per-instance {center.xyz, radius}
+// and {rgb, opacity}. Ubo byte-matches marker.frag's UBO.
 struct VSIn {
-    [[vk::location(0)]] float3 pos : POSITION;
-    [[vk::location(1)]] float3 normal : NORMAL;
-    [[vk::location(2)]] float4 color : COLOR;  // rgb, a = ball opacity
+    [[vk::location(0)]] float3 unit_pos : POSITION;
+    [[vk::location(1)]] float3 normal   : NORMAL;
+    [[vk::location(2)]] float4 inst_cr  : TEXCOORD0;
+    [[vk::location(3)]] float4 inst_col : COLOR;
 };
 struct VSOut {
     float4 pos : SV_Position;
@@ -21,9 +23,10 @@ struct Ubo {
 [shader("vertex")]
 VSOut main(VSIn input) {
     VSOut o;
-    o.pos = mul(ubo.mvp, float4(input.pos, 1.0));
+    float3 world_pos = input.inst_cr.xyz + input.inst_cr.w * input.unit_pos;
+    o.pos = mul(ubo.mvp, float4(world_pos, 1.0));
     o.v_normal = input.normal;
-    o.v_pos = input.pos;
-    o.v_color = input.color;
+    o.v_pos = world_pos;
+    o.v_color = input.inst_col;
     return o;
 }

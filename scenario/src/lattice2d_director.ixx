@@ -213,8 +213,8 @@ protected:
                          ? cur
                          : std::max(cur, kPeakDecay * disp_peak_);
         if (disp_peak_ > 0.0) {
-            hf_ = ses::heightfield_surface(f, surf_h, disp_peak_, stride,
-                                           amp_eps);
+            ses::heightfield_surface(f, surf_h, disp_peak_, hf_, hf_scratch_,
+                                     stride, amp_eps);
             mesh_dirty_ = true;
         }
     }
@@ -226,6 +226,7 @@ protected:
     ses::Field3D psi_;
     std::vector<float> staging_;
     ses::Heightfield hf_;          // surface scenes; empty for cloud scenes
+    ses::HeightfieldScratch hf_scratch_;
     bool mesh_dirty_ = false;
     double disp_peak_ = 0.0;       // surface height normalizer
     double peak_ = 1.0;
