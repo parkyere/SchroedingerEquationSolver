@@ -28,6 +28,11 @@ export namespace ses_shell {
 // Laser pump polarization; toggle_laser cycles Off -> Z -> X -> Off.
 enum class LaserAxis { Off, Z, X };
 
+// Disjoint sentinels for HydrogenApi::last_partial_outcome() so continuum and
+// unset states never collide with valid quantum numbers (m in [-5, +5]).
+inline constexpr int kPartialOutcomeNone = -99;
+inline constexpr int kPartialOutcomeContinuum = -98;
+
 // Capability seams: the shell never down-casts; a scene returning non-null from
 // the matching ScenarioDirector accessor exposes that control surface.
 struct HydrogenApi {

@@ -84,6 +84,7 @@ public:
         gpu_mark_dirty();
         relaxing_ = true;
         conv_streak_ = 0;
+        relax_poll_steps_ = 0;
         last_e_ = 1e30;
         trail_.clear();
         track_peak();
@@ -191,6 +192,8 @@ public:
     // Release keeps whatever update_grab last blended into psi_ (no recompute).
     void begin_grab(double x, double y) override {
         relaxing_ = false;
+        relax_poll_steps_ = 0;
+        pending_steps_ = 0;
         grab_x_ = std::clamp(x, -kQd2dBox, kQd2dBox);
         grab_y_ = std::clamp(y, -kQd2dBox, kQd2dBox);
         grab_base_ = psi_;
@@ -257,6 +260,18 @@ public:
 
     void reset_simulation() override { relax_ground(); }
 
+    void do_set_real_time() override {
+        if (grabbing_) {
+            end_grab();
+        }
+        if (relaxing_) {
+            relaxing_ = false;
+            relax_poll_steps_ = 0;
+            spec_dirty_ = true;
+            title_dirty_ = true;
+        }
+    }
+
     bool handle_key(char key) override {
         switch (key) {
         case '2':
@@ -292,6 +307,7 @@ public:
 
 protected:
     bool is_relaxing() const override { return relaxing_; }
+    bool steps_frozen() const override { return grabbing_; }
 
     void rebuild_display() override {
         rebuild_surface(psi_, kQd2dSurfH, kQd2dMeshStride, kQd2dSurfEps);
@@ -332,20 +348,32 @@ protected:
             return;
         }
         if (relaxing_) {
-            if (!(gpu_active() && gpu_relax(4 * n))) {
-                prop_->relax(psi_, 4 * n);
-            }
-            const double e = prop_->energy(psi_);
-            if (std::abs(e - last_e_) < kQd2dConvTol * std::max(1.0, e)) {
-                if (++conv_streak_ >= 3) {
-                    relaxing_ = false;
-                    title_dirty_ = true;
-                    spec_dirty_ = true;
+            constexpr int kQd2dRelaxPollSteps = 4 * 32;
+            int left = 4 * n;
+            while (left > 0 && relaxing_) {
+                const int need = kQd2dRelaxPollSteps - relax_poll_steps_;
+                const int run = std::min(left, need);
+                if (!(gpu_active() && gpu_relax(run))) {
+                    prop_->relax(psi_, run);
                 }
-            } else {
-                conv_streak_ = 0;
+                left -= run;
+                relax_poll_steps_ += run;
+                if (relax_poll_steps_ >= kQd2dRelaxPollSteps) {
+                    relax_poll_steps_ = 0;
+                    const double e = prop_->energy(psi_);
+                    if (std::abs(e - last_e_) <
+                        kQd2dConvTol * std::max(1.0, e)) {
+                        if (++conv_streak_ >= 3) {
+                            relaxing_ = false;
+                            title_dirty_ = true;
+                            spec_dirty_ = true;
+                        }
+                    } else {
+                        conv_streak_ = 0;
+                    }
+                    last_e_ = e;
+                }
             }
-            last_e_ = e;
             track_peak();
             return;
         }
@@ -460,6 +488,7 @@ private:
     double b_ = kQd2dB;
     double last_e_ = 1e30;
     int conv_streak_ = 0;
+    int relax_poll_steps_ = 0;
     bool relaxing_ = false;
     std::string note_;
     std::mt19937 rng_{20260720u};

@@ -225,6 +225,7 @@ public:
         if (!gpu_ok_) {
             return;
         }
+        on_relax_cancelled();
         release_krylov();
         engine_.release_relax_tables();
         cursor_.psi_replaced();
@@ -1569,9 +1570,10 @@ public:
         const bool p1 = prepared_[static_cast<std::size_t>(pair.first)];
         const bool p2 = prepared_[static_cast<std::size_t>(pair.second)];
         if (p1 && p2) {
-            release_krylov();
+            cancel_relax();
             engine_.release_relax_tables();
             clear_chiral(false);
+            title_dirty_ = true;
             return activate_chiral(pair, sign);
         }
         active_chiral_pair_ = -1;

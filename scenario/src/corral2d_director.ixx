@@ -80,7 +80,11 @@ public:
             // The absorber IS the fence leak + open boundary: without it the
             // GPU would step a different H, so the CPU keeps the scene.
             eng_ok_ = eng_.set_absorber(damp_);
-            eng_dirty_ = false;
+            if (!eng_ok_) {
+                eng_.destroy();
+            } else {
+                eng_dirty_ = false;
+            }
         }
     }
     void release_gpu() override {
@@ -137,6 +141,8 @@ public:
     void fire_packet() override {
         disp_peak_ = 0.0;  // re-snap surface normalizer
         relaxing_ = false;
+        relax_poll_steps_ = 0;
+        drop_gpu_relax_tables();
         ses::parallel_for(kCr2dN, [&](int j) {
             const double y = phys_grid_.y.coord(j);
             for (int i = 0; i < kCr2dN; ++i) {
@@ -159,6 +165,8 @@ public:
         const double kf = j0_n / radius_;
         disp_peak_ = 0.0;  // re-snap surface normalizer
         relaxing_ = false;
+        relax_poll_steps_ = 0;
+        drop_gpu_relax_tables();
         ses::parallel_for(kCr2dN, [&](int j) {
             const double y = phys_grid_.y.coord(j);
             for (int i = 0; i < kCr2dN; ++i) {
@@ -184,7 +192,17 @@ public:
         captured_.clear();
         energies_.clear();
         release_gpu_deflation();
+        drop_gpu_relax_tables();
         start_relax(0);
+    }
+
+    void do_set_real_time() override {
+        if (relaxing_) {
+            relaxing_ = false;
+            relax_poll_steps_ = 0;
+            drop_gpu_relax_tables();
+            title_dirty_ = true;
+        }
     }
 
     bool handle_key(char key) override {
@@ -257,81 +275,93 @@ protected:
     // never unpack it.
     void do_steps(int n) override {
         if (eng_ok_ && eng_.device_lost()) {
-            eng_ok_ = false;
+            abandon_gpu_engine();
         }
         if (relaxing_) {
             // Disc projection between chunks makes prep the closed-corral
             // Dirichlet problem; without it the leaky fence drains relax into
             // the outside continuum and no plateau forms. Real time (F) is
             // the leaky H, unprojected.
-            const int chunk = fine_ ? 100 : 20;  // tau ~ 0.5 / 1.0 per cut
-            int left = 4 * n;  // relax gets 4x the tick budget (the wait)
-            bool gpu = eng_ok_ && ensure_gpu_relax_tables() &&
-                       sync_gpu_deflation();
-            if (gpu && eng_dirty_) {
-                if (eng_.upload_state(psi_.data())) {
-                    eng_dirty_ = false;
-                } else {
-                    gpu = false;
-                    eng_ok_ = false;
+            constexpr int kCr2dRelaxPollSteps = 4 * 8;
+            int total_left = 4 * n;
+            while (total_left > 0 && relaxing_) {
+                const int chunk = fine_ ? 100 : 20;  // tau ~ 0.5 / 1.0 per cut
+                const int need = kCr2dRelaxPollSteps - relax_poll_steps_;
+                int left = std::min(total_left, need);
+                const int ran = left;
+                bool gpu = eng_ok_ && ensure_gpu_relax_tables() &&
+                           sync_gpu_deflation();
+                if (gpu && eng_dirty_) {
+                    if (eng_.upload_state(psi_.data())) {
+                        eng_dirty_ = false;
+                    } else {
+                        gpu = false;
+                        abandon_gpu_engine();
+                    }
                 }
-            }
-            while (gpu && left > 0) {
-                const int c = std::min(left, chunk);
-                if (defl_.empty()) {
-                    eng_.relax_step(c);
-                } else {
-                    eng_.relax_deflated_step(defl_, c);
-                }
-                if (!eng_.readback(rb_)) {
-                    gpu = false;
-                    eng_ok_ = false;
-                    break;
-                }
-                unpack_interleaved(rb_.data(), psi_.data());
-                project_disc();  // CPU Dirichlet cut + renorm
-                left -= c;
-                if (!eng_.upload_state(psi_.data())) {  // re-sync the projection
-                    gpu = false;  // the projected psi_ is the truth
-                    eng_ok_ = false;
-                }
-            }
-            if (!gpu) {
-                std::vector<const ses::Field3D*> lower;
-                lower.reserve(captured_.size());
-                for (const ses::Field3D& s : captured_) {
-                    lower.push_back(&s);
-                }
-                while (left > 0) {
+                while (gpu && left > 0) {
                     const int c = std::min(left, chunk);
-                    (fine_ ? itp_fine_ : itp_coarse_)
-                        ->relax_deflated(psi_, lower, c);
-                    project_disc();
+                    if (defl_.empty()) {
+                        eng_.relax_step(c);
+                    } else {
+                        eng_.relax_deflated_step(defl_, c);
+                    }
+                    if (!eng_.readback(rb_)) {
+                        gpu = false;
+                        abandon_gpu_engine();
+                        break;
+                    }
+                    unpack_interleaved(rb_.data(), psi_.data());
+                    project_disc();  // CPU Dirichlet cut + renorm
                     left -= c;
+                    if (!eng_.upload_state(psi_.data())) {
+                        gpu = false;  // the projected psi_ is the truth
+                        abandon_gpu_engine();
+                    }
+                }
+                if (!gpu) {
+                    std::vector<const ses::Field3D*> lower;
+                    lower.reserve(captured_.size());
+                    for (const ses::Field3D& s : captured_) {
+                        lower.push_back(&s);
+                    }
+                    while (left > 0) {
+                        const int c = std::min(left, chunk);
+                        (fine_ ? itp_fine_ : itp_coarse_)
+                            ->relax_deflated(psi_, lower, c);
+                        project_disc();
+                        left -= c;
+                    }
+                }
+                total_left -= ran;
+                relax_poll_steps_ += ran;
+                if (relax_poll_steps_ >= kCr2dRelaxPollSteps) {
+                    relax_poll_steps_ = 0;
+                    const double e = ses::mean_energy(psi_, v_, kCr2dMass);
+                    const double tol = fine_ ? kCr2dConvTol : kCr2dCoarseTol;
+                    if (std::abs(e - last_e_) < tol * std::max(1.0, e)) {
+                        if (!fine_) {
+                            fine_ = true;  // coarse settled: polish at small dtau
+                            conv_streak_ = 0;
+                        } else if (++conv_streak_ >= 3) {
+                            capture(e);
+                        }
+                    } else {
+                        conv_streak_ = 0;
+                    }
+                    last_e_ = e;
                 }
             }
-            const double e = ses::mean_energy(psi_, v_, kCr2dMass);
-            const double tol = fine_ ? kCr2dConvTol : kCr2dCoarseTol;
-            if (std::abs(e - last_e_) < tol * std::max(1.0, e)) {
-                if (!fine_) {
-                    fine_ = true;  // coarse settled: polish at small dtau
-                    conv_streak_ = 0;
-                } else if (++conv_streak_ >= 3) {
-                    capture(e);
-                }
-            } else {
-                conv_streak_ = 0;
-            }
-            last_e_ = e;
             track_peak();
             return;
         }
-        // Damp (fence + open boundary); the surviving norm = 1 - escaped fraction.
+        // Damp (fence + open boundary); keep GPU state within a safe fp32 band
+        // around unit norm so long runs never underflow or drift from CPU.
         if (eng_ok_ && eng_dirty_) {
             if (eng_.upload_state(psi_.data())) {
                 eng_dirty_ = false;
             } else {
-                eng_ok_ = false;
+                abandon_gpu_engine();
             }
         }
         bool stepped = false;
@@ -342,10 +372,15 @@ protected:
             eng_.step(n, {.absorb = true});
             if (eng_.readback(rb_)) {
                 unpack_interleaved(rb_.data(), psi_.data());
-                ses::normalize(psi_);  // display/confinement copy (GPU state left as is)
+                const double raw_n2 = ses::norm_sq(psi_);
+                ses::normalize(psi_);
+                if (raw_n2 > 0.0 && std::isfinite(raw_n2) &&
+                    (raw_n2 < 0.25 || raw_n2 > 4.0)) {
+                    eng_.scale(static_cast<float>(1.0 / std::sqrt(raw_n2)));
+                }
                 stepped = true;
             } else {
-                eng_ok_ = false;  // psi_ is the state before this batch
+                abandon_gpu_engine();  // psi_ is the state before this batch
             }
         }
         if (!stepped) {
@@ -378,7 +413,7 @@ private:
                                    itp.kinetic_weight(),
                                    fine_ ? kCr2dFineDtau : kCr2dCoarseDtau,
                                    phys_grid_.cell_volume())) {
-            eng_ok_ = false;
+            abandon_gpu_engine();
             return false;
         }
         relax_tables_stage_ = want;
@@ -392,7 +427,7 @@ private:
             const int h =
                 eng_.create_state_buffer(captured_[defl_.size()].data());
             if (h < 0) {
-                eng_ok_ = false;
+                abandon_gpu_engine();
                 return false;
             }
             defl_.push_back(h);
@@ -400,13 +435,23 @@ private:
         return true;
     }
     void release_gpu_deflation() {
-        if (!eng_ok_) {
-            return;
-        }
         for (int h : defl_) {
             eng_.release_state(h);
         }
         defl_.clear();
+    }
+    void drop_gpu_relax_tables() {
+        if (eng_ok_ && relax_tables_stage_ >= 0) {
+            eng_.release_relax_tables();
+        }
+        relax_tables_stage_ = -1;
+    }
+    void abandon_gpu_engine() {
+        release_gpu_deflation();
+        relax_tables_stage_ = -1;
+        eng_.destroy();
+        eng_ok_ = false;
+        eng_dirty_ = true;
     }
 
     void rebuild_potential() {
@@ -455,11 +500,11 @@ private:
         energies_.clear();
         if (eng_ok_) {
             release_gpu_deflation();      // captured basis dropped
-            relax_tables_stage_ = -1;     // itp weights changed with v_
+            drop_gpu_relax_tables();      // itp weights changed with v_
             // Either upload failing would leave the GPU on the OLD fence: the
             // CPU propagator takes the scene instead.
             if (!eng_.set_potential(v_) || !eng_.set_absorber(damp_)) {
-                eng_ok_ = false;
+                abandon_gpu_engine();
             }
         }
     }
@@ -483,6 +528,7 @@ private:
         fine_ = false;
         disp_peak_ = 0.0;  // re-snap surface normalizer
         conv_streak_ = 0;
+        relax_poll_steps_ = 0;
         last_e_ = 1e30;
         eng_dirty_ = true;  // seed built on the CPU: re-upload before relaxing
         mark_fired();
@@ -525,6 +571,8 @@ private:
         captured_.push_back(psi_);
         energies_.push_back(e);
         relaxing_ = false;
+        relax_poll_steps_ = 0;
+        drop_gpu_relax_tables();
         title_dirty_ = true;
     }
 
@@ -538,6 +586,7 @@ private:
     double radius_ = kCr2dR;
     double last_e_ = 1e30;
     int conv_streak_ = 0;
+    int relax_poll_steps_ = 0;
     bool relaxing_ = false;
     bool fine_ = false;  // anneal stage: coarse -> fine
 

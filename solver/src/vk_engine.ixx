@@ -2497,30 +2497,38 @@ public:
         if (!ensure_fp16()) {
             return res;
         }
+        struct ScopedBuffer {
+            DeviceContext* ctx;
+            Buffer* buf;
+            ~ScopedBuffer() {
+                if (buf != nullptr) {
+                    ctx->destroy_buffer(buf);
+                }
+            }
+            void release() noexcept { buf = nullptr; }
+        };
         Buffer tmp{};
         if (!ctx_->create_device_buffer(field_bytes_, &tmp)) {
             return res;
         }
+        ScopedBuffer tmp_guard{ctx_, &tmp};
         if (!synthesize_into_buffer(tmp, u, l, m, h_radial, rmax, n_radial,
                                     &res.peak, &res.norm2)) {
-            ctx_->destroy_buffer(&tmp);
             return res;
         }
         State st;
         st.is_half = true;
         if (!ctx_->create_device_buffer(cells_ * sizeof(std::uint32_t),
                                         &st.buf)) {
-            ctx_->destroy_buffer(&tmp);
             return res;
         }
+        ScopedBuffer st_guard{ctx_, &st.buf};
         // pack tmp(fp32, binding 0) -> st.buf(fp16, binding 6).
         const auto storage = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         arena_.write_buffer(*ctx_, pack_set_, 0, storage, tmp.buf);
         arena_.write_buffer(*ctx_, pack_set_, 6, storage, st.buf.buf);
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
-            ctx_->destroy_buffer(&st.buf);
-            ctx_->destroy_buffer(&tmp);
             return res;
         }
         barrier_compute_to_compute(shot.cb());
@@ -2528,11 +2536,12 @@ public:
         vkCmdDispatch(shot.cb(), mul_groups_, 1, 1);
         const bool packed = shot.submit_and_wait(*ctx_);
         ctx_->destroy_buffer(&tmp);
+        tmp_guard.release();
         if (!packed) {
-            ctx_->destroy_buffer(&st.buf);  // never packed: no handle
             return res;
         }
         states_.push_back(st);
+        st_guard.release();
         res.handle = static_cast<int>(states_.size()) - 1;
         return res;
     }
@@ -3148,12 +3157,15 @@ private:
     }
 
     bool write_ubo(Buffer* ubo, const void* data, std::size_t size) {
+        Buffer next{};
         if (!ctx_->create_host_buffer(size, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                                      ubo)) {
+                                      &next)) {
             return false;
         }
-        std::memcpy(ubo->mapped, data, size);
-        vmaFlushAllocation(ctx_->allocator, ubo->alloc, 0, VK_WHOLE_SIZE);
+        std::memcpy(next.mapped, data, size);
+        vmaFlushAllocation(ctx_->allocator, next.alloc, 0, VK_WHOLE_SIZE);
+        ctx_->destroy_buffer(ubo);
+        *ubo = next;
         return true;
     }
 

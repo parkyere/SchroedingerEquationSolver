@@ -26,6 +26,7 @@ export namespace ses_shell {
 class SwapchainPresenter {
 public:
     SwapchainPresenter() = default;
+    ~SwapchainPresenter() { release(); }
     // Owns raw Vulkan handles (released by release()): a copy would free
     // them twice.
     SwapchainPresenter(const SwapchainPresenter&) = delete;

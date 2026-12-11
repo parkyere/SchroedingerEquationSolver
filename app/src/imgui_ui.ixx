@@ -82,9 +82,10 @@ void draw_cross_section(ShellT& shell, UiState& ui) {
         }
         ImGui::SameLine();
         ImGui::SetNextItemWidth(140.0f);
-        ImGui::SliderFloat("clip @", &ui.clip_offset,
-                           static_cast<float>(-box), static_cast<float>(box),
-                           "%.0f a0");
+        const float fbox = static_cast<float>(box);
+        ui.clip_offset = std::clamp(ui.clip_offset, -fbox, fbox);
+        ImGui::SliderFloat("clip @", &ui.clip_offset, -fbox, fbox, "%.0f a0",
+                           ImGuiSliderFlags_AlwaysClamp);
     }
     ImGui::Checkbox("Slice", &ui.slice_on);
     if (ImGui::IsItemHovered()) {
@@ -99,9 +100,10 @@ void draw_cross_section(ShellT& shell, UiState& ui) {
         ImGui::SetNextItemWidth(120.0f);
         ImGui::Combo("map", &ui.slice_map, "Density\0Re(psi)\0Phase\0");
         ImGui::SetNextItemWidth(220.0f);
-        ImGui::SliderFloat("slice @", &ui.slice_offset,
-                           static_cast<float>(-box), static_cast<float>(box),
-                           "%.0f a0");
+        const float fbox = static_cast<float>(box);
+        ui.slice_offset = std::clamp(ui.slice_offset, -fbox, fbox);
+        ImGui::SliderFloat("slice @", &ui.slice_offset, -fbox, fbox, "%.0f a0",
+                           ImGuiSliderFlags_AlwaysClamp);
     }
 }
 
@@ -144,7 +146,9 @@ template <typename ShellT>
 void draw_time_scale(ShellT& shell, UiState& ui) {
     // Read back director truth: a programmatic change (Real time -> x1) must not leave the slider stale.
     ui.time_scale = shell.time_scale();
-    if (ImGui::SliderInt("Time scale", &ui.time_scale, 1, ses_shell::kTimeScaleMax, "x%d")) {
+    if (ImGui::SliderInt("Time scale", &ui.time_scale, 1,
+                         ses_shell::kTimeScaleMax, "x%d",
+                         ImGuiSliderFlags_AlwaysClamp)) {
         shell.set_time_scale(ui.time_scale);
     }
     if (ImGui::IsItemHovered()) {
@@ -191,7 +195,8 @@ void draw_view_controls(ShellT& shell) {
     // never clip past the window edge.
     ImGui::SetNextItemWidth(-FLT_MIN);
     if (ImGui::SliderFloat("##fog", &absorb, 0.1f, 50.0f, "Fog ([ ]) %.2f",
-                           ImGuiSliderFlags_Logarithmic)) {
+                           ImGuiSliderFlags_Logarithmic |
+                               ImGuiSliderFlags_AlwaysClamp)) {
         shell.set_absorbance(absorb);
     }
     if (ImGui::IsItemHovered()) {
@@ -378,7 +383,8 @@ void draw_hydrogen_panel(ShellT& shell, UiState& ui, ses_shell::HydrogenApi& hy)
     }
     ImGui::SameLine();
     ui.efield = static_cast<float>(hy.efield_e0());
-    if (ImGui::SliderFloat("E-field (au)", &ui.efield, -0.1f, 0.1f, "%+.3f")) {
+    if (ImGui::SliderFloat("E-field (au)", &ui.efield, -0.1f, 0.1f, "%+.3f",
+                           ImGuiSliderFlags_AlwaysClamp)) {
         hy.set_efield_e0(static_cast<double>(ui.efield));
     }
     if (ImGui::IsItemHovered()) {
@@ -402,7 +408,8 @@ void draw_hydrogen_panel(ShellT& shell, UiState& ui, ses_shell::HydrogenApi& hy)
     }
     ImGui::SameLine();
     ui.bfield = static_cast<float>(hy.bfield_b());
-    if (ImGui::SliderFloat("B-field (au)", &ui.bfield, -0.2f, 0.2f, "%+.3f")) {
+    if (ImGui::SliderFloat("B-field (au)", &ui.bfield, -0.2f, 0.2f, "%+.3f",
+                           ImGuiSliderFlags_AlwaysClamp)) {
         hy.set_bfield_b(static_cast<double>(ui.bfield));
     }
     if (ImGui::IsItemHovered()) {
@@ -553,9 +560,12 @@ void draw_ladder1d_panel(ShellT& shell, UiState& ui, ses_shell::Ladder1dApi& ld)
     }
     // Apply on release, not per drag frame: each omega re-sweeps the whole
     // Hermite chain (~19000 levels at the stiff stop) -- too costly at 60 Hz.
-    ImGui::SliderFloat("Well omega (au)", &ui.ho_omega, 0.05f, 4.0f, "%.2f");
+    ImGui::SliderFloat("Well omega (au)", &ui.ho_omega, 0.05f, 4.0f, "%.2f",
+                       ImGuiSliderFlags_AlwaysClamp);
     if (ImGui::IsItemDeactivatedAfterEdit()) {
         ld.set_omega(static_cast<double>(ui.ho_omega));
+    } else if (!ImGui::IsItemActive()) {
+        ui.ho_omega = static_cast<float>(ld.omega());
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Well stiffness w (width ~ 1/sqrt(w)); applies "
@@ -579,10 +589,12 @@ void draw_doublewell_panel(ShellT& shell, UiState& ui,
     if (ImGui::Button("Pause (Space)")) shell.toggle_pause();
     ImGui::SameLine();
     if (ImGui::Button("Face z (Z)")) shell.snap_camera_z();
+    ui.dw_barrier = static_cast<float>(dw.barrier());
     float vb_ev = ui.dw_barrier * static_cast<float>(kHaToEv);
     if (ImGui::SliderFloat("Barrier Vb (eV)", &vb_ev,
                            0.04f * static_cast<float>(kHaToEv),
-                           0.30f * static_cast<float>(kHaToEv), "%.2f")) {
+                           0.30f * static_cast<float>(kHaToEv), "%.2f",
+                           ImGuiSliderFlags_AlwaysClamp)) {
         ui.dw_barrier = vb_ev / static_cast<float>(kHaToEv);
         dw.set_barrier(static_cast<double>(ui.dw_barrier));
     }
@@ -657,8 +669,10 @@ void draw_h2plus_panel(ShellT& shell, UiState& ui, ses_shell::MoleculeApi& ml,
                           "makes it watchable.");
     }
     // Keys X/Y add ONE hbar; the slider scales the buttons only.
-    ImGui::SliderFloat("hbar per kick button", &ui.rotor_dj, 1.0f,
-                       static_cast<float>(std::max(1, jm)), "%.0f");
+    const float dj_max = static_cast<float>(std::max(1, jm));
+    ui.rotor_dj = std::clamp(ui.rotor_dj, 1.0f, dj_max);
+    ImGui::SliderFloat("hbar per kick button", &ui.rotor_dj, 1.0f, dj_max,
+                       "%.0f", ImGuiSliderFlags_AlwaysClamp);
     const double dj = static_cast<double>(ui.rotor_dj);
     if (ImGui::Button("+Lx")) ro.kick(0, dj);
     ImGui::SameLine();
@@ -776,7 +790,8 @@ void draw_benzene_panel(ShellT& shell, UiState& ui, ses_shell::MoleculeApi& ml) 
     ImGui::SetNextItemWidth(-FLT_MIN);
     if (ImGui::SliderFloat("##atoms", &atoms,
                            static_cast<float>(ses::kMarkerOpacityMin), 1.0f,
-                           "Atoms opacity %.2f")) {
+                           "Atoms opacity %.2f",
+                           ImGuiSliderFlags_AlwaysClamp)) {
         ml.set_marker_opacity(atoms);
     }
     end_panel(shell, ui);
@@ -797,22 +812,25 @@ void draw_doubleslit_panel(ShellT& shell, UiState& ui,
     if (ImGui::Button("Pause (Space)")) shell.toggle_pause();
     ImGui::SameLine();
     if (ImGui::Button("Face z (Z)")) shell.snap_camera_z();
+    ui.ds_sep = static_cast<float>(sl.separation());
     if (ImGui::SliderFloat("Slit separation d", &ui.ds_sep, 4.0f, 16.0f,
-                           "%.1f")) {
+                           "%.1f", ImGuiSliderFlags_AlwaysClamp)) {
         sl.set_separation(static_cast<double>(ui.ds_sep));
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Fringe spacing on the screen goes as 1/d.");
     }
-    if (ImGui::SliderFloat("Slit width w", &ui.ds_width, 1.0f, 4.0f,
-                           "%.1f")) {
+    ui.ds_width = static_cast<float>(sl.width());
+    if (ImGui::SliderFloat("Slit width w", &ui.ds_width, 1.0f, 4.0f, "%.1f",
+                           ImGuiSliderFlags_AlwaysClamp)) {
         sl.set_width(static_cast<double>(ui.ds_width));
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Single-slit envelope width goes as 1/w.");
     }
+    ui.ds_flux_pi = static_cast<float>(sl.flux() / std::numbers::pi);
     if (ImGui::SliderFloat("Solenoid flux (pi)", &ui.ds_flux_pi, -2.0f, 2.0f,
-                           "%.2f")) {
+                           "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
         sl.set_flux(static_cast<double>(ui.ds_flux_pi) * std::numbers::pi);
     }
     if (ImGui::IsItemHovered()) {
@@ -843,15 +861,18 @@ void draw_landau_panel(ShellT& shell, UiState& ui, ses_shell::LandauApi& la) {
     if (ImGui::Button("Pause (Space)")) shell.toggle_pause();
     ImGui::SameLine();
     if (ImGui::Button("Face z (Z)")) shell.snap_camera_z();
-    if (ImGui::SliderFloat("Field B (au)", &ui.la_b, 0.15f, 1.2f, "%.2f")) {
+    ui.la_b = static_cast<float>(la.field());
+    if (ImGui::SliderFloat("Field B (au)", &ui.la_b, 0.15f, 1.2f, "%.2f",
+                           ImGuiSliderFlags_AlwaysClamp)) {
         la.set_field(static_cast<double>(ui.la_b));
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Uniform B along z (exact plaquette flux).\n"
                           "omega_c = B; Landau levels E_n = B(n + 1/2).");
     }
-    if (ImGui::SliderFloat("Launch k0 (au)", &ui.la_k0, 0.5f, 2.5f,
-                           "%.2f")) {
+    ui.la_k0 = static_cast<float>(la.k0());
+    if (ImGui::SliderFloat("Launch k0 (au)", &ui.la_k0, 0.5f, 2.5f, "%.2f",
+                           ImGuiSliderFlags_AlwaysClamp)) {
         la.set_k0(static_cast<double>(ui.la_k0));
     }
     if (ImGui::IsItemHovered()) {
@@ -872,8 +893,9 @@ void draw_bloch_panel(ShellT& shell, UiState& ui, ses_shell::BlochApi& bl) {
     if (ImGui::Button("Pause (Space)")) shell.toggle_pause();
     ImGui::SameLine();
     if (ImGui::Button("Face z (Z)")) shell.snap_camera_z();
-    if (ImGui::SliderFloat("Lattice depth V0", &ui.bl_v0, 0.0f, 4.0f,
-                           "%.2f")) {
+    ui.bl_v0 = static_cast<float>(bl.depth());
+    if (ImGui::SliderFloat("Lattice depth V0", &ui.bl_v0, 0.0f, 4.0f, "%.2f",
+                           ImGuiSliderFlags_AlwaysClamp)) {
         bl.set_depth(static_cast<double>(ui.bl_v0));
     }
     if (ImGui::IsItemHovered()) {
@@ -882,8 +904,9 @@ void draw_bloch_panel(ShellT& shell, UiState& ui, ses_shell::BlochApi& bl) {
                           "basis). Deeper -> flatter bands,\nwider gaps "
                           "(first gap ~ V0/2 when weak).");
     }
-    if (ImGui::SliderFloat("Tilt force F", &ui.bl_f, 0.0f, 0.15f,
-                           "%.3f")) {
+    ui.bl_f = static_cast<float>(bl.force());
+    if (ImGui::SliderFloat("Tilt force F", &ui.bl_f, 0.0f, 0.15f, "%.3f",
+                           ImGuiSliderFlags_AlwaysClamp)) {
         bl.set_force(static_cast<double>(ui.bl_f));
     }
     if (ImGui::IsItemHovered()) {
@@ -926,9 +949,12 @@ void draw_corral_panel(ShellT& shell, UiState& ui, ses_shell::CorralApi& cr) {
     if (ImGui::Button("Pause (Space)")) shell.toggle_pause();
     ImGui::SameLine();
     if (ImGui::Button("Face z (Z)")) shell.snap_camera_z();
-    ImGui::SliderFloat("Ring radius (Bohr)", &ui.cr_r, 6.0f, 12.0f, "%.1f");
+    ImGui::SliderFloat("Ring radius (Bohr)", &ui.cr_r, 6.0f, 12.0f, "%.1f",
+                       ImGuiSliderFlags_AlwaysClamp);
     if (ImGui::IsItemDeactivatedAfterEdit()) {
         cr.set_radius(static_cast<double>(ui.cr_r));
+    } else if (!ImGui::IsItemActive()) {
+        ui.cr_r = static_cast<float>(cr.radius());
     }
     ImGui::Text("States %d%s, P(inside) = %.2f", cr.captured(),
                 cr.relaxing() ? " (relaxing...)" : "", cr.confinement());
@@ -967,14 +993,16 @@ void draw_spin_panel(ShellT& shell, UiState& ui, ses_shell::SpinApi& sp) {
     if (ImGui::Button("Pause (Space)")) shell.toggle_pause();
     for (int a = 0; a < 3; ++a) {
         float v = static_cast<float>(sp.b(a));
-        if (ImGui::SliderFloat(kBAxisNames[a], &v, -1.0f, 1.0f, "%.2f")) {
+        if (ImGui::SliderFloat(kBAxisNames[a], &v, -1.0f, 1.0f, "%.2f",
+                               ImGuiSliderFlags_AlwaysClamp)) {
             sp.set_b(a, static_cast<double>(v));
         }
     }
     const char* eaxes[3] = {"Ex", "Ey", "Ez"};
     for (int a = 0; a < 3; ++a) {
         float v = static_cast<float>(sp.e(a));
-        if (ImGui::SliderFloat(eaxes[a], &v, -1.0f, 1.0f, "%.2f")) {
+        if (ImGui::SliderFloat(eaxes[a], &v, -1.0f, 1.0f, "%.2f",
+                               ImGuiSliderFlags_AlwaysClamp)) {
             sp.set_e(a, static_cast<double>(v));
         }
     }
@@ -1016,7 +1044,8 @@ void draw_spins_panel(ShellT& shell, UiState& ui, ses_shell::SpinsApi& sn) {
     ImGui::TextUnformatted(sn.exact_mode() ? "[EXACT 2^16]"
                                            : "[mean-field]");
     float j = static_cast<float>(sn.j());
-    if (ImGui::SliderFloat("Exchange J", &j, -1.0f, 1.0f, "%.2f")) {
+    if (ImGui::SliderFloat("Exchange J", &j, -1.0f, 1.0f, "%.2f",
+                           ImGuiSliderFlags_AlwaysClamp)) {
         sn.set_j(static_cast<double>(j));
     }
     if (ImGui::IsItemHovered()) {
@@ -1024,7 +1053,8 @@ void draw_spins_panel(ShellT& shell, UiState& ui, ses_shell::SpinsApi& sn) {
                           "J < 0: they anti-align (Neel checkerboard).");
     }
     float al = static_cast<float>(sn.alpha());
-    if (ImGui::SliderFloat("Damping alpha", &al, 0.0f, 0.3f, "%.2f")) {
+    if (ImGui::SliderFloat("Damping alpha", &al, 0.0f, 0.3f, "%.2f",
+                           ImGuiSliderFlags_AlwaysClamp)) {
         sn.set_alpha(static_cast<double>(al));
     }
     if (ImGui::IsItemHovered()) {
@@ -1034,7 +1064,8 @@ void draw_spins_panel(ShellT& shell, UiState& ui, ses_shell::SpinsApi& sn) {
     }
     for (int a = 0; a < 3; ++a) {
         float v = static_cast<float>(sn.b(a));
-        if (ImGui::SliderFloat(kBAxisNames[a], &v, -1.0f, 1.0f, "%.2f")) {
+        if (ImGui::SliderFloat(kBAxisNames[a], &v, -1.0f, 1.0f, "%.2f",
+                               ImGuiSliderFlags_AlwaysClamp)) {
             sn.set_b(a, static_cast<double>(v));
         }
     }
@@ -1057,7 +1088,8 @@ void draw_anderson_panel(ShellT& shell, UiState& ui,
     ImGui::SameLine();
     if (ImGui::Button("Pause (Space)")) shell.toggle_pause();
     float w = static_cast<float>(an.disorder());
-    if (ImGui::SliderFloat("Disorder W", &w, 0.0f, 2.0f, "%.2f")) {
+    if (ImGui::SliderFloat("Disorder W", &w, 0.0f, 2.0f, "%.2f",
+                           ImGuiSliderFlags_AlwaysClamp)) {
         an.set_disorder(static_cast<double>(w));
     }
     if (ImGui::IsItemHovered()) {
@@ -1078,7 +1110,8 @@ void draw_qpc_panel(ShellT& shell, UiState& ui, ses_shell::QpcApi& qp) {
     ImGui::SameLine();
     if (ImGui::Button("Pause (Space)")) shell.toggle_pause();
     float w = static_cast<float>(qp.gap());
-    if (ImGui::SliderFloat("Gap width", &w, 1.0f, 10.0f, "%.1f")) {
+    if (ImGui::SliderFloat("Gap width", &w, 1.0f, 10.0f, "%.1f",
+                           ImGuiSliderFlags_AlwaysClamp)) {
         qp.set_gap(static_cast<double>(w));
     }
     if (ImGui::IsItemHovered()) {
@@ -1101,8 +1134,10 @@ void draw_rutherford_panel(ShellT& shell, UiState& ui,
     if (ImGui::Button("Pause (Space)")) shell.toggle_pause();
     ui.ru_e = static_cast<float>(rf.energy());
     float e_ev = ui.ru_e * static_cast<float>(kHaToEv);
-    if (ImGui::SliderFloat("Incident E (eV)", &e_ev, 5.0f * static_cast<float>(kHaToEv),
-                           80.0f * static_cast<float>(kHaToEv), "%.0f")) {
+    if (ImGui::SliderFloat("Incident E (eV)", &e_ev,
+                           5.0f * static_cast<float>(kHaToEv),
+                           80.0f * static_cast<float>(kHaToEv), "%.0f",
+                           ImGuiSliderFlags_AlwaysClamp)) {
         ui.ru_e = e_ev / static_cast<float>(kHaToEv);
         rf.set_energy(static_cast<double>(ui.ru_e));
     }
@@ -1113,7 +1148,7 @@ void draw_rutherford_panel(ShellT& shell, UiState& ui,
     }
     ui.ru_z = static_cast<float>(rf.z());
     if (ImGui::SliderFloat("Target Z (repulsion)", &ui.ru_z, 5.0f, 100.0f,
-                           "%.0f")) {
+                           "%.0f", ImGuiSliderFlags_AlwaysClamp)) {
         rf.set_z(static_cast<double>(ui.ru_z));
     }
     if (ImGui::IsItemHovered()) {
@@ -1185,11 +1220,14 @@ void draw_qdot_panel(ShellT& shell, UiState& ui, ses_shell::QdotApi& qd) {
     if (ImGui::Button("Pause (Space)")) shell.toggle_pause();
     ImGui::SameLine();
     if (ImGui::Button("Face z (Z)")) shell.snap_camera_z();
-    if (ImGui::SliderFloat("Dot stiffness w0", &ui.qd_w0, 0.2f, 1.0f,
-                           "%.2f")) {
+    ui.qd_w0 = static_cast<float>(qd.omega0());
+    if (ImGui::SliderFloat("Dot stiffness w0", &ui.qd_w0, 0.2f, 1.0f, "%.2f",
+                           ImGuiSliderFlags_AlwaysClamp)) {
         qd.set_omega0(static_cast<double>(ui.qd_w0));
     }
-    if (ImGui::SliderFloat("Field B", &ui.qd_b, 0.0f, 1.2f, "%.2f")) {
+    ui.qd_b = static_cast<float>(qd.field());
+    if (ImGui::SliderFloat("Field B", &ui.qd_b, 0.0f, 1.2f, "%.2f",
+                           ImGuiSliderFlags_AlwaysClamp)) {
         qd.set_field(static_cast<double>(ui.qd_b));
     }
     if (ImGui::IsItemHovered()) {

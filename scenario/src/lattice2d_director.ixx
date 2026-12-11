@@ -66,6 +66,10 @@ public:
         }
     }
     void tick() override {
+        if (steps_frozen()) {
+            pending_steps_ = 0;
+            return;
+        }
         const int per_tick =
             is_relaxing() ? steps_per_tick() : steps_per_tick() * time_scale_;
         pending_steps_ = pending_after_tick(pending_steps_, per_tick);
@@ -130,6 +134,7 @@ protected:
     virtual void do_steps(int n) = 0;
     virtual int steps_per_tick() const { return 8; }
     virtual bool is_relaxing() const { return false; }
+    virtual bool steps_frozen() const { return false; }
     int steps_per_tick_x1() const override { return steps_per_tick(); }
     virtual void rebuild_display() { rebuild_staging(); }
 

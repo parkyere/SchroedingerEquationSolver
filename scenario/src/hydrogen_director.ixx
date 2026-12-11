@@ -219,12 +219,23 @@ public:
                     last_measured_index_ = n;  // >=0 eigenstate, -1 outside manifold
                     if (n >= 0 && n < kNumStates) {
                         flush_collapse_error(n);
+                        const ses_vk::Engine::NormPeak np =
+                            engine_.norm_and_peak();
+                        if (np.ok && np.peak > 0.0) {
+                            peak_ = np.peak;
+                        }
                         write_display_texture();
                         last_measure_ = strf(
                             "{} (E {:.3f} eV)",
                             kStateSpec[static_cast<std::size_t>(n)].name,
                             atom_.state_energy(n) * kHaToEv);
                     } else {
+                        const ses_vk::Engine::NormPeak np =
+                            engine_.norm_and_peak();
+                        if (np.ok && np.peak > 0.0) {
+                            peak_ = np.peak;
+                        }
+                        write_display_texture();
                         last_measure_ = "outside tracked manifold";
                     }
                 } else {
@@ -257,6 +268,7 @@ public:
     void do_set_real_time() override {
         leave_relax();  // manual relax exit = fresh preparation
         drop_relax_tables();
+        title_dirty_ = true;
     }
 
     void set_relaxing() override {
@@ -268,9 +280,11 @@ public:
         if (use_gpu_path() && !ensure_relax_tables()) {
             return;  // no tables, no imaginary time
         }
+        free_deflation_buffers();
         stepping_ = BaseStepping::Relaxing;
         relax_plateau_ = 0;
         relax_prev_energy_ = 0.0;
+        title_dirty_ = true;
         if (!use_gpu_path()) {
             ensure_cpu_current();  // CPU relax (Surface view / no GPU)
             return;
@@ -306,7 +320,7 @@ public:
         last_jump_.clear();
         last_measure_.clear();
         last_measured_index_ = -2;
-        last_partial_outcome_ = -99;
+        last_partial_outcome_ = kPartialOutcomeNone;
         sim_ = make_simulation();
         // GPU state discarded with the reset -- said BEFORE the upload below:
         // if that fails it pulls the device state down first, and with the
@@ -334,6 +348,7 @@ public:
         if (gpu_ok_ && manifold_ready()) {
             seed_bound_superposition();  // a fresh random draw each reset
         }
+        title_dirty_ = true;
         stage_active_view();
     }
 
@@ -350,6 +365,7 @@ public:
         sim_.measure(uniform(rng_), kBaseMeasureSigma);
         leave_relax();
         new_state();  // the electron was FOUND: nothing escaped
+        title_dirty_ = true;
         stage_active_view();
     }
 
@@ -369,8 +385,8 @@ public:
     void measure_n_shell_now() override { queue_partial_measure(PartialBasis::NShell); }
     void measure_l_now() override { queue_partial_measure(PartialBasis::LTotal); }
     void measure_m_now() override { queue_partial_measure(PartialBasis::MZ); }
-    // Last partial outcome: sampled n, l, or signed m (-99 none yet, -1
-    // continuum).
+    // Last partial outcome: sampled n, l, or signed m
+    // (kPartialOutcomeNone = none yet, kPartialOutcomeContinuum = continuum).
     int last_partial_outcome() const override { return last_partial_outcome_; }
 
     void toggle_view_mode() override {
@@ -389,6 +405,7 @@ public:
             } else {
                 ensure_cpu_current();  // CPU meshing (no-GPU fallback)
                 if (stepping_ == BaseStepping::RelaxingExcited) {
+                    free_deflation_buffers();
                     stepping_ = BaseStepping::Relaxing;  // deflation is GPU-only
                 }
                 laser_pol_ = LaserPol::Off;  // the drive is GPU-only too
@@ -400,6 +417,7 @@ public:
                 write_display_texture();  // refresh the volume for Cloud
             }
         }
+        title_dirty_ = true;
         stage_active_view();
     }
 
@@ -449,6 +467,7 @@ public:
         if (!decay_on_ && stepping_ == BaseStepping::RealTime) {
             drop_relax_tables();
         }
+        title_dirty_ = true;
     }
 
     // Instantly excite an n = 3/4 state (cycles) for the decay-cascade demo.
@@ -541,6 +560,7 @@ public:
         } else {
             laser_pol_ = LaserPol::Off;
         }
+        title_dirty_ = true;
     }
 
     // Absolute wrappers over the toggles: arcs must not encode the boot
@@ -568,6 +588,7 @@ public:
         if (fields_.e_active() && !solving()) {
             leave_relax();  // let the field actually act
         }
+        title_dirty_ = true;
     }
     double efield_e0() const override { return fields_.e0; }
 
@@ -585,6 +606,7 @@ public:
         if (fields_.b_active() && !solving()) {
             leave_relax();
         }
+        title_dirty_ = true;
     }
 
     // Cycle a field's axis z->x->y. Both the E tilt and the diamagnetic term
@@ -594,11 +616,13 @@ public:
     void toggle_efield_axis() override {
         fields_.cycle_e_axis();
         upload_field_tables();
+        title_dirty_ = true;
     }
     int efield_axis() const override { return fields_.e_axis; }
     void toggle_bfield_axis() override {
         fields_.cycle_b_axis();
         upload_field_tables();
+        title_dirty_ = true;
     }
     int bfield_axis() const override { return fields_.b_axis; }
 
@@ -908,7 +932,12 @@ private:
             // Fell into the deficit: continuum / untracked.
             project_manifold_out(atom_);
             new_state();
-            last_partial_outcome_ = -1;
+            const ses_vk::Engine::NormPeak np = engine_.norm_and_peak();
+            if (np.ok && np.peak > 0.0) {
+                peak_ = np.peak;
+            }
+            write_display_texture();
+            last_partial_outcome_ = kPartialOutcomeContinuum;
             last_measure_ = "outside tracked manifold";
             return;
         }
@@ -1298,6 +1327,9 @@ private:
                                  "relax not started\n",
                          label);
             free_deflation_buffers();
+            if (!decay_on_ && stepping_ == BaseStepping::RealTime) {
+                drop_relax_tables();
+            }
             return;
         }
         sim_.set_psi(make_seed());
@@ -1306,6 +1338,7 @@ private:
         relax_plateau_ = 0;
         relax_prev_energy_ = 0.0;
         stepping_ = BaseStepping::RelaxingExcited;
+        title_dirty_ = true;
     }
 
     ses::Field3D make_axis_odd_seed(int axis) const {  // 0 = x, 1 = y, 2 = z
@@ -1567,7 +1600,7 @@ private:
 
     // Partial-measurement bookkeeping (n-shell / l / m buttons).
     PartialBasis pending_partial_ = PartialBasis::None;
-    int last_partial_outcome_ = -99;  // sampled n, l, or m; -1 = continuum
+    int last_partial_outcome_ = kPartialOutcomeNone;  // sampled n, l, or m
 
     // Effective potential (base + E tilt + diamagnetic) as uploaded; the
     // relax_potential() hook serves it while a field is active.

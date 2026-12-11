@@ -185,7 +185,9 @@ protected:
         initial_ = f;
         psi_ = std::move(f);
         rebuild_psi_display();
+        psi_dirty_ = false;
         display_changed_ = true;
+        title_dirty_ = true;
     }
     // Boundary absorber: psi *= mask each step.
     void set_mask(std::vector<double> mask) { mask_ = std::move(mask); }
@@ -202,6 +204,7 @@ protected:
     void replace_state(ses::Field1D f) {
         psi_ = std::move(f);
         rebuild_psi_display();
+        psi_dirty_ = false;
         display_changed_ = true;
         title_dirty_ = true;
     }

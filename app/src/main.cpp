@@ -386,6 +386,7 @@ public:
         refresh_status();
     }
     void reset_simulation() {
+        grab_pixels_ = 0.0;
         director_->reset_simulation();
         refresh_status();
     }
@@ -647,6 +648,15 @@ private:
                         static_cast<std::uint32_t>(std::max(e.window.data2, 0)));
                     presenter_.request_resize();
                     break;
+                case SDL_EVENT_WINDOW_FOCUS_LOST:
+                case SDL_EVENT_WINDOW_HIDDEN:
+                case SDL_EVENT_WINDOW_MINIMIZED:
+                    if (auto* qd = director_->qdot();
+                        qd != nullptr && qd->grabbing()) {
+                        qd->end_grab();
+                        grab_pixels_ = 0.0;
+                    }
+                    break;
                 case SDL_EVENT_KEY_DOWN:
                     if (!io.WantCaptureKeyboard && !e.key.repeat) {
                         handle_key(e.key.key);
@@ -672,13 +682,18 @@ private:
                     if (e.button.button == SDL_BUTTON_RIGHT) {
                         if (auto* qd = director_->qdot()) {
                             qd->end_grab();
+                            grab_pixels_ = 0.0;
                         }
                     }
                     break;
                 case SDL_EVENT_MOUSE_MOTION:
                     if (auto* qd = director_->qdot();
-                        qd != nullptr && qd->grabbing() &&
-                        (e.motion.state & SDL_BUTTON_RMASK) != 0) {
+                        qd != nullptr && qd->grabbing()) {
+                        if ((e.motion.state & SDL_BUTTON_RMASK) == 0) {
+                            qd->end_grab();
+                            grab_pixels_ = 0.0;
+                            break;
+                        }
                         grab_pixels_ -= e.motion.yrel;  // up = gather
                         qd->update_grab(
                             std::clamp(grab_pixels_ / 250.0, 0.0, 1.0));

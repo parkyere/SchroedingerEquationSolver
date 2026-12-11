@@ -2028,7 +2028,7 @@ void project_fault_deficit_leg(ShellT* shell, const char* name, bool ok_in,
                      name, before * 100.0, n, after * 100.0, ok ? 1 : 0,
                      ok ? "PASS" : "FAIL");
         shell->toggle_pause();
-        if (n != -1 && tries > 1) {
+        if (n != kPartialOutcomeContinuum && tries > 1) {
             project_fault_ionize(shell, name, [shell, name, ok_in, ok, tries] {
                 project_fault_deficit_leg(shell, name, ok_in && ok, tries - 1);
             });
