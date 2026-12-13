@@ -1,4 +1,4 @@
-// RED: set_psi()/propagator() -- the seams GPU/CPU sync needs: inject a GPU-evolved state, reuse phase tables.
+// set_psi() injects a GPU-evolved state; propagator() exposes the CPU step.
 
 
 #include <gtest/gtest.h>
@@ -17,27 +17,17 @@ import ses.field;
 import ses.wavepacket;
 import ses.potential;
 
+#define SES_TEST_UTIL_SIMULATION
 #include "test_util.h"
 
 namespace {
 
 using ses::Field3D;
-using ses::Grid1D;
-using ses::Grid3D;
 using ses::Vec3d;
 using ses::WavepacketSimulation;
 
 WavepacketSimulation::Config config() {
-    const Grid1D axis{-8.0, 8.0, 16};
-    const Grid3D g{axis, axis, axis};
-    return WavepacketSimulation::Config{
-        g,
-        ses::harmonic_potential(g, 1.0, Vec3d{}),
-        Vec3d{1.0, 0.0, 0.0},
-        Vec3d{1.0, 1.0, 1.0},
-        Vec3d{},
-        0.02,
-    };
+    return ses_test::harmonic_sim_config(Vec3d{1.0, 0.0, 0.0}, Vec3d{});
 }
 
 TEST(SimulationState, SetPsiReplacesTheState) {
@@ -76,17 +66,8 @@ TEST(SimulationState, PropagatorExposesTheTables) {
     const WavepacketSimulation sim{cfg};
     const ses::SplitOperator3D reference{cfg.grid, cfg.potential, cfg.dt};
 
-    const auto& half = sim.propagator().half_potential_phase();
-    const auto& ref_half = reference.half_potential_phase();
-    ASSERT_EQ(half.size(), ref_half.size());
-    EXPECT_EQ(half[17].real(), ref_half[17].real());
-    EXPECT_EQ(half[17].imag(), ref_half[17].imag());
-
-    const auto& kin = sim.propagator().kinetic_phase();
-    const auto& ref_kin = reference.kinetic_phase();
-    ASSERT_EQ(kin.size(), ref_kin.size());
-    EXPECT_EQ(kin[123].real(), ref_kin[123].real());
-    EXPECT_EQ(kin[123].imag(), ref_kin[123].imag());
+    EXPECT_EQ(sim.propagator().half_potential_phase(), reference.half_potential_phase());
+    EXPECT_EQ(sim.propagator().kinetic_phase(), reference.kinetic_phase());
 }
 
 }  // namespace

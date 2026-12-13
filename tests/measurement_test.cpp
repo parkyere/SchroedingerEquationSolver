@@ -1,4 +1,4 @@
-// RED: soft position measurement -- Gaussian POVM, not Dirac-delta collapse.
+// Soft position measurement -- Gaussian POVM, not Dirac-delta collapse.
 // Post-state = psi * e^{-(r-c)^2/(4 s_m^2)}, renormalized.
 // Determinism: randomness stays out of core; sample_* invert a discrete CDF
 // from a uniform draw u in [0,1) (flat order).
@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -143,6 +144,52 @@ TEST(CollapseWavepacket, SharperMeasurementRespreadsFaster) {
     EXPECT_GT(sharp, broad * 1.5);  // decisively faster, not marginally
 }
 
+// The outcome density wraps, so the Kraus mask must too: measuring a packet
+// shifted onto the seam is the shifted measurement. Distances in the centered
+// reference never exceed L/2.
+TEST(CollapseWavepacket, IsCovariantUnderACyclicShiftAcrossTheSeam) {
+    const Grid1D axis{-5.0, 5.0, 16};
+    const Grid3D g{axis, axis, axis};
+    const Field3D packet = ses::gaussian_wavepacket(
+        g, Vec3d{1.0, -1.0, 0.5}, Vec3d{1.5, 1.5, 1.5}, Vec3d{0.3, 0.0, -0.2});
+    Field3D centered = packet;
+    ses::collapse_wavepacket(centered, Vec3d{}, 1.25);
+
+    const int half = axis.n / 2;
+    const int shifts[4][3] = {{half, 0, 0}, {0, half, 0}, {0, 0, half}, {half, half, half}};
+    for (const auto& s : shifts) {
+        const auto to = [&](int p, int a) { return (p + s[a]) % axis.n; };
+        Field3D seam{g};
+        ses::for_each_cell(g, [&](int i, int j, int k) {
+            seam(to(i, 0), to(j, 1), to(k, 2)) = packet(i, j, k);
+        });
+        ses::collapse_wavepacket(
+            seam,
+            Vec3d{axis.coord(to(half, 0)), axis.coord(to(half, 1)),
+                  axis.coord(to(half, 2))},
+            1.25);
+        double worst = 0.0;
+        ses::for_each_cell(g, [&](int i, int j, int k) {
+            worst = std::max(worst, std::abs(seam(to(i, 0), to(j, 1), to(k, 2)) -
+                                             centered(i, j, k)));
+        });
+        EXPECT_LT(worst, 1e-12) << "shift " << s[0] << ' ' << s[1] << ' ' << s[2];
+    }
+}
+
+// All the weight one cell across the seam from the outcome: the collapse must
+// keep it, not underflow the state to zero.
+TEST(CollapseWavepacket, OutcomeAcrossTheSeamKeepsTheState) {
+    const Grid1D axis{-80.0, 80.0, 256};
+    const Grid1D flat{-1.0, 1.0, 1};
+    const Grid3D g{axis, flat, flat};
+    Field3D psi{g};
+    psi(axis.n - 1, 0, 0) = std::complex<double>{1.0 / std::sqrt(g.cell_volume()), 0.0};
+    ses::collapse_wavepacket(
+        psi, Vec3d{axis.coord(0), flat.coord(0), flat.coord(0)}, 1.25);
+    EXPECT_NEAR(ses::norm_sq(psi), 1.0, 1e-12);
+}
+
 TEST(SignedMAmplitudes, PxSplitsEquallyAndKeptOutcomesReconstruct) {
     // L_z on real-harmonic (cos, sin); pure cos (p_x) splits a_+/a_- = 1/2.
     const std::complex<double> c_cos{1.0, 0.0};
@@ -164,6 +211,30 @@ TEST(SignedMAmplitudes, PxSplitsEquallyAndKeptOutcomesReconstruct) {
     EXPECT_NEAR(rc.imag(), c_cos.imag(), 1e-15);
     EXPECT_NEAR(rs.real(), c_sin.real(), 1e-15);
     EXPECT_NEAR(rs.imag(), c_sin.imag(), 1e-15);
+}
+
+// cos(m phi) + i sin(m phi) = e^{+i m phi}: all m = +|m|, none of -|m|.
+TEST(SignedMAmplitudes, TheCounterClockwiseWaveIsPlusM) {
+    const std::complex<double> i{0.0, 1.0};
+    const ses::SignedM ccw = ses::signed_m_amplitudes({1.0, 0.0}, i);
+    EXPECT_NEAR(std::norm(ccw.plus), 2.0, 1e-15);
+    EXPECT_EQ(std::abs(ccw.minus), 0.0);
+
+    const double inv = 1.0 / std::sqrt(2.0);
+    const ses::RealPair plus = ses::pair_from_signed_m({1.0, 0.0}, +1);
+    EXPECT_EQ(plus.c_cos, (std::complex<double>{inv, 0.0}));
+    EXPECT_EQ(plus.c_sin, (std::complex<double>{0.0, inv}));
+
+    // The kept +m pair over real (p_x, p_y) orbitals carries <L_z> = +1.
+    const Grid1D axis{-8.0, 8.0, 32};
+    const Field3D s = ses::gaussian_wavepacket(
+        Grid3D{axis, axis, axis}, Vec3d{}, Vec3d{0.9, 0.9, 0.9}, Vec3d{});
+    Field3D ring = s;
+    ses::for_each_cell(s.grid(), [&](int ix, int iy, int iz) {
+        ring(ix, iy, iz) *=
+            plus.c_cos * axis.coord(ix) + plus.c_sin * axis.coord(iy);
+    });
+    EXPECT_NEAR(ses::mean_lz(ring), 1.0, 1e-9);
 }
 
 TEST(SignedMAmplitudes, GenericPairRoundTripsAndConservesProbability) {

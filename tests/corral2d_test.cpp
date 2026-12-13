@@ -1,6 +1,5 @@
-// RED: IBM-corral pieces the scene simplified away; the corral director copies
-// these (its CONTRACT comments point back here). Provenance: m* = 0.38 Cu(111)
-// surface state; black-dot fence ~50% absorbers (Crommie).
+// Corral physics the director shares: m* = 0.38 (Cu(111) surface state), open
+// boundary, black-dot fence ~50% absorbers (Crommie).
 
 #include <gtest/gtest.h>
 

@@ -1,9 +1,12 @@
-// 3D softened-hydrogen ground state; analytic oracles, no literature fits.
+// 3D softened-hydrogen ground state; variational bounds + the 1D radial solver.
 
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
+#include <complex>
+#include <cstddef>
 #include <cstdio>
 #include <vector>
 import ses.imaginary_time;
@@ -14,18 +17,16 @@ import ses.field;
 import ses.wavepacket;
 import ses.potential;
 
+#define SES_TEST_UTIL_HARMONIC
+#include "test_util.h"
+
 namespace {
 
 using ses::Field3D;
-using ses::Grid1D;
 using ses::Grid3D;
 using ses::Vec3d;
 
-Grid3D cube(double lo, double hi, int n) {
-    return Grid3D{Grid1D{lo, hi, n}, Grid1D{lo, hi, n}, Grid1D{lo, hi, n}};
-}
-
-const Grid3D kGrid = cube(-12.0, 12.0, 32);
+const Grid3D kGrid = ses_test::cube(-12.0, 12.0, 32);
 
 struct Relaxed {
     Field3D psi;
@@ -52,6 +53,7 @@ TEST(Hydrogen3, GroundStateEnergyWithinVariationalWindow) {
     const double e0 = hydrogen_a1().energy;
     EXPECT_GT(e0, -0.5);  // above the exact bare -1/r ground state
     EXPECT_LT(e0, -0.1);
+    EXPECT_NEAR(e0, -0.2749, 3e-3);  // radial_test: the 1D solver's 1s at a = 1
 }
 
 // The seed alone already sits inside that window and is spherical and

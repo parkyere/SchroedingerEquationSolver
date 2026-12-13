@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <numbers>
@@ -58,7 +59,19 @@ int count_interior_sign_changes(const std::vector<double>& u) {
     return changes;
 }
 
-constexpr double kAuPerSecond = 1.0 / 2.4188843265857e-17;  // au of time in 1 s
+const ses::LevelInfo& find_level(const std::vector<ses::LevelInfo>& table, int n,
+                                 int l) {
+    const auto at = std::ranges::find_if(
+        table, [&](const ses::LevelInfo& e) { return e.n == n && e.l == l; });
+    if (at != table.end()) {
+        return *at;
+    }
+    static const ses::LevelInfo missing{};
+    ADD_FAILURE() << "missing level n=" << n << " l=" << l;
+    return missing;
+}
+
+constexpr double kAuPerSecond = 1.0 / ses::kAuToSec;
 
 TEST(SturmCount, MatchesTheExactDiscreteBoxSpectrum) {
     const RadialGrid g{1.0, 499};
@@ -74,15 +87,21 @@ TEST(SturmCount, MatchesTheExactDiscreteBoxSpectrum) {
     EXPECT_EQ(ses::sturm_count_below(h, exact(g.n) + 1.0), g.n);
 }
 
-// PIN: shared ratio-form convention (ses.radial + ses.bloch band solver).
-// lambda == diag[0] zeroes the first pivot exactly; the -1e-300 nudge comes
-// AFTER the update, so the graze counts below. Oracle: eig([[1,.5],[.5,2]])
-// = (3 +- sqrt(2))/2, one eigenvalue (0.793) below 1.0.
+// Ratio-form convention shared with the ses.bloch band solver: an exactly zero
+// pivot counts below.
 TEST(SturmCount, ExactZeroPivotCountsBelow) {
+    // Zero FIRST pivot: the second takes the other sign, 1 either way (eigenvalues
+    // (3 +- sqrt(2))/2).
     const std::vector<double> diag{1.0, 2.0};
     EXPECT_EQ(ses::sturm_count_below(diag, 0.5, 1.0), 1);
     const std::vector<double> off{0.5};
     EXPECT_EQ(ses::sturm_count_below(diag, off, 1.0), 1);
+    // lambda ON an eigenvalue zeroes the LAST pivot: only the convention counts it.
+    const std::vector<double> one{1.0};
+    EXPECT_EQ(ses::sturm_count_below(one, 0.0, 1.0), 1);
+    EXPECT_EQ(ses::sturm_count_below(one, std::vector<double>{}, 1.0), 1);
+    const std::vector<double> twin{1.0, 1.0};  // off = 1: eigenvalues 0, 2
+    EXPECT_EQ(ses::sturm_count_below(twin, 1.0, 0.0), 1);
 }
 
 TEST(RadialEigenstate, BoxEigenvaluesExactAndNodesCounted) {
@@ -162,27 +181,16 @@ TEST(BoundLevelTable, HydrogenLifetimesMatchTheMeasuredValues) {
         ses::bound_level_table(g, coulomb_potential_r(g), 3);
     ASSERT_EQ(table.size(), 6u);  // 1s 2s 2p 3s 3p 3d
 
-    auto level = [&](int n, int l) -> const ses::LevelInfo& {
-        for (const ses::LevelInfo& e : table) {
-            if (e.n == n && e.l == l) {
-                return e;
-            }
-        }
-        static const ses::LevelInfo missing{};
-        ADD_FAILURE() << "missing level n=" << n << " l=" << l;
-        return missing;
-    };
-
-    EXPECT_EQ(level(1, 0).lifetime, 0.0);  // stable (0 = no open E1 channel)
-    EXPECT_EQ(level(2, 0).lifetime, 0.0);  // 2s: E1-stable (two-photon in QED)
+    EXPECT_EQ(find_level(table, 1, 0).lifetime, 0.0);  // stable (0 = no open E1 channel)
+    EXPECT_EQ(find_level(table, 2, 0).lifetime, 0.0);  // 2s: E1-stable (two-photon in QED)
     // Measured hydrogen lifetimes (au).
-    EXPECT_NEAR(level(2, 1).lifetime, 1.60e-9 * kAuPerSecond,
+    EXPECT_NEAR(find_level(table, 2, 1).lifetime, 1.60e-9 * kAuPerSecond,
                 0.03 * 1.60e-9 * kAuPerSecond);
-    EXPECT_NEAR(level(3, 0).lifetime, 158.0e-9 * kAuPerSecond,
+    EXPECT_NEAR(find_level(table, 3, 0).lifetime, 158.0e-9 * kAuPerSecond,
                 0.05 * 158.0e-9 * kAuPerSecond);
-    EXPECT_NEAR(level(3, 1).lifetime, 5.4e-9 * kAuPerSecond,
+    EXPECT_NEAR(find_level(table, 3, 1).lifetime, 5.4e-9 * kAuPerSecond,
                 0.05 * 5.4e-9 * kAuPerSecond);
-    EXPECT_NEAR(level(3, 2).lifetime, 15.6e-9 * kAuPerSecond,
+    EXPECT_NEAR(find_level(table, 3, 2).lifetime, 15.6e-9 * kAuPerSecond,
                 0.05 * 15.6e-9 * kAuPerSecond);
 }
 
@@ -198,17 +206,9 @@ TEST(BoundLevelTable, CountsAllFiftyFiveLevelsUpToNTen) {
             EXPECT_GT(e.lifetime, 0.0);
         }
     }
-    auto lifetime = [&](int n, int l) {
-        for (const ses::LevelInfo& e : table) {
-            if (e.n == n && e.l == l) {
-                return e.lifetime;
-            }
-        }
-        ADD_FAILURE() << "missing level n=" << n << " l=" << l;
-        return -1.0;
-    };
     // circular (l=n-1) lifetimes grow steeply: tau(10,9) >> tau(3,2).
-    EXPECT_GT(lifetime(10, 9), 100.0 * lifetime(3, 2));
+    EXPECT_GT(find_level(table, 10, 9).lifetime,
+              100.0 * find_level(table, 3, 2).lifetime);
     // n=10 Rydberg: -1/(2*100) = -0.005.
     for (const ses::LevelInfo& e : table) {
         if (e.n == 10) {
@@ -221,20 +221,12 @@ TEST(BoundLevelTable, SoftCoreAtomMatchesThe3DSolver) {
     const RadialGrid g{200.0, 9999};
     const std::vector<ses::LevelInfo> table =
         ses::bound_level_table(g, soft_coulomb_potential_r(g, 1.0), 2);
-    auto level = [&](int n, int l) {
-        for (const ses::LevelInfo& e : table) {
-            if (e.n == n && e.l == l) {
-                return e;
-            }
-        }
-        return ses::LevelInfo{};
-    };
     // Reference: 3D ITP energies from the 128^3 GPU solver.
-    EXPECT_NEAR(level(1, 0).energy, -0.2749, 2e-3);
-    EXPECT_NEAR(level(2, 1).energy, -0.1129, 2e-3);
-    EXPECT_NEAR(level(2, 0).energy, -0.0927, 2e-3);
+    EXPECT_NEAR(find_level(table, 1, 0).energy, -0.2749, 2e-3);
+    EXPECT_NEAR(find_level(table, 2, 1).energy, -0.1129, 2e-3);
+    EXPECT_NEAR(find_level(table, 2, 0).energy, -0.0927, 2e-3);
     // 3D pipeline oracle: tau(2p_z) = 1.93e8 au (independent discretization, same physics).
-    EXPECT_NEAR(level(2, 1).lifetime, 1.93e8, 0.05 * 1.93e8);
+    EXPECT_NEAR(find_level(table, 2, 1).lifetime, 1.93e8, 0.05 * 1.93e8);
 }
 
 }  // namespace

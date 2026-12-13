@@ -1,4 +1,4 @@
-// RED: semiclassical emission (Ehrenfest + Larmor).
+// Semiclassical emission (Ehrenfest + Larmor).
 // Ehrenfest: dipole accel a = <grad V> = -<r_ddot>, fed to larmor_power.
 // Larmor P = (2/3) alpha^3 |a|^2 with alpha^3 = 1/c^3 (a.u.).
 // Coherent superposition emission, =0 for an eigenstate (static density);
@@ -6,11 +6,13 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstddef>
 #include <random>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 import ses.observables;
 import ses.grid;
@@ -21,20 +23,17 @@ import ses.wavepacket;
 import ses.potential;
 import ses.emission;
 
+#define SES_TEST_UTIL_HARMONIC
+#include "test_util.h"
 
 namespace {
 
-using ses::Grid1D;
 using ses::Grid3D;
 using ses::Vec3d;
-
-Grid3D cube(double half, int n) {
-    const Grid1D a{-half, half, n};
-    return Grid3D{a, a, a};
-}
+using ses_test::cube;
 
 TEST(MeanPotentialGradient, HarmonicGivesOmegaSquaredMeanPosition) {
-    const Grid3D g = cube(12.0, 64);
+    const Grid3D g = cube(-12.0, 12.0, 64);
     const double w = 1.3;
     const std::vector<double> v = ses::harmonic_potential(g, w, Vec3d{});
     const ses::Field3D psi = ses::gaussian_wavepacket(
@@ -47,7 +46,7 @@ TEST(MeanPotentialGradient, HarmonicGivesOmegaSquaredMeanPosition) {
 }
 
 TEST(MeanPotentialGradient, FreeParticleIsZero) {
-    const Grid3D g = cube(10.0, 32);
+    const Grid3D g = cube(-10.0, 10.0, 32);
     const std::vector<double> v(static_cast<std::size_t>(g.size()), 0.0);
     const ses::Field3D psi = ses::gaussian_wavepacket(
         g, Vec3d{1.0, 0.0, 0.0}, Vec3d{1.5, 1.5, 1.5}, Vec3d{0.0, 0.4, 0.0});
@@ -58,8 +57,8 @@ TEST(MeanPotentialGradient, FreeParticleIsZero) {
 }
 
 TEST(MeanPotentialGradient, SymmetricCloudInCentralPotentialIsZero) {
-    const Grid3D g = cube(12.0, 48);
-    const std::vector<double> v = ses::soft_coulomb_potential(g, 1.0, 1.0, Vec3d{});
+    const Grid3D g = cube(-12.0, 12.0, 48);
+    const std::vector<double> v = ses::regularized_coulomb_potential(g, 1.0, Vec3d{});
     const ses::Field3D psi =
         ses::gaussian_wavepacket(g, Vec3d{}, Vec3d{2.0, 2.0, 2.0}, Vec3d{});
     const Vec3d grad = ses::mean_potential_gradient(psi, v, g);
@@ -272,16 +271,35 @@ TEST(GroupByGap, ToleranceControlsDegenerateShellMerging) {
     EXPECT_EQ(ses::group_by_gap(items, 1e-3).size(), 2u);
 }
 
-// Interval unraveling: per arrival draws (u_arrival, u_group, then the
-// sampler's draws); the equatorial-candidate scripts below are accepted on
-// the first rejection try (f == bound there for a pure-axis dipole set).
-
 // Scripted draws; .at() turns an implementation over-draw into a clear
 // failure instead of out-of-bounds UB.
 auto make_script(std::vector<double> us) {
     return [us = std::move(us), k = std::size_t{0}]() mutable {
         return us.at(k++);
     };
+}
+
+// The draws of one arrival at t1 under total rate R, in stream order. The
+// candidate n = +y (cos theta = 0, phi = pi/2) is transverse to the x and z
+// dipoles below: f == bound, so the first try is accepted. Linear light:
+// w_+ = w_- = f/2.
+constexpr double kEquatorDraw = 0.5;
+constexpr double kPhiDraw = 0.25;
+constexpr double kAcceptDraw = 0.5;
+constexpr double kPlusDraw = 0.3;
+constexpr double kMinusDraw = 0.7;
+
+std::vector<double> arrival(double rate, double t1, double u_group,
+                            double u_helicity = kPlusDraw) {
+    return {std::exp(-rate * t1), u_group,     kEquatorDraw,
+            kPhiDraw,             kAcceptDraw, u_helicity};
+}
+
+void expect_scripted_photon(const ses::PhotonRecord& rec, int helicity) {
+    EXPECT_NEAR(rec.n.x, 0.0, 1e-12);
+    EXPECT_NEAR(rec.n.y, 1.0, 1e-12);
+    EXPECT_NEAR(rec.n.z, 0.0, 1e-12);
+    EXPECT_EQ(rec.helicity, helicity);
 }
 
 TEST(CollectiveDecayInterval, NoJumpLeavesAmplitudesUntouched) {
@@ -301,13 +319,13 @@ TEST(CollectiveDecayInterval, SingleGroupArrivalCollapsesAndRecords) {
     const std::vector<ses::FreqGroup> groups{
         {{{1, 0, 0.0, 0.0, 1.0}}, 0.25, 2.0}};
     std::vector<std::complex<double>> c{{0.0, 0.0}, {1.0, 0.0}};
-    // R = k*|D|^2 = 2; arrival u = e^{-2*0.5} -> t1 = 0.5 < dt 1.
-    // Draws: u_arr, u_group, then sampler (ct=0.5 -> equator, phi, accept, hel).
-    auto u01 = make_script({std::exp(-1.0), 0.5, 0.5, 0.25, 0.5, 0.3});
+    // R = k*|D|^2 = 2; t1 = 0.5 < dt 1.
+    auto u01 = make_script(arrival(2.0, 0.5, 0.5));
     const ses::IntervalResult r =
         ses::collective_decay_interval(groups, c, 1.0, u01);
     ASSERT_EQ(r.jumps.size(), 1u);
     EXPECT_DOUBLE_EQ(r.jumps[0].gap_e, 0.25);
+    expect_scripted_photon(r.jumps[0].rec, +1);
     EXPECT_EQ(r.jumps[0].dominant_to, 0);
     ASSERT_EQ(r.c.size(), 2u);
     EXPECT_NEAR(std::abs(r.c[0]), 1.0, 1e-12);
@@ -327,12 +345,12 @@ TEST(CollectiveDecayInterval, GroupPickRoundingFallsBackToAPositiveRateGroup) {
     std::vector<std::complex<double>> c{
         {0.0, 0.0}, {0.0, 0.0}, {1.0, 0.0}, {0.0, 0.0}};
     const double u_group = std::nextafter(1.0, 0.0);
-    // t1 = 0.5 at R = 0.4; then B's x-dipole sampler draws (n = y, accepted).
-    auto u01 = make_script({std::exp(-0.4 * 0.5), u_group, 0.5, 0.25, 0.5, 0.3});
+    auto u01 = make_script(arrival(0.4, 0.5, u_group));
     const ses::IntervalResult r =
         ses::collective_decay_interval(groups, c, 1.0, u01);
     ASSERT_EQ(r.jumps.size(), 1u);
     EXPECT_DOUBLE_EQ(r.jumps[0].gap_e, 0.7);  // B, the last positive-rate group
+    expect_scripted_photon(r.jumps[0].rec, +1);
     ASSERT_EQ(r.c.size(), 4u);
     EXPECT_NEAR(std::abs(r.c[0]), 1.0, 1e-12);
 }
@@ -345,13 +363,13 @@ TEST(CollectiveDecayInterval, GroupPickProjectsTheEnergy) {
         {{{2, 0, 2.0, 0.0, 0.0}}, 0.7, 1.0}};  // R_B = 4
     std::vector<std::complex<double>> c{
         {0.0, 0.0}, {0.0, 0.0}, {1.0, 0.0}};
-    // u_group = 0.9 > R_A/R = 0.2 -> group B. Candidate n = y (ct 0.5,
-    // phi 0.25): transverse to B's x-dipole -> accepted first try.
-    auto u01 = make_script({std::exp(-5.0 * 0.5), 0.9, 0.5, 0.25, 0.5, 0.3});
+    // u_group = 0.9 > R_A/R = 0.2 -> group B.
+    auto u01 = make_script(arrival(5.0, 0.5, 0.9));
     const ses::IntervalResult r =
         ses::collective_decay_interval(groups, c, 1.0, u01);
     ASSERT_EQ(r.jumps.size(), 1u);
     EXPECT_DOUBLE_EQ(r.jumps[0].gap_e, 0.7);
+    expect_scripted_photon(r.jumps[0].rec, +1);
     EXPECT_NEAR(std::abs(r.c[0]), 1.0, 1e-12);  // energy projected onto B
     EXPECT_NEAR(std::abs(r.c[1]), 0.0, 1e-12);
     EXPECT_NEAR(std::abs(r.c[2]), 0.0, 1e-12);
@@ -365,7 +383,7 @@ TEST(CollectiveDecayInterval, DegenerateShellsTransferCoherently) {
         {{{2, 0, 0.0, 0.0, 1.0}, {3, 1, 0.0, 0.0, 1.0}}, 0.056, 1.0}};
     std::vector<std::complex<double>> c{
         {0.0, 0.0}, {0.0, 0.0}, {0.6, 0.0}, {0.0, 0.8}};
-    auto u01 = make_script({std::exp(-0.5), 0.5, 0.5, 0.25, 0.5, 0.3});
+    auto u01 = make_script(arrival(1.0, 0.5, 0.5));
     const ses::IntervalResult r =
         ses::collective_decay_interval(groups, c, 1.0, u01);
     ASSERT_EQ(r.jumps.size(), 1u);
@@ -383,11 +401,15 @@ TEST(CollectiveDecayInterval, ChainsWithinTheInterval) {
         {{{1, 0, 0.0, 0.0, 1.0}, {2, 1, 0.0, 0.0, 1.0}}, 0.25, 1.0}};
     std::vector<std::complex<double>> c{
         {0.0, 0.0}, {0.0, 0.0}, {1.0, 0.0}};
-    auto u01 = make_script({std::exp(-0.2), 0.5, 0.5, 0.25, 0.5, 0.3,
-                            std::exp(-0.2), 0.5, 0.5, 0.25, 0.5, 0.3});
+    std::vector<double> script = arrival(1.0, 0.2, 0.5);
+    const std::vector<double> second = arrival(1.0, 0.2, 0.5, kMinusDraw);
+    script.insert(script.end(), second.begin(), second.end());
+    auto u01 = make_script(std::move(script));
     const ses::IntervalResult r =
         ses::collective_decay_interval(groups, c, 1.0, u01);
     ASSERT_EQ(r.jumps.size(), 2u);
+    expect_scripted_photon(r.jumps[0].rec, +1);
+    expect_scripted_photon(r.jumps[1].rec, -1);
     EXPECT_NEAR(std::abs(r.c[0]), 1.0, 1e-12);
 }
 
@@ -400,10 +422,8 @@ TEST(ConditionedAmplitudes, AllZeroDipolesStayZero) {
     EXPECT_NEAR(std::abs(c[1]), 0.0, 1e-15);
 }
 
-// The PhotonSampling tests are the deliberate exception to the repo's no-RNG
-// rule (fft_test.cpp): fixed seeds keep runs repeatable, and the
-// implementation-defined uniform_real_distribution output is absorbed by the
-// 0.02-0.03 statistical gates.
+// Fixed seed; the statistical gates absorb the implementation-defined
+// uniform_real_distribution output.
 TEST(PhotonSampling, PiDipoleGivesSinSquaredPatternAndBalancedHelicity) {
     const std::vector<DipoleMatrixElement> dip{dip_pi()};
     std::mt19937 rng(20260823u);

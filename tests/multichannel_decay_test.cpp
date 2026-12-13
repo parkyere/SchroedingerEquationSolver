@@ -1,4 +1,4 @@
-// RED: multi-channel MCWF quantum jumps.
+// Multi-channel MCWF quantum jumps.
 // p = 1 - exp(-sum_m gamma_m P_m dt), P_m = |<from_m|psi>|^2; jump op |to><from|.
 // RNG out of core: callers inject u1 (jump?), u2 (which?) for stratified stats.
 
@@ -22,6 +22,7 @@ namespace {
 using ses::Field3D;
 using ses::Grid3D;
 using ses_test::cube;
+using ses_test::HoState;
 
 // Parity-orthonormal manifold: even ground, x-odd/y-odd excited overlap to ~0.
 struct Manifold {
@@ -31,16 +32,9 @@ struct Manifold {
 };
 
 Manifold make_manifold(const Grid3D& g) {
-    return {ses_test::harmonic_state(g, 1.0, -1),
-            ses_test::harmonic_state(g, 1.0, 0),
-            ses_test::harmonic_state(g, 1.0, 1)};
-}
-
-void expect_bitwise_equal(const Field3D& a, const Field3D& b) {
-    for (std::size_t i = 0; i < a.data().size(); ++i) {
-        EXPECT_EQ(a.data()[i].real(), b.data()[i].real());
-        EXPECT_EQ(a.data()[i].imag(), b.data()[i].imag());
-    }
+    return {ses_test::harmonic_state(g, 1.0, HoState::Ground),
+            ses_test::harmonic_state(g, 1.0, HoState::X),
+            ses_test::harmonic_state(g, 1.0, HoState::Y)};
 }
 
 // P_x = 0.36, P_y = 0.64.
@@ -72,7 +66,7 @@ TEST(MultiQuantumJump, NoJumpIsBitwiseNoOpAndReportsClosedFormP) {
     const ses::MultiJumpResult r = ses::multi_quantum_jump(psi, channels, dt, 0.999, 0.5);
     EXPECT_EQ(r.channel, -1);
     EXPECT_NEAR(r.p_total, expected_p, 1e-12);
-    expect_bitwise_equal(psi, before);
+    EXPECT_EQ(psi.data(), before.data());
 }
 
 TEST(MultiQuantumJump, SingleChannelMatchesQuantumJump) {
@@ -103,7 +97,7 @@ TEST(MultiQuantumJump, JumpCollapsesOntoTheSelectedDestination) {
         const ses::MultiJumpResult r =
             ses::multi_quantum_jump(psi, channels, 5.0, 0.0, 0.0);
         EXPECT_EQ(r.channel, 0);
-        expect_bitwise_equal(psi, m.ground);
+        EXPECT_EQ(psi.data(), m.ground.data());
     }
     {
         Field3D psi = make_superposition(m);
@@ -114,7 +108,7 @@ TEST(MultiQuantumJump, JumpCollapsesOntoTheSelectedDestination) {
         const ses::MultiJumpResult r =
             ses::multi_quantum_jump(psi, channels, 5.0, 0.0, 0.999999);
         EXPECT_EQ(r.channel, 1);
-        expect_bitwise_equal(psi, m.ex);
+        EXPECT_EQ(psi.data(), m.ex.data());
     }
 }
 
@@ -189,10 +183,10 @@ TEST(MultiQuantumJump, ForbiddenChannelIsNeverSelected) {
         {{&m.ex, &m.ground, 0.0}, {&m.ey, &m.ground, 1.0}},
         50.0, 0.0, 0.0);
     EXPECT_EQ(r.channel, 1);
-    expect_bitwise_equal(psi, m.ground);
+    EXPECT_EQ(psi.data(), m.ground.data());
 }
 
-// RED: pick_decay_channel -- pure selection arithmetic factored out so the GPU
+// pick_decay_channel -- pure selection arithmetic factored out so the GPU
 // shell reuses it on reduced populations (Humble Object); rates precomputed.
 
 TEST(PickDecayChannel, NoJumpReportsClosedFormP) {
@@ -231,7 +225,7 @@ TEST(MultiQuantumJump, AllForbiddenNeverJumps) {
         50.0, 0.0, 0.5);  // u1 = 0 would jump if any rate were nonzero
     EXPECT_EQ(r.channel, -1);
     EXPECT_EQ(r.p_total, 0.0);
-    expect_bitwise_equal(psi, before);
+    EXPECT_EQ(psi.data(), before.data());
 }
 
 }  // namespace

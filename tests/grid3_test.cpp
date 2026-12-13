@@ -27,6 +27,9 @@ TEST(Grid3D, FlatIndexIsXFastest) {
 TEST(Grid3D, CellVolumeIsProductOfSpacings) {
     // h = (0.5, 0.5, 0.5) -> exact 0.125.
     EXPECT_EQ(kGrid.cell_volume(), 0.125);
+    // h = (0.5, 0.25, 0.125): each axis contributes its own spacing.
+    const Grid3D uneven{Grid1D{0.0, 8.0, 16}, Grid1D{0.0, 2.0, 8}, Grid1D{0.0, 0.5, 4}};
+    EXPECT_EQ(uneven.cell_volume(), 0.015625);
 }
 
 TEST(Grid3D, AxisCoordsComeFromAxisGrids) {

@@ -1,4 +1,4 @@
-// RED: the ray-march shader (Slang) mirrors this math; it can't be unit-tested,
+// The ray-march shader (Slang) mirrors this math; it can't be unit-tested,
 // so every formula it uses is verified here first.
 //   - ray_box returns the raw [t_near, t_far]; t_near < 0 inside, caller clamps.
 //   - phase_lut bakes the TESTED colormap so the GPU samples it, not a re-derived formula.
@@ -108,6 +108,15 @@ TEST(SampleAlpha, ZeroDensityIsTransparent) {
 TEST(SampleAlpha, BeerLambertKnownValue) {
     // 1 - exp(-ln 2) = 1/2.
     EXPECT_NEAR(ses::sample_alpha(1.0, std::numbers::ln2, 1.0), 0.5, 1e-12);
+}
+
+TEST(SampleAlpha, ExponentIsDensityTimesAbsorbanceTimesStep) {
+    EXPECT_NEAR(ses::sample_alpha(0.5, 2.0 * std::numbers::ln2, 0.25),
+                1.0 - std::pow(2.0, -0.25), 1e-12);
+    // Two half steps absorb what one whole step does.
+    const double half = ses::sample_alpha(0.7, 3.0, 0.15);
+    EXPECT_NEAR(1.0 - (1.0 - half) * (1.0 - half), ses::sample_alpha(0.7, 3.0, 0.3),
+                1e-12);
 }
 
 TEST(SampleAlpha, MonotoneInDensity) {

@@ -1,5 +1,5 @@
-// RED: linear-combination spectra. Fock-Darwin gauge: chiral line
-// energies w_-+ = Omega -+ B/2, pinned by the <H> reconstruction.
+// Linear-combination spectra. Fock-Darwin quanta: Right (L_z = +1) Omega + B/2,
+// Left Omega - B/2; the assignment is pinned by tests/ho2d_test.cpp FockDarwinSpectrum.
 
 #include <gtest/gtest.h>
 

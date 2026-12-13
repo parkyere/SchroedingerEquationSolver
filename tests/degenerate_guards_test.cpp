@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -17,6 +18,9 @@ import ses.marching_cubes;
 import ses.field;
 import ses.sampling;
 
+#define SES_TEST_UTIL_HARMONIC
+#include "test_util.h"
+
 namespace {
 
 using ses::Field1D;
@@ -24,13 +28,10 @@ using ses::Field3D;
 using ses::Grid1D;
 using ses::Grid3D;
 
-Grid3D cube(int n) {
-    const Grid1D a{-4.0, 4.0, n};
-    return Grid3D{a, a, a};
-}
+const Grid3D kCube8 = ses_test::cube(-4.0, 4.0, 8);
 
 TEST(DegenerateGuards, NormalizeZeroFieldStaysFinite) {
-    Field3D f{cube(8)};  // all zero
+    Field3D f{kCube8};  // all zero
     ses::normalize(f);
     for (const std::complex<double>& z : f.data()) {
         EXPECT_TRUE(std::isfinite(z.real()));
@@ -42,7 +43,7 @@ TEST(DegenerateGuards, NormalizeZeroFieldStaysFinite) {
 
 // every observable divides by total weight -> 0/0 on a zero field.
 TEST(DegenerateGuards, Observables3ZeroFieldFinite) {
-    const Grid3D g = cube(8);
+    const Grid3D& g = kCube8;
     const Field3D f{g};  // all zero
     const std::vector<double> v(static_cast<std::size_t>(g.size()), 0.0);
     const ses::Vec3d mp = ses::mean_position(f);
@@ -66,7 +67,7 @@ TEST(DegenerateGuards, Observables1ZeroFieldFinite) {
 
 // single cell: <x^2>-<x>^2 rounds tiny-negative; clamp must keep sigma real, >=0.
 TEST(DegenerateGuards, SigmaPositionSingleCellNonNegative) {
-    const Grid3D g = cube(8);
+    const Grid3D& g = kCube8;
     Field3D f{g};
     f(5, 2, 6) = std::complex<double>{1.0, 0.0};
     const ses::Vec3d sp = ses::sigma_position(f);
@@ -78,13 +79,13 @@ TEST(DegenerateGuards, SigmaPositionSingleCellNonNegative) {
 
 // *max_element(end()) is UB on empty; a non-positive peak has no isosurface.
 TEST(DegenerateGuards, MarchingCubesEmptyReturnsEmpty) {
-    const Grid3D g = cube(8);
+    const Grid3D& g = kCube8;
     const ses::Mesh m = ses::marching_cubes_at_fraction({}, g, 0.25);
     EXPECT_TRUE(m.vertices.empty());
 }
 
 TEST(DegenerateGuards, MarchingCubesZeroFieldReturnsEmpty) {
-    const Grid3D g = cube(8);
+    const Grid3D& g = kCube8;
     const std::vector<double> rho(static_cast<std::size_t>(g.size()), 0.0);
     const ses::Mesh m = ses::marching_cubes_at_fraction(rho, g, 0.25);
     EXPECT_TRUE(m.vertices.empty());

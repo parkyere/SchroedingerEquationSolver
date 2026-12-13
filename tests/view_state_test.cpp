@@ -1,9 +1,10 @@
-// Shell view state behind the F / [ ] hotkeys and their panel widgets: flow
-// tracer toggle + Beer-Lambert fog absorbance with a clamped range and a
-// multiplicative hotkey step. Pure value type; the shell (main.cpp) and the
-// ImGui panel are thin glue over it. Contract for core/src/view_state.ixx.
+// Contract for core/src/view_state.ixx.
 
 #include <gtest/gtest.h>
+
+#include <limits>
+#include <span>
+#include <vector>
 
 import ses.view_state;
 
@@ -66,8 +67,6 @@ TEST(ViewState, StepZeroIsANoOp) {
     EXPECT_DOUBLE_EQ(v.absorbance, 3.0);
 }
 
-// Streak advection step follows the pacing dial: x1 keeps the readable-crawl
-// baseline, xN moves the tracers N times as far per frame.
 TEST(FlowAdvectDt, BaselineCrawlAtRealTime) {
     EXPECT_DOUBLE_EQ(ses::flow_advect_dt(1), ses::kFlowCrawlDt);
 }
@@ -84,8 +83,6 @@ TEST(FlowAdvectDt, NonPositiveDialFallsBackToBaseline) {
     EXPECT_DOUBLE_EQ(ses::flow_advect_dt(-3), ses::kFlowCrawlDt);
 }
 
-// Accumulation gate: any on-screen motion -- animating flow streaks OR
-// in-flight overlay curves (photon streaks) -- must break the freeze.
 TEST(AccumulateFrame, FreezesOnlyWhenTrulyStatic) {
     EXPECT_TRUE(ses::accumulate_frame(true, false, 0));
     EXPECT_FALSE(ses::accumulate_frame(false, false, 0));
@@ -97,7 +94,46 @@ TEST(AccumulateFrame, InFlightOverlaysBreakTheFreeze) {
     EXPECT_FALSE(ses::accumulate_frame(true, false, 16));
 }
 
-// Dial range [0, 1]: 0 = no ball and no shell.
+// A curve that is merely PRESENT (benzene ring, 1D axes, dot rim) must not
+// block the average: only a change since the previous frame counts as motion.
+TEST(OverlayMotion, AStandingCurveLetsTheFrameAccumulate) {
+    const std::vector<float> ring{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+    const ses::OverlayCurveView curves[] = {{.xyz = ring, .tint = {0.5f, 0.5f, 0.6f, 0.9f}}};
+    ses::OverlayMotion motion;
+    EXPECT_FALSE(ses::accumulate_frame(true, false, motion.moved(curves)));  // first sight
+    EXPECT_TRUE(ses::accumulate_frame(true, false, motion.moved(curves)));
+    EXPECT_TRUE(ses::accumulate_frame(true, false, motion.moved(curves)));
+}
+
+TEST(OverlayMotion, AnyVisibleChangeCountsOnce) {
+    std::vector<float> xyz{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+    std::vector<float> rgba(8, 0.25f);
+    ses::OverlayCurveView c{.xyz = xyz, .rgba = rgba};
+    ses::OverlayMotion motion;
+    const auto moved = [&] { return motion.moved(std::span{&c, 1}); };
+    const auto once = [&](const char* what) {
+        EXPECT_TRUE(moved()) << what;
+        EXPECT_FALSE(moved()) << what;
+    };
+    once("first sight");
+    xyz[4] = 2.0f;  // in place: same pointer, same count
+    once("vertex");
+    rgba[7] = 0.5f;
+    once("vertex colour");
+    c.tint[3] = 0.5f;
+    once("tint");
+    c.fill = true;
+    once("fill");
+    c.xyz = std::span{xyz}.first(3);
+    once("count");
+    c.rgba = {};
+    once("colour array dropped");
+    xyz[0] = std::numeric_limits<float>::quiet_NaN();  // bytes, not ==
+    once("nan");
+    EXPECT_TRUE(motion.moved({}));  // a finished streak leaves the screen
+    EXPECT_FALSE(motion.moved({}));
+}
+
 TEST(MarkerOpacity, ClampsToTheVisibleRange) {
     EXPECT_DOUBLE_EQ(ses::clamp_marker_opacity(0.5), 0.5);
     EXPECT_DOUBLE_EQ(ses::clamp_marker_opacity(1.0), 1.0);
@@ -105,6 +141,7 @@ TEST(MarkerOpacity, ClampsToTheVisibleRange) {
     EXPECT_DOUBLE_EQ(ses::clamp_marker_opacity(0.0), ses::kMarkerOpacityMin);
     EXPECT_DOUBLE_EQ(ses::clamp_marker_opacity(-2.0), ses::kMarkerOpacityMin);
     EXPECT_DOUBLE_EQ(ses::kMarkerOpacityMin, 0.0);
+    EXPECT_DOUBLE_EQ(ses::kMarkerOpacityMax, 1.0);
     EXPECT_DOUBLE_EQ(ses::clamp_marker_opacity(0.01), 0.01);
 }
 

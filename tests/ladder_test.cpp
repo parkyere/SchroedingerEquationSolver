@@ -1,4 +1,4 @@
-// RED: 1D harmonic-oscillator ladder operators over Field1D (atomic units,
+// 1D harmonic-oscillator ladder operators over Field1D (atomic units,
 // m = hbar = 1):
 //     a    = sqrt(omega/2) x + 1/sqrt(2 omega) d/dx
 //     adag = sqrt(omega/2) x - 1/sqrt(2 omega) d/dx
@@ -12,6 +12,7 @@
 #include <cmath>
 #include <complex>
 #include <cstdio>
+#include <limits>
 #include <numbers>
 #include <vector>
 
@@ -20,6 +21,7 @@ import ses.grid;
 import ses.ladder;
 import ses.observables;
 import ses.potential;
+import ses.propagator;
 import ses.wavepacket;
 
 namespace {
@@ -57,7 +59,7 @@ int node_count(const ses::Field1D& f) {
     return nodes;
 }
 
-// RED: ho_eigenstate -- exact HO eigenstate via Hermite-Gauss recurrence in
+// ho_eigenstate -- exact HO eigenstate via Hermite-Gauss recurrence in
 // x-space (no derivative, no spectral round-off): the oracle the ladder chain
 // is measured against.
 TEST(HoEigenstate, IsNormalizedWithExactEnergyAndZeroVariance) {
@@ -112,7 +114,7 @@ TEST(HoEigenstate, IsOmegaGeneric) {
     }
 }
 
-// RED: ladder_rung_stable(psi, omega, n_from, rung) -- for a state KNOWN to be
+// ladder_rung_stable(psi, omega, n_from, rung) -- for a state KNOWN to be
 // |n_from> up to a global phase: raw operator supplies norm^2 + phase, state
 // rebuilt from the Hermite oracle so round-off resets each rung instead of
 // compounding. Ceiling = grid representability, not the raw-chain noise cap.
@@ -194,7 +196,7 @@ TEST(LadderRungStable, AMisclassifiedInputKeepsTheRawResult) {
     EXPECT_EQ(differing, 0);
 }
 
-// RED: ho_level_cap(grid, omega) -- largest level whose Hermite oracle is
+// ho_level_cap(grid, omega) -- largest level whose Hermite oracle is
 // still faithful (discrete energy within 0.1% of (n+1/2)w). Box-limited at
 // soft omega, Nyquist-limited at stiff omega, far above the raw cap.
 TEST(HoLevelCap, SitsFarAboveTheRawChainCapAndPeaksNearMatchedNyquist) {
@@ -216,11 +218,10 @@ TEST(HoLevelCap, SitsFarAboveTheRawChainCapAndPeaksNearMatchedNyquist) {
 }
 
 TEST(HoLevelCap, EveryLevelBelowTheCapIsActuallyClean) {
-    // oracle at cap/2 and at the cap is still energy-faithful.
     const double w = 0.25;
     const std::vector<double> v = ses::harmonic_potential(kGrid, w);
     const int cap = ses::ho_level_cap(kGrid, w);
-    for (int n : {cap / 2, cap}) {
+    for (int n = 0; n <= cap; ++n) {
         const ses::Field1D psi = ses::ho_eigenstate(kGrid, w, n);
         const double e_exact = (n + 0.5) * w;
         EXPECT_NEAR(ses::mean_energy(psi, v), e_exact, 1e-3 * e_exact)
@@ -228,7 +229,42 @@ TEST(HoLevelCap, EveryLevelBelowTheCapIsActuallyClean) {
     }
 }
 
-// RED: ladder_fock(psi, omega, rung, n_top) -> {norm2, residual} --
+// An odd level jumps by 2 psi_edge at the periodic seam, so Var(H) leaves an
+// absolute eigenstate gate well before the 1e-6 edge-density bound (n = 199 vs
+// 222 on the first grid). The bounded cap must name a level whose whole ladder
+// passes that gate.
+TEST(HoLevelCap, SeamVarianceBoundKeepsEveryRungAnEigenstateOfTheGrid) {
+    constexpr double kVarTol = 1e-8;
+    const struct {
+        ses::Grid1D g;
+        double w;
+    } cases[] = {{{-100.0, 100.0, 65536}, 0.05}, {kGrid, 0.5}};
+    for (const auto& c : cases) {
+        const std::vector<double> v = ses::harmonic_potential(c.g, c.w);
+        const auto variance = [&](int n) {
+            return ses::energy_variance(ses::ho_eigenstate(c.g, c.w, n), v);
+        };
+        const int loose = ses::ho_level_cap(c.g, c.w);
+        const int cap = ses::ho_level_cap(c.g, c.w, kVarTol);
+        std::fprintf(stderr, "ho_level_cap(w=%.2f): %d, seam-bounded %d\n", c.w,
+                     loose, cap);
+        EXPECT_GE(variance(loose - (loose % 2 == 0 ? 1 : 0)), kVarTol);
+        EXPECT_LT(variance(cap), kVarTol) << "w = " << c.w;
+        EXPECT_LT(variance(cap - 1), kVarTol) << "w = " << c.w;
+        // not over-tight: an odd level fails within two parity pairs
+        const int odd = cap + 1 + cap % 2;
+        EXPECT_GE(variance(odd + 2), kVarTol) << "w = " << c.w;
+    }
+}
+
+TEST(HoLevelCap, UnphysicalOmegaHoldsNoLevel) {
+    for (const double w : {std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::infinity(), 0.0, -1.0}) {
+        EXPECT_EQ(ses::ho_level_cap(kGrid, w), 0) << "omega = " << w;
+    }
+}
+
+// ladder_fock(psi, omega, rung, n_top) -> {norm2, residual} --
 // superposition rung: project onto the truncated Fock basis |0..n_top>, act on
 // coefficients (adag: c'_{n+1} = sqrt(n+1) c_n; a: c'_n = sqrt(n+1) c_{n+1}),
 // resynthesize from oracles. No spectral derivative, so it works at ANY grid
@@ -253,7 +289,7 @@ TEST(LadderFock, AgreesWithTheRawOperatorOnTheCoarseGrid) {
 }
 
 TEST(LadderFock, RaisesASuperpositionOnAFineGridWhereTheRawChainDies) {
-    // 4096/+-20: k_max ~ 640, raw-chain gain ~900 per rung (raw useless here).
+    // 4096/+-20: k_max = pi/h ~ 322, raw-chain gain ~455 per rung (raw useless here).
     const ses::Grid1D fine{-20.0, 20.0, 4096};
     ses::Field1D psi{fine};
     const ses::Field1D e2 = ses::ho_eigenstate(fine, kOmega, 2);
@@ -294,6 +330,28 @@ TEST(LadderFock, ReportsOutsideBandResidualAndRefusesNothingItself) {
     for (int i = 0; i < psi.size(); ++i) {
         EXPECT_EQ(psi[i], before[i]);
     }
+}
+
+TEST(LadderFock, CallerResidualBoundLeavesPsiUntouched) {
+    // sqrt(0.99)|0> + 0.1|10> in the band |0..5>: residual 0.01, under the
+    // default 1/2 but over a caller's 1e-6.
+    ses::Field1D mix = ses::ho_eigenstate(kGrid, kOmega, 0);
+    const ses::Field1D ten = ses::ho_eigenstate(kGrid, kOmega, 10);
+    for (int i = 0; i < mix.size(); ++i) {
+        mix[i] = std::sqrt(0.99) * mix[i] + 0.1 * ten[i];
+    }
+    ses::Field1D accepted = mix;
+    const ses::LadderBand loose =
+        ses::ladder_fock(accepted, kOmega, ses::Rung::Raise, 5);
+    EXPECT_NEAR(overlap_sq(accepted, ses::ho_eigenstate(kGrid, kOmega, 1)), 1.0,
+                1e-9);
+    ses::Field1D refused = mix;
+    const ses::LadderBand strict =
+        ses::ladder_fock(refused, kOmega, ses::Rung::Raise, 5, 1e-6, 1e-6);
+    EXPECT_EQ(refused.data(), mix.data());
+    EXPECT_NEAR(strict.residual, 0.01, 1e-9);
+    EXPECT_EQ(strict.residual, loose.residual);
+    EXPECT_EQ(strict.norm2, loose.norm2);
 }
 
 TEST(LadderFock, AnnihilatesThePureGroundOnLowering) {
@@ -384,35 +442,30 @@ TEST(Ladder, ChainIsOmegaGeneric) {
     }
 }
 
-// Independent measurement of the clean cap: raise from ground, stop at the
-// first level where the ladder state diverges from the oracle (spectral noise)
-// OR the oracle stops being grid-representable (energy off (n+1/2)w). Cap = min.
+// Oracle-free clean cap: climb from the closed-form ground and stop once the
+// raised state leaves the exact spectrum. Chain noise sits at the grid's energy
+// scale k_max^2/2 + w^2 x_max^2/2, so a defect of 1e-6 moves <H> by 1e-6 of it.
 int measure_clean_cap(double w, const ses::Grid1D& g) {
     const std::vector<double> v = ses::harmonic_potential(g, w);
-    ses::Field1D psi = ses::ho_eigenstate(g, w, 0);
-    int cap = 0;
-    for (int n = 1; n <= 60; ++n) {
+    const double k_max = std::numbers::pi / g.spacing();
+    const double e_grid =
+        0.5 * k_max * k_max + 0.5 * w * w * g.xmin * g.xmin;
+    ses::Field1D psi =
+        ses::gaussian_wavepacket(g, 0.0, 1.0 / std::sqrt(2.0 * w), 0.0);
+    int n = 0;
+    while (n < 60) {
         ses::ladder_raise(psi, w);
-        const ses::Field1D oracle = ses::ho_eigenstate(g, w, n);
-        const double e = ses::mean_energy(oracle, v);
-        const double e_exact = (n + 0.5) * w;
-        const bool oracle_representable =
-            std::abs(e - e_exact) < 1e-3 * e_exact;
-        if (!oracle_representable) {
-            break;  // grid band ceiling
-        }
-        const double defect = 1.0 - overlap_sq(psi, oracle);
-        if (defect > 1e-6) {  // ~0.1% amplitude corruption
+        const double defect =
+            std::abs(ses::mean_energy(psi, v) - (n + 1.5) * w) / e_grid;
+        if (defect > 1e-6) {
             break;
         }
-        cap = n;
+        ++n;
     }
-    return cap;
+    return n;
 }
 
 TEST(LadderCap, MatchesTheIndependentlyMeasuredCleanCap) {
-    // Cross-check ladder_cap against measure_clean_cap -- an INDEPENDENT
-    // reimplementation -- across the omega sweep.
     for (double w : {0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0}) {
         EXPECT_LE(std::abs(ses::ladder_cap(kGrid, w) - measure_clean_cap(w, kGrid)),
                   1)
@@ -446,14 +499,12 @@ TEST(LadderCap, ReproducesTheRecordedMeasuredCurve) {
     }
 }
 
-// RED: the deep-level seed-underflow wall. psi_0 ~ exp(-w x^2/2) underflows
+// The deep-level seed-underflow wall. psi_0 ~ exp(-w x^2/2) underflows
 // double past w x^2/2 > ~745, so the plain recurrence seeds EXACT ZEROS past
 // |x| ~ 38.6/sqrt(w), and a zero seed stays zero at every level -- high-n
 // states lose their outer lobes (n=1200, w=1: wall at x~38.6 vs turning points
-// +-49, ~44% of probability MISSING). Fix pinned below: a scaled per-point
-// (mantissa, power-of-two exponent) chain -- power-of-two scaling is exact, so
-// the plain output stays bitwise intact -- pushing the ceiling to box vs
-// Nyquist, nothing else.
+// +-49, ~44% of probability MISSING). The scaled per-point (mantissa,
+// power-of-two exponent) chain leaves only the box and Nyquist ceilings.
 constexpr double kDeepOmega = 1.0;
 // -60..60/4096: Nyquist allows n ~ 5700, box n_box = w x_max^2/2 ~ 1800, both
 // far above the seed wall (~710).
@@ -471,9 +522,8 @@ TEST(HoEigenstateDeep, SurvivesTheSeedUnderflowWall) {
 
 TEST(HoLevelCapDeep, ReachesTheBoxCeilingNotTheSeedFloor) {
     // Cap must land at the box ceiling n_box = w x_max^2/2 = 1800 -- not the
-    // seed wall (~710), not a fixed probe bound (400). Faithfulness fades over
-    // the Airy transition (~200 levels) around n_box, so a slight overhang is
-    // honest.
+    // seed wall (~710). Faithfulness fades over the Airy transition (~200
+    // levels) around n_box, so a slight overhang is honest.
     const int cap = ses::ho_level_cap(kDeepGrid, kDeepOmega);
     EXPECT_GE(cap, 1200);
     EXPECT_LT(cap, 2200);
@@ -499,8 +549,9 @@ TEST(HoLevelCapDeep, ReachesTheBoxCeilingNotTheSeedFloor) {
 
 TEST(LadderFockDeep, RaisesADeepPairBeyondTheSeedWall) {
     // (|1198>+|1200>)/sqrt(2) --adag--> (sqrt(1199)|1199>+sqrt(1201)|1201>);
-    // counting norm^2 = (1199+1201)/2 = 1200. Energy vs the EXACT spectrum --
-    // a basis and input broken the same way cannot fake it.
+    // counting norm^2 = (1199+1201)/2 = 1200. Each gate sits far inside one
+    // level spacing: the unraised input (<H> = 1199.5, norm^2 at n not n+1 =
+    // 1199) must fail.
     const ses::Field1D a = ses::ho_eigenstate(kDeepGrid, kDeepOmega, 1198);
     const ses::Field1D b = ses::ho_eigenstate(kDeepGrid, kDeepOmega, 1200);
     ses::Field1D psi{kDeepGrid};
@@ -510,13 +561,21 @@ TEST(LadderFockDeep, RaisesADeepPairBeyondTheSeedWall) {
     ses::normalize(psi);
     const ses::LadderBand band =
         ses::ladder_fock(psi, kDeepOmega, ses::Rung::Raise, 1210);
-    EXPECT_NEAR(band.norm2, 1200.0, 1e-3 * 1200.0);
+    EXPECT_NEAR(band.norm2, 1200.0, 1e-6);
     EXPECT_LT(band.residual, 1e-9);
     const std::vector<double> v =
         ses::harmonic_potential(kDeepGrid, kDeepOmega);
     const double e_exact =
         (1199.0 * 1199.5 + 1201.0 * 1201.5) / 2400.0 * kDeepOmega;
-    EXPECT_NEAR(ses::mean_energy(psi, v), e_exact, 1e-3 * e_exact);
+    EXPECT_NEAR(ses::mean_energy(psi, v), e_exact, 1e-9 * e_exact);
+    const ses::Field1D e1199 = ses::ho_eigenstate(kDeepGrid, kDeepOmega, 1199);
+    const ses::Field1D e1201 = ses::ho_eigenstate(kDeepGrid, kDeepOmega, 1201);
+    ses::Field1D want{kDeepGrid};
+    for (int i = 0; i < want.size(); ++i) {
+        want[i] = std::sqrt(1199.0 / 2400.0) * e1199[i] +
+                  std::sqrt(1201.0 / 2400.0) * e1201[i];
+    }
+    EXPECT_NEAR(overlap_sq(psi, want), 1.0, 1e-9);
 }
 
 TEST(LadderFock, WideBandStaysExactForALowState) {
@@ -579,13 +638,34 @@ TEST(LadderRungStable, MisclassifiedLowerFromZeroKeepsTheRawResult) {
     EXPECT_NEAR(overlap_sq(psi, raw), 1.0, 1e-12);
 }
 
+TEST(LadderRungStable, APropagatedGroundStillRefusesToLower) {
+    // Strang dt squeezes |0> by sinh^2 r <= ((w dt)^2 / 8)^2, so ||a psi||^2
+    // passes vanish_eps at w = 4, dt = 0.04 while psi is still |0>.
+    const double w = 4.0;
+    const ses::SplitOperator1D prop{kGrid, ses::harmonic_potential(kGrid, w),
+                                    0.04};
+    const ses::Field1D ground = ses::ho_eigenstate(kGrid, w, 0);
+    ses::Field1D psi = ground;
+    double peak = 0.0;
+    for (int step = 1; step <= 24; ++step) {
+        prop.step(psi);
+        ses::Field1D raw = psi;
+        peak = std::max(peak, ses::ladder_lower(raw, w));
+        ses::Field1D rung = psi;
+        EXPECT_LT(ses::ladder_rung_stable(rung, w, 0, ses::Rung::Lower), 1e-6)
+            << "step " << step;
+        EXPECT_GT(overlap_sq(rung, ground), 0.99) << "step " << step;
+        EXPECT_EQ(rung.data(), psi.data()) << "step " << step;
+    }
+    EXPECT_GT(peak, 1e-6) << "squeeze must exceed vanish_eps to test the guard";
+}
+
 TEST(Ladder, RaiseOnZeroFieldLeavesZeroWithoutNan) {
     ses::Field1D zero{kGrid};
     const double n2 = ses::ladder_raise(zero, kOmega);
     EXPECT_DOUBLE_EQ(n2, 0.0);
     for (int i = 0; i < zero.size(); ++i) {
-        ASSERT_FALSE(std::isnan(zero[i].real()));
-        ASSERT_FALSE(std::isnan(zero[i].imag()));
+        ASSERT_EQ(zero[i], std::complex<double>{});
     }
 }
 

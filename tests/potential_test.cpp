@@ -1,5 +1,5 @@
-// RED: potential builders (real-valued V on the grid).
-// Grid coords are integers -> oracle values exact in binary.
+// Potential and mask builders: pointwise values, band-limit oracles, egg-box
+// budgets.
 
 
 #include <gtest/gtest.h>
@@ -8,6 +8,7 @@
 #include <cmath>
 #include <complex>
 #include <cstdio>
+#include <limits>
 #include <numbers>
 #include <utility>
 #include <vector>
@@ -16,34 +17,52 @@ import ses.potential;
 import ses.field;
 import ses.imaginary_time;
 import ses.observables;
+import ses.propagator;
 import ses.wavepacket;
+
+#define SES_TEST_UTIL_HARMONIC
+#include "test_util.h"
 
 namespace {
 
 using ses::Grid1D;
+using ses_test::at;
 
-// coords 0..7 (h = 1).
+// Integer coords -> values exact in binary: 0..7 and -8..7.
 const Grid1D kGrid{0.0, 8.0, 8};
+const Grid1D kUnitAxis{-8.0, 8.0, 16};
+const ses::Grid3D kUnitCube{kUnitAxis, kUnitAxis, kUnitAxis};
+// Three different lengths and spacings.
+const ses::Grid3D kUnevenBox{kUnitAxis, Grid1D{-6.0, 6.0, 8}, Grid1D{-5.0, 5.0, 10}};
 
 TEST(AbsorbingMask, OneInInteriorTapersToZeroAtWalls) {
-    const ses::Grid1D ax{-8.0, 8.0, 16};  // h = 1: coords -8 .. 7
-    const ses::Grid3D g{ax, ax, ax};
+    const ses::Grid3D& g = kUnitCube;
     const std::vector<double> m = ses::absorbing_mask(g, 3.0);
     ASSERT_EQ(m.size(), static_cast<std::size_t>(g.size()));
     // coord (0,0,0): deep interior.
-    EXPECT_DOUBLE_EQ(m[static_cast<std::size_t>(g.flat(8, 8, 8))], 1.0);
+    EXPECT_DOUBLE_EQ(at(m, g, 8, 8, 8), 1.0);
     // coord (-8,-8,-8): on the wall.
-    EXPECT_NEAR(m[static_cast<std::size_t>(g.flat(0, 0, 0))], 0.0, 1e-12);
-    for (double v : m) {
-        EXPECT_GE(v, 0.0);
-        EXPECT_LE(v, 1.0 + 1e-12);
-    }
+    EXPECT_NEAR(at(m, g, 0, 0, 0), 0.0, 1e-12);
     // coord (-7,0,0): x one step into the 3-wide layer -> sin^2(pi/6); y,z interior.
-    const double s = std::sin(0.5 * std::numbers::pi * (1.0 / 3.0));
-    EXPECT_NEAR(m[static_cast<std::size_t>(g.flat(1, 8, 8))], s * s, 1e-12);
+    EXPECT_NEAR(at(m, g, 1, 8, 8), 0.25, 1e-12);
 }
 
-// RED: collapsed axis (n==1) has no walls -> factor 1; the corral open-boundary mask needs this.
+TEST(AbsorbingMask, IsTheProductOfItsAxisRamps) {
+    for (const ses::Grid3D& g : {kUnitCube, kUnevenBox}) {
+        const std::vector<double> m = ses::absorbing_mask(g, 3.0);
+        const std::vector<double> mx = ses::absorbing_mask(g.x, 3.0);
+        const std::vector<double> my = ses::absorbing_mask(g.y, 3.0);
+        const std::vector<double> mz = ses::absorbing_mask(g.z, 3.0);
+        ses::for_each_cell(g, [&](int i, int j, int k, int flat) {
+            EXPECT_DOUBLE_EQ(m[static_cast<std::size_t>(flat)],
+                             mx[static_cast<std::size_t>(i)] *
+                                 my[static_cast<std::size_t>(j)] *
+                                 mz[static_cast<std::size_t>(k)]);
+        });
+    }
+}
+
+// Collapsed axis (n==1) has no walls -> factor 1; the corral open-boundary mask needs this.
 TEST(AbsorbingMask, CollapsedAxisHasNoWalls) {
     const ses::Grid1D flat{-1.0, 1.0, 1};
     const std::vector<double> m1 = ses::absorbing_mask(flat, 3.0);
@@ -54,27 +73,25 @@ TEST(AbsorbingMask, CollapsedAxisHasNoWalls) {
     const ses::Grid3D g{ax, ax, flat};
     const std::vector<double> m = ses::absorbing_mask(g, 4.0);
     // x,y interior; collapsed z -> 1.
-    EXPECT_DOUBLE_EQ(m[static_cast<std::size_t>(g.flat(4, 4, 0))], 1.0);
+    EXPECT_DOUBLE_EQ(at(m, g, 4, 4, 0), 1.0);
     // x/y wall ramp survives (mask not all-1).
-    EXPECT_NEAR(m[static_cast<std::size_t>(g.flat(0, 4, 0))], 0.0, 1e-12);
+    EXPECT_NEAR(at(m, g, 0, 4, 0), 0.0, 1e-12);
 }
 
 TEST(BarrierPotential, SlabAlongXExactAndZeroElsewhere) {
-    const ses::Grid1D ax{-8.0, 8.0, 16};  // h = 1: coords -8 .. 7
-    const ses::Grid3D g{ax, ax, ax};
+    const ses::Grid3D& g = kUnitCube;
     // slab V=0.25 on x in [0,3), y/z-free.
     const std::vector<double> v = ses::barrier_potential(g, 0.25, 0.0, 3.0);
     ASSERT_EQ(v.size(), static_cast<std::size_t>(g.size()));
-    EXPECT_EQ(v[static_cast<std::size_t>(g.flat(8, 8, 8))], 0.25);    // x = 0
-    EXPECT_EQ(v[static_cast<std::size_t>(g.flat(10, 2, 14))], 0.25);  // x = 2, any y/z
-    EXPECT_EQ(v[static_cast<std::size_t>(g.flat(7, 8, 8))], 0.0);     // x = -1
-    EXPECT_EQ(v[static_cast<std::size_t>(g.flat(11, 8, 8))], 0.0);    // x = 3: half-open
+    EXPECT_EQ(at(v, g, 8, 8, 8), 0.25);    // x = 0
+    EXPECT_EQ(at(v, g, 10, 2, 14), 0.25);  // x = 2, any y/z
+    EXPECT_EQ(at(v, g, 7, 8, 8), 0.0);     // x = -1
+    EXPECT_EQ(at(v, g, 11, 8, 8), 0.0);    // x = 3: half-open
 }
 
 TEST(BarrierPotential, OneDimensionalSlabExactAndHalfOpen) {
     // 1D overload (tunneling scene); half-open [x_lo,x_hi) like the 3D slab.
-    const ses::Grid1D g{-8.0, 8.0, 16};  // h = 1: coords -8 .. 7
-    const std::vector<double> v = ses::barrier_potential(g, 0.25, 0.0, 3.0);
+    const std::vector<double> v = ses::barrier_potential(kUnitAxis, 0.25, 0.0, 3.0);
     ASSERT_EQ(v.size(), 16u);
     EXPECT_EQ(v[8], 0.25);   // x = 0
     EXPECT_EQ(v[10], 0.25);  // x = 2
@@ -83,24 +100,26 @@ TEST(BarrierPotential, OneDimensionalSlabExactAndHalfOpen) {
 }
 
 TEST(AbsorbingMask, OneDimensionalRampMatchesTheAxisFormula) {
-    // 1D overload: the per-axis mask factor the 3D mask multiplies.
-    const ses::Grid1D g{-8.0, 8.0, 16};  // h = 1: coords -8 .. 7
-    const std::vector<double> m = ses::absorbing_mask(g, 3.0);
+    const std::vector<double> m = ses::absorbing_mask(kUnitAxis, 3.0);
     ASSERT_EQ(m.size(), 16u);
-    EXPECT_DOUBLE_EQ(m[8], 1.0);      // x = 0: deep interior
-    EXPECT_NEAR(m[0], 0.0, 1e-12);    // x = -8: on the wall
-    const double s = std::sin(0.5 * std::numbers::pi * (1.0 / 3.0));
-    EXPECT_NEAR(m[1], s * s, 1e-12);  // x = -7: one step into the layer
+    EXPECT_DOUBLE_EQ(m[8], 1.0);     // x = 0: deep interior
+    EXPECT_NEAR(m[0], 0.0, 1e-12);   // x = -8: on the wall
+    EXPECT_NEAR(m[1], 0.25, 1e-12);  // x = -7: sin^2(pi/6)
+    EXPECT_NEAR(m[2], 0.75, 1e-12);  // x = -6: sin^2(pi/3)
+    EXPECT_EQ(m[3], 1.0);            // x = -5: the layer's inner edge
+    // Upper wall at x = 8, off the grid: the last cell is one step inside.
+    EXPECT_EQ(m[13], 1.0);
+    EXPECT_NEAR(m[14], 0.75, 1e-12);
+    EXPECT_NEAR(m[15], 0.25, 1e-12);
     for (double v : m) {
         EXPECT_GE(v, 0.0);
-        EXPECT_LE(v, 1.0 + 1e-12);
+        EXPECT_LE(v, 1.0);
     }
 }
 
 TEST(DoubleWellPotential, MinimaBarrierAndSymmetryExact) {
     // V(x) = vb ((x/a)^2 - 1)^2.
-    const ses::Grid1D g{-8.0, 8.0, 16};  // h = 1: coords -8 .. 7
-    const std::vector<double> v = ses::double_well_potential(g, 0.1, 4.0);
+    const std::vector<double> v = ses::double_well_potential(kUnitAxis, 0.1, 4.0);
     ASSERT_EQ(v.size(), 16u);
     EXPECT_EQ(v[8], 0.1);                 // x = 0: the barrier top
     EXPECT_EQ(v[4], 0.0);                 // x = -4: left minimum
@@ -112,8 +131,7 @@ TEST(DoubleWellPotential, MinimaBarrierAndSymmetryExact) {
 
 TEST(PoschlTellerPotential, DepthAndSechProfileExact) {
     // V(x) = -v0 sech^2((x - x0)/a).
-    const ses::Grid1D g{-8.0, 8.0, 16};
-    const std::vector<double> v = ses::poschl_teller_potential(g, 0.375, 2.0);
+    const std::vector<double> v = ses::poschl_teller_potential(kUnitAxis, 0.375, 2.0);
     ASSERT_EQ(v.size(), 16u);
     EXPECT_DOUBLE_EQ(v[8], -0.375);  // x = 0: the well bottom
     const double c1 = std::cosh(1.0);
@@ -126,8 +144,7 @@ TEST(PoschlTellerPotential, DepthAndSechProfileExact) {
 
 TEST(MorsePotential, MinimumDissociationAndInnerWall) {
     // V(x) = d (1 - e^{-alpha (x - x0)})^2.
-    const ses::Grid1D g{-8.0, 8.0, 16};
-    const std::vector<double> v = ses::morse_potential(g, 0.3, 0.5, -2.0);
+    const std::vector<double> v = ses::morse_potential(kUnitAxis, 0.3, 0.5, -2.0);
     ASSERT_EQ(v.size(), 16u);
     EXPECT_EQ(v[6], 0.0);  // x = -2 = x0: the minimum
     const double e3 = std::exp(-0.5 * 3.0);  // x = 1: alpha (x - x0) = 1.5
@@ -172,27 +189,21 @@ TEST(SoftCoulombPotential, DeepestAtNucleusAndAttractive) {
     EXPECT_DOUBLE_EQ(v[3], -4.0);    // -Z/a = -2/0.5
 }
 
-// Nyquist band-limited bare Coulomb: V_i = -Z (2/pi) Si(pi r/h) / r at EVERY
-// cell (no window: the Gibbs tail ~cos(pi r/h)/(pi r^2/h) is what the grid
-// aliases), V(0) = -2Z/h. Parameter-free (K = pi/h is the grid's own band),
-// deeper than -Z/r at the nearest cell (-1.18 Z/h), relaxed 1s +1.8 mHa at
-// h = 0.31 and a 14x smaller egg-box than the cube average
-// (docs/ARCHITECTURE.md: why not soft-Coulomb).
+// V_i = -Z (2/pi) Si(pi r/h) / r at every cell, -2Z/h on the nucleus.
 TEST(RegularizedCoulombPotential, IsTheBandLimitedCoulombEverywhere) {
-    const ses::Grid1D ax{-8.0, 8.0, 16};  // h = 1, coords -8..7, nucleus at index 8
-    const ses::Grid3D g{ax, ax, ax};
+    const ses::Grid3D& g = kUnitCube;  // nucleus at index 8
     const std::vector<double> v = ses::regularized_coulomb_potential(g, 1.0, ses::Vec3d{});
     ASSERT_EQ(v.size(), static_cast<std::size_t>(g.size()));
-    EXPECT_DOUBLE_EQ(v[static_cast<std::size_t>(g.flat(8, 8, 8))], -2.0);  // -2Z/h
-    EXPECT_DOUBLE_EQ(v[static_cast<std::size_t>(g.flat(9, 8, 8))],
+    EXPECT_DOUBLE_EQ(at(v, g, 8, 8, 8), -2.0);  // -2Z/h
+    EXPECT_DOUBLE_EQ(at(v, g, 9, 8, 8),
                      -ses::band_limited_coulomb(1.0, 1.0));
-    EXPECT_DOUBLE_EQ(v[static_cast<std::size_t>(g.flat(9, 9, 9))],
+    EXPECT_DOUBLE_EQ(at(v, g, 9, 9, 9),
                      -ses::band_limited_coulomb(std::sqrt(3.0), 1.0));
     // No window: 7 cells out is still the band-limited value, not -1/7.
-    EXPECT_DOUBLE_EQ(v[static_cast<std::size_t>(g.flat(15, 8, 8))],
+    EXPECT_DOUBLE_EQ(at(v, g, 15, 8, 8),
                      -ses::band_limited_coulomb(7.0, 1.0));
-    EXPECT_NE(v[static_cast<std::size_t>(g.flat(15, 8, 8))], -1.0 / 7.0);
-    const double center = v[static_cast<std::size_t>(g.flat(8, 8, 8))];
+    EXPECT_NE(at(v, g, 15, 8, 8), -1.0 / 7.0);
+    const double center = at(v, g, 8, 8, 8);
     for (double x : v) {
         EXPECT_LT(x, 0.0);
         EXPECT_TRUE(std::isfinite(x));
@@ -201,25 +212,24 @@ TEST(RegularizedCoulombPotential, IsTheBandLimitedCoulombEverywhere) {
 }
 
 TEST(RegularizedCoulombPotential, MultiCenterSuperposesWithPerCenterRegularization) {
-    const ses::Grid1D ax{-8.0, 8.0, 16};  // h = 1
-    const ses::Grid3D g{ax, ax, ax};
+    const ses::Grid3D& g = kUnitCube;
     const std::vector<ses::Vec3d> centers = {{-1.0, 0.0, 0.0}, {1.0, 0.0, 0.0}};
     const std::vector<double> v = ses::regularized_coulomb_potential(g, 1.0, centers);
     ASSERT_EQ(v.size(), static_cast<std::size_t>(g.size()));
     const double b1 = ses::band_limited_coulomb(1.0, 1.0);
     const double b2 = ses::band_limited_coulomb(2.0, 1.0);
-    EXPECT_DOUBLE_EQ(v[static_cast<std::size_t>(g.flat(7, 8, 8))], -2.0 - b2);
-    EXPECT_DOUBLE_EQ(v[static_cast<std::size_t>(g.flat(8, 8, 8))], -2.0 * b1);
-    EXPECT_DOUBLE_EQ(v[static_cast<std::size_t>(g.flat(6, 8, 8))],
-                     v[static_cast<std::size_t>(g.flat(10, 8, 8))]);
+    EXPECT_DOUBLE_EQ(at(v, g, 7, 8, 8), -2.0 - b2);
+    EXPECT_DOUBLE_EQ(at(v, g, 8, 8, 8), -2.0 * b1);
+    EXPECT_DOUBLE_EQ(at(v, g, 6, 8, 8),
+                     at(v, g, 10, 8, 8));
 }
 
 TEST(RegularizedCoulombPotential, ScalesWithChargeAndInverseSpacing) {
     const ses::Grid1D ax{-4.0, 4.0, 16};  // h = 0.5
     const ses::Grid3D g{ax, ax, ax};
     const std::vector<double> v = ses::regularized_coulomb_potential(g, 2.0, ses::Vec3d{});
-    EXPECT_DOUBLE_EQ(v[static_cast<std::size_t>(g.flat(8, 8, 8))], -2.0 * 2.0 / 0.5);
-    EXPECT_DOUBLE_EQ(v[static_cast<std::size_t>(g.flat(9, 8, 8))],
+    EXPECT_DOUBLE_EQ(at(v, g, 8, 8, 8), -2.0 * 2.0 / 0.5);
+    EXPECT_DOUBLE_EQ(at(v, g, 9, 8, 8),
                      -2.0 * ses::band_limited_coulomb(0.5, 0.5));
 }
 
@@ -228,17 +238,15 @@ TEST(RegularizedCoulomb, AnOffGridNucleusIsTheSameFunctionOfDistance) {
     const ses::Grid3D g{axis, axis, axis};
     const ses::Vec3d c{0.1, 0.0, 0.0};
     const std::vector<double> v = ses::regularized_coulomb_potential(g, 1.0, c);
-    EXPECT_DOUBLE_EQ(v[static_cast<std::size_t>(g.flat(8, 8, 8))],
+    EXPECT_DOUBLE_EQ(at(v, g, 8, 8, 8),
                      -ses::band_limited_coulomb(0.1, 0.5));
-    EXPECT_DOUBLE_EQ(v[static_cast<std::size_t>(g.flat(9, 8, 8))],
+    EXPECT_DOUBLE_EQ(at(v, g, 9, 8, 8),
                      -ses::band_limited_coulomb(0.4, 0.5));
-    EXPECT_DOUBLE_EQ(v[static_cast<std::size_t>(g.flat(7, 8, 8))],
+    EXPECT_DOUBLE_EQ(at(v, g, 7, 8, 8),
                      -ses::band_limited_coulomb(0.6, 0.5));
 }
 
-// ---- Si(x) = integral_0^x sin t / t dt: series below 4, the Abramowitz-Stegun
-// 5.2.38/39 rational f, g above (composite |err| 5.7e-7, worst near x ~ 13;
-// <= 5.2e-7 at the points below). Oracle: composite Simpson.
+// Si(x) = integral_0^x sin t / t dt. Oracle: composite Simpson.
 double si_simpson(double x) {
     const int n = 200000;  // even
     const double h = x / n;
@@ -279,11 +287,8 @@ TEST(BandLimitedCoulomb, OriginLimitNearestCellAndFarTail) {
 }
 
 TEST(SnapToGrid, RoundsEachAxisToTheNearestGridPointAndClamps) {
-    // Static molecular centers snap to lattice points so their nucleus cells keep
-    // reproducible on-point depths. h=1, coords -8..7; xmax not a point
-    // (periodic) -> 7.7 clamps to 7.
-    const ses::Grid1D ax{-8.0, 8.0, 16};
-    const ses::Grid3D g{ax, ax, ax};
+    // xmax = 8 is not a point (periodic) -> 7.7 clamps to 7.
+    const ses::Grid3D& g = kUnitCube;
     const ses::Vec3d s = ses::snap_to_grid(g, {0.4, -0.6, 7.7});
     EXPECT_DOUBLE_EQ(s.x, 0.0);
     EXPECT_DOUBLE_EQ(s.y, -1.0);
@@ -292,6 +297,20 @@ TEST(SnapToGrid, RoundsEachAxisToTheNearestGridPointAndClamps) {
     EXPECT_DOUBLE_EQ(lo.x, -8.0);
     EXPECT_DOUBLE_EQ(lo.y, -8.0);
     EXPECT_DOUBLE_EQ(lo.z, 0.0);
+    // Cell fractions past 1/2: floor and trunc fail here.
+    const ses::Vec3d up = ses::snap_to_grid(g, {0.6, -0.4, 3.5});
+    EXPECT_DOUBLE_EQ(up.x, 1.0);
+    EXPECT_DOUBLE_EQ(up.y, 0.0);
+    EXPECT_DOUBLE_EQ(up.z, 4.0);
+}
+
+// nearest_index's contract: whatever comes in, a lattice point comes out.
+TEST(SnapToGrid, NotANumberLandsOnTheFirstCell) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const ses::Vec3d s = ses::snap_to_grid(kUnitCube, {nan, 0.4, nan});
+    EXPECT_EQ(s.x, -8.0);
+    EXPECT_EQ(s.y, 0.0);
+    EXPECT_EQ(s.z, -8.0);
 }
 
 // Static-E tilt: V += e0 * coord along the chosen axis, other axes untouched.
@@ -310,7 +329,7 @@ TEST(TiltedPotential, AddsTheAxisTiltAndNothingElse) {
             const int iy = axis == 1 ? i : 2;
             const int iz = axis == 2 ? i : 2;
             EXPECT_DOUBLE_EQ(
-                v[static_cast<std::size_t>(g.flat(ix, iy, iz))],
+                at(v, g, ix, iy, iz),
                 1.5 + 0.02 * c)
                 << "axis " << axis << " i " << i;
         }
@@ -320,8 +339,8 @@ TEST(TiltedPotential, AddsTheAxisTiltAndNothingElse) {
         int a1[3] = {1, 1, 1};
         a1[other] = 5;
         EXPECT_DOUBLE_EQ(
-            v[static_cast<std::size_t>(g.flat(a0[0], a0[1], a0[2]))],
-            v[static_cast<std::size_t>(g.flat(a1[0], a1[1], a1[2]))]);
+            at(v, g, a0[0], a0[1], a0[2]),
+            at(v, g, a1[0], a1[1], a1[2]));
     }
 }
 
@@ -340,31 +359,50 @@ TEST(TiltedPotential, OddInTheFieldSign) {
 // nucleus sits inside a cell (rigid-rotor nuclei sweep the lattice; a
 // modulation is a spurious torque and a J drift). h = 0.3125 = the 256^3/+-40
 // scene spacing; 32^3 keeps the radix-2 FFT and holds 1s (e^-10 at the wall).
-// Measured spreads (point-sampled -> cube-averaged -> band-limited builder):
-//   smooth e^-r^2 cloud, frozen:  13.1 -> 1.00 -> 0.000 mHa
-//   relaxed ground state, h:      15.8 -> 3.84 -> 0.27 mHa
-//   relaxed ground state, h/2:    3.66 -> 0.42 -> 0.026 mHa
-//   E(1s), h / h/2:  -0.4923/-  -> -0.4913/-0.4970 -> -0.4996/-0.5007 (exact -0.5)
-// The band limit kills the aliasing outright; the residual is the density's.
 
 const ses::Grid3D kEggBoxGrid{ses::Grid1D{-5.0, 5.0, 32},
                               ses::Grid1D{-5.0, 5.0, 32},
                               ses::Grid1D{-5.0, 5.0, 32}};
-constexpr double kEggBoxH = 0.3125;
+const double kEggBoxH = kEggBoxGrid.x.spacing();
 
-// Sub-cell offsets: on-point, axis quarter/half-cell, edge, corner, generic.
-const std::vector<ses::Vec3d> kEggBoxOffsets = {
-    {0.0, 0.0, 0.0},
+const ses::Vec3d kEggBoxCorner{0.5 * kEggBoxH, 0.5 * kEggBoxH, 0.5 * kEggBoxH};
+// The other sub-cell offsets: axis quarter/half-cell, edge, generic.
+const std::vector<ses::Vec3d> kEggBoxBetween = {
     {0.25 * kEggBoxH, 0.0, 0.0},
     {0.5 * kEggBoxH, 0.0, 0.0},
     {0.5 * kEggBoxH, 0.5 * kEggBoxH, 0.0},
-    {0.5 * kEggBoxH, 0.5 * kEggBoxH, 0.5 * kEggBoxH},
     {0.37 * kEggBoxH, 0.11 * kEggBoxH, 0.23 * kEggBoxH},
 };
 
 double spread(const std::vector<double>& e) {
     return *std::max_element(e.begin(), e.end()) -
            *std::min_element(e.begin(), e.end());
+}
+
+struct EggBox {
+    double on_point;
+    double corner;
+    double spread;
+};
+
+// energy_of(nucleus position) at every sub-cell offset.
+template <class EnergyOf>
+EggBox egg_box(const char* what, EnergyOf&& energy_of) {
+    const auto energy_at = [&](const ses::Vec3d& c) {
+        const double e = energy_of(c);
+        std::printf("  %s c = (%.3f, %.3f, %.3f) h  E = %.6f Ha\n", what,
+                    c.x / kEggBoxH, c.y / kEggBoxH, c.z / kEggBoxH, e);
+        return e;
+    };
+    const double on_point = energy_at({});
+    const double corner = energy_at(kEggBoxCorner);
+    std::vector<double> e{on_point, corner};
+    for (const ses::Vec3d& c : kEggBoxBetween) {
+        e.push_back(energy_at(c));
+    }
+    const double de = spread(e);
+    std::printf("  %s egg-box spread = %.3e Ha\n", what, de);
+    return {on_point, corner, de};
 }
 
 // ITP ground-state energy of hydrogen with the nucleus at c.
@@ -382,8 +420,7 @@ double relaxed_ground_energy(const ses::Grid3D& g, ses::Vec3d c, double dtau,
 // modulation is the builder's own aliasing, nothing else.
 TEST(RegularizedCoulomb, EggBoxOfASmoothCloudIsBelowBudget) {
     const ses::Grid3D& g = kEggBoxGrid;
-    std::vector<double> e;
-    for (const ses::Vec3d& c : kEggBoxOffsets) {
+    const EggBox box = egg_box("smooth cloud", [&](const ses::Vec3d& c) {
         const std::vector<double> v =
             ses::regularized_coulomb_potential(g, 1.0, c);
         double num = 0.0;
@@ -396,35 +433,23 @@ TEST(RegularizedCoulomb, EggBoxOfASmoothCloudIsBelowBudget) {
             num += w * v[static_cast<std::size_t>(flat)];
             den += w;
         });
-        e.push_back(num / den);
-        std::printf("  smooth cloud c = (%.3f, %.3f, %.3f) h  <V> = %.6f Ha\n",
-                    c.x / kEggBoxH, c.y / kEggBoxH, c.z / kEggBoxH, e.back());
-    }
-    const double dv = spread(e);
-    std::printf("  smooth cloud egg-box spread = %.3e Ha\n", dv);
-    EXPECT_LT(dv, 1.0e-6);  // measured 6e-8: aliasing of a width-1 Gaussian
+        return num / den;
+    });
+    EXPECT_LT(box.spread, 1.0e-6);  // measured 6e-8: aliasing of a width-1 Gaussian
 }
 
 // The discrete ground state itself (ITP, kinetic + potential): the energy a
-// rotor scene's <H_el> reads. Point 15.8, cube average 3.8, band limit 0.27.
+// rotor scene's <H_el> reads. Budget: measured 0.27 mHa.
 // The spread is a property of the discrete H, not of the ITP's Trotter
 // step: the on-point/corner extremes at half dtau must agree.
 TEST(RegularizedCoulomb, EggBoxOfTheRelaxedGroundStateIsBelowBudget) {
-    std::vector<double> e;
-    for (const ses::Vec3d& c : kEggBoxOffsets) {
-        e.push_back(relaxed_ground_energy(kEggBoxGrid, c, 0.05, 400));  // tau 20
-        std::printf("  relaxed 1s c = (%.3f, %.3f, %.3f) h  E0 = %.6f Ha\n",
-                    c.x / kEggBoxH, c.y / kEggBoxH, c.z / kEggBoxH, e.back());
-    }
-    const double de = spread(e);
-    std::printf("  relaxed 1s egg-box spread = %.3e Ha\n", de);
-    EXPECT_LT(de, 5.0e-4);
-    // Absolute accuracy: the band-limited 1s lands within 2 mHa of -0.5 Ha
-    // (cube average: -0.4913, point sampling: -0.4923).
-    EXPECT_NEAR(e.front(), -0.5, 2.0e-3);
-    const ses::Vec3d corner{0.5 * kEggBoxH, 0.5 * kEggBoxH, 0.5 * kEggBoxH};
-    const double coarse = e[4] - e.front();  // kEggBoxOffsets[4] == corner
-    const double fine = relaxed_ground_energy(kEggBoxGrid, corner, 0.025, 800) -
+    const EggBox box = egg_box("relaxed 1s", [](const ses::Vec3d& c) {
+        return relaxed_ground_energy(kEggBoxGrid, c, 0.05, 400);  // tau 20
+    });
+    EXPECT_LT(box.spread, 5.0e-4);
+    EXPECT_NEAR(box.on_point, -0.5, 2.0e-3);
+    const double coarse = box.corner - box.on_point;
+    const double fine = relaxed_ground_energy(kEggBoxGrid, kEggBoxCorner, 0.025, 800) -
                         relaxed_ground_energy(kEggBoxGrid, {}, 0.025, 800);
     std::printf("  on-point -> corner at dtau 0.05: %.3e, dtau 0.025: %.3e Ha\n",
                 coarse, fine);
@@ -441,10 +466,8 @@ TEST(RegularizedCoulomb, EggBoxOfTheRelaxedGroundStateConvergesWithSpacing) {
     const double hf = 0.5 * kEggBoxH;
     // V dtau / 2 = 0.19 at the -2/hf nucleus cell.
     const double coarse = spread({relaxed_ground_energy(kEggBoxGrid, {}, 0.05, 400),
-                                  relaxed_ground_energy(
-                                      kEggBoxGrid,
-                                      {0.5 * kEggBoxH, 0.5 * kEggBoxH, 0.5 * kEggBoxH},
-                                      0.05, 400)});
+                                  relaxed_ground_energy(kEggBoxGrid, kEggBoxCorner,
+                                                        0.05, 400)});
     const double e_fine_on = relaxed_ground_energy(fine, {}, 0.03, 600);
     const double refined = spread({e_fine_on,
                                    relaxed_ground_energy(
@@ -457,7 +480,8 @@ TEST(RegularizedCoulomb, EggBoxOfTheRelaxedGroundStateConvergesWithSpacing) {
     EXPECT_NEAR(e_fine_on, -0.5, 2.0e-3);
 }
 
-// ---- Trotter-phase guard: a kick e^{-iV dt/2} with |V| dt/2 > pi ALIASES
+// ---- Trotter-phase guard: consecutive half-kicks merge into e^{-iV dt}, so
+// V is defined mod 2 pi/dt: a half-kick |V| dt/2 > pi/2 ALIASES
 // (the Rutherford +2Z/h core at dt = 0.01 is 5.06 rad = an attractive -245 Ha
 // trap that collected the absorbed packet's residue). Cells the physics never
 // reaches may be clamped so every kick stays below max_phase; reachable cells
@@ -475,10 +499,24 @@ TEST(ClampTrotterPhase, CapsOnlyCellsBeyondThePhaseBudgetSymmetrically) {
     EXPECT_DOUBLE_EQ(c[5], -300.0);
 }
 
+// +400 Ha at dt = 0.01 is a 2.0 rad half-kick = -228 Ha: a budget past pi/2
+// cannot be honoured, or the clamped wall is still an attractive well.
+TEST(ClampTrotterPhase, NeverLeavesAnAliasedKickWhateverTheBudget) {
+    const double dt = 0.01;
+    const double alias_free = std::numbers::pi / dt;  // full kick = pi
+    for (const double budget : {1.6, 2.0, 3.0, 10.0}) {
+        const std::vector<double> c =
+            ses::clamp_trotter_phase({400.0, -400.0, 1011.0, 25.0}, dt, budget);
+        EXPECT_NEAR(c[0], alias_free, 1e-9) << budget;
+        EXPECT_NEAR(c[1], -alias_free, 1e-9) << budget;
+        EXPECT_NEAR(c[2], alias_free, 1e-9) << budget;
+        EXPECT_EQ(c[3], 25.0) << budget;
+    }
+}
+
 TEST(ClampTrotterPhase, IsTheIdentityWhenEveryKickIsWithinBudget) {
-    const ses::Grid1D ax{-8.0, 8.0, 16};
-    const ses::Grid3D g{ax, ax, ax};
-    const std::vector<double> v = ses::regularized_coulomb_potential(g, 1.0, ses::Vec3d{});
+    const std::vector<double> v =
+        ses::regularized_coulomb_potential(kUnitCube, 1.0, ses::Vec3d{});
     // deepest cell -2/h = -2 Ha, dt 0.05 -> 0.05 rad << 1.5.
     const std::vector<double> c = ses::clamp_trotter_phase(v, 0.05, 1.5);
     for (std::size_t i = 0; i < v.size(); ++i) {
@@ -486,14 +524,9 @@ TEST(ClampTrotterPhase, IsTheIdentityWhenEveryKickIsWithinBudget) {
     }
 }
 
-// ---- d/dr of the band-limited Coulomb: (2/pi)(sin Kr - Si Kr)/r^2, the
-// radial factor of the lattice-energy gradient (central differences of the
-// sampled V miss up to 24% of the sigma_g torque: sin(kh)/(kh) on a V with
-// content up to Nyquist). -> 0 linearly at r = 0: -(2/pi) K^3 r/9.
-// Oracle: finite difference of the EXACT band limit (Simpson Si, ~1e-11).
-// The production Si is the AS rational fit above x = 4 (|err| <= 5.7e-7), so
-// the gradient is good to ~1e-6 relative; an FD of the production potential
-// would add the fit's derivative error, x * 5e-7 relative (1e-5 at 7 h).
+// Oracle: finite difference of the EXACT band limit (Simpson Si, ~1e-11); one
+// of the production potential would add its Si fit's derivative error (1e-5
+// relative at 7 h).
 TEST(BandLimitedCoulombGradient, MatchesTheFiniteDifferenceOfThePotential) {
     const double h = 0.3125;
     const double k = std::numbers::pi / h;
@@ -556,12 +589,123 @@ TEST(QuadraticCapMask, PopulatesEveryZSlabOfAMultiSliceGrid) {
     const std::vector<double> m = ses::quadratic_cap_mask(g, 2.0, 4.0, 0.01);
     ASSERT_EQ(m.size(), static_cast<std::size_t>(g.size()));
     for (int k = 0; k < g.z.n; ++k) {
-        EXPECT_DOUBLE_EQ(m[static_cast<std::size_t>(g.flat(4, 4, k))], 1.0)
+        EXPECT_DOUBLE_EQ(at(m, g, 4, 4, k), 1.0)
             << "k=" << k;
-        EXPECT_DOUBLE_EQ(m[static_cast<std::size_t>(g.flat(0, 4, k))],
-                         m[static_cast<std::size_t>(g.flat(0, 4, 0))])
+        EXPECT_DOUBLE_EQ(at(m, g, 0, 4, k),
+                         at(m, g, 0, 4, 0))
             << "k=" << k;
     }
+}
+
+// Rate w0 (1 - d/width)^2 per axis, the two rates add: exp(-(wx + wy) dt).
+TEST(QuadraticCapMask, RampsQuadraticallyFromEachEdgeAndTheRatesAdd) {
+    const ses::Grid3D g{kUnitAxis, Grid1D{-9.0, 9.0, 12}, Grid1D{-2.0, 2.0, 4}};
+    const double width = 4.0;
+    const double w0 = 0.7;
+    const double dt = 0.05;
+    const std::vector<double> m = ses::quadratic_cap_mask(g, width, w0, dt);
+    struct Cell {
+        int i, j;
+        double rate;  // of w0
+    };
+    const Cell cells[] = {
+        {8, 6, 0.0},                       // interior
+        {0, 6, 1.0},                       // x wall, d = 0
+        {2, 6, 0.25},                      // d = 2
+        {15, 6, 0.5625},                   // last cell: d = 1
+        {8, 0, 1.0},                       // y wall
+        {8, 1, 0.390625},                  // d = 1.5
+        {8, 11, 0.390625},                 // last cell: d = 1.5
+        {15, 1, 0.5625 + 0.390625},        // corner
+    };
+    for (const Cell& c : cells) {
+        for (int k = 0; k < g.z.n; ++k) {
+            EXPECT_DOUBLE_EQ(at(m, g, c.i, c.j, k),
+                             std::exp(-c.rate * w0 * dt))
+                << c.i << ' ' << c.j << ' ' << k;
+        }
+    }
+}
+
+// Dt-scaled CAP on EVERY wall, w = w0 (1 - d/width)^2, factor exp(-w dt).
+TEST(BoxCapMask, AxisRampIsTheDtScaledQuadraticCap) {
+    const Grid1D& g = kUnitAxis;
+    const std::vector<double> m = ses::box_cap_mask(g, 4.0, 2.0, 0.05);
+    ASSERT_EQ(m.size(), 16u);
+    EXPECT_DOUBLE_EQ(m[0], std::exp(-2.0 * 0.05));           // on the seam
+    EXPECT_DOUBLE_EQ(m[1], std::exp(-2.0 * 0.5625 * 0.05));  // d = 1
+    EXPECT_EQ(m[4], 1.0);                                    // d = width
+    EXPECT_EQ(m[8], 1.0);
+    for (int i = 1; i < g.n; ++i) {
+        EXPECT_DOUBLE_EQ(m[static_cast<std::size_t>(i)],
+                         m[static_cast<std::size_t>(g.n - i)]) << i;
+    }
+    // Same absorption per unit time: two half steps make one step.
+    const std::vector<double> half = ses::box_cap_mask(g, 4.0, 2.0, 0.025);
+    for (std::size_t i = 0; i < m.size(); ++i) {
+        EXPECT_DOUBLE_EQ(half[i] * half[i], m[i]) << i;
+    }
+}
+
+TEST(BoxCapMask, CoversAllSixFacesAndSparesTheInterior) {
+    const ses::Grid3D& g = kUnevenBox;
+    const double width = 3.0;
+    const double w0 = 2.0;
+    const double dt = 0.05;
+    const std::vector<double> m = ses::box_cap_mask(g, width, w0, dt);
+    const std::vector<double> mx = ses::box_cap_mask(g.x, width, w0, dt);
+    const std::vector<double> my = ses::box_cap_mask(g.y, width, w0, dt);
+    const std::vector<double> mz = ses::box_cap_mask(g.z, width, w0, dt);
+    ASSERT_EQ(m.size(), static_cast<std::size_t>(g.size()));
+    ses::for_each_cell(g, [&](int i, int j, int k, int flat) {
+        EXPECT_DOUBLE_EQ(m[static_cast<std::size_t>(flat)],
+                         mx[static_cast<std::size_t>(i)] *
+                             my[static_cast<std::size_t>(j)] *
+                             mz[static_cast<std::size_t>(k)]);
+    });
+    EXPECT_EQ(at(m, g, 8, 4, 5), 1.0);
+    EXPECT_LT(at(m, g, 0, 4, 5), 1.0);
+    EXPECT_LT(at(m, g, g.x.n - 1, 4, 5), 1.0);
+    EXPECT_LT(at(m, g, 8, 0, 5), 1.0);
+    EXPECT_LT(at(m, g, 8, g.y.n - 1, 5), 1.0);
+    EXPECT_LT(at(m, g, 8, 4, 0), 1.0);
+    EXPECT_LT(at(m, g, 8, 4, g.z.n - 1), 1.0);
+}
+
+TEST(BoxCapMask, CollapsedAxisHasNoWalls) {
+    const ses::Grid1D flat{-1.0, 1.0, 1};
+    const std::vector<double> m1 = ses::box_cap_mask(flat, 3.0, 2.0, 0.05);
+    ASSERT_EQ(m1.size(), 1u);
+    EXPECT_EQ(m1[0], 1.0);
+    const ses::Grid3D g{kUnitAxis, kUnitAxis, flat};
+    const std::vector<double> m = ses::box_cap_mask(g, 3.0, 2.0, 0.05);
+    EXPECT_EQ(at(m, g, 8, 8, 0), 1.0);
+    EXPECT_LT(at(m, g, 0, 8, 0), 1.0);
+}
+
+// The tunneling scenes' slow packet (k0 = 0.5, lambda = 12.6 bohr) against
+// either wall; a 20-bohr sin^2 absorbing_mask leaves 20%, and 33% at dt = 0.01.
+TEST(BoxCapMask, SwallowsASlowPacketWhateverTheTimeStep) {
+    const ses::Grid1D g{-80.0, 80.0, 256};
+    const std::vector<double> free_v(static_cast<std::size_t>(g.n), 0.0);
+    const auto residue = [&](double direction, double dt) {
+        const std::vector<double> m = ses::box_cap_mask(g, 20.0, 0.3, dt);
+        const ses::SplitOperator1D prop{g, free_v, dt};
+        ses::Field1D psi = ses::gaussian_wavepacket(g, direction * 30.0, 5.0,
+                                                   direction * 0.5);
+        const int steps = static_cast<int>(std::lround(240.0 / dt));
+        for (int s = 0; s < steps; ++s) {
+            prop.step(psi);
+            for (int i = 0; i < g.n; ++i) {
+                psi[i] *= m[static_cast<std::size_t>(i)];
+            }
+        }
+        return ses::norm_sq(psi);
+    };
+    const double coarse = residue(+1.0, 0.04);
+    EXPECT_LT(coarse, 0.01);
+    EXPECT_NEAR(residue(-1.0, 0.04), coarse, 1e-9);
+    EXPECT_NEAR(residue(+1.0, 0.01), coarse, 1e-5);
 }
 
 TEST(ClampTrotterPhase, ZeroDtLeavesPotentialFiniteAndUnchanged) {

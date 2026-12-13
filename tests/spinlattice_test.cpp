@@ -80,11 +80,31 @@ TEST(SpinLattice, AlignedLatticePrecessesRigidly) {
     for (int k = 0; k < n; ++k) {
         ses::spinlattice_step(l, 0.0, 0.0, b, 0.7, 0.0, dt);
     }
-    // Parallel exchange = no torque -> no fan-out; staggered residual mz ~ 0.034.
+    // Parallel exchange = no torque -> no fan-out.
     const ses::Vec3d m = ses::lattice_magnetization(l);
-    EXPECT_GT(std::hypot(m.x, m.y), 0.995);  // no fan-out
-    EXPECT_LT(std::abs(m.z), 0.06);
+    EXPECT_GT(std::hypot(m.x, m.y), 1.0 - 1e-6);
+    EXPECT_LT(std::abs(m.z), 1e-6);
     EXPECT_NEAR(std::atan2(m.y, m.x), b * n * dt, 2e-3);  // +B CCW
+}
+
+// Gilbert relaxation of a lone spin to -B: tan(theta/2) decays as
+// exp(-alpha B t), all the way into the pole.
+TEST(SpinLattice, GilbertRelaxationStaysExponentialNearThePole) {
+    const double b = 0.2;
+    const double alpha = 0.05;
+    const double dt = 0.02;
+    const int n = 5000;
+    const double th0 = 1e-6;
+    ses::SpinLattice l;
+    l.nx = 1;
+    l.ny = 1;
+    l.s.assign(1, ses::spinor_from_bloch(std::sin(th0), 0.0, -std::cos(th0)));
+    for (int k = 0; k < n; ++k) {
+        ses::spinlattice_step(l, 0.0, 0.0, b, 0.0, alpha, dt);
+    }
+    const ses::Vec3d p = ses::bloch_vector(l.s[0]);
+    const double want = th0 * std::exp(-alpha * b * n * dt);
+    EXPECT_NEAR(std::hypot(p.x, p.y) / want, 1.0, 1e-3);
 }
 
 }  // namespace

@@ -18,6 +18,7 @@ import ses.grid;
 import ses.lattice2d;
 import ses.observables;
 import ses.potential;
+import ses.wavepacket;
 
 namespace {
 
@@ -31,21 +32,9 @@ Grid3D plane_grid(double lx, int nx, double ly, int ny) {
 }
 
 Field3D plane_packet(const Grid3D& g, double x0, double y0, double sigma,
-                     double k0) {
-    Field3D psi{g};
-    for (int j = 0; j < g.y.n; ++j) {
-        for (int i = 0; i < g.x.n; ++i) {
-            const double x = g.x.coord(i);
-            const double y = g.y.coord(j);
-            const double env = std::exp(
-                -((x - x0) * (x - x0) + (y - y0) * (y - y0)) /
-                (4.0 * sigma * sigma));
-            psi(i, j, 0) = env * std::complex<double>{std::cos(k0 * x),
-                                                      std::sin(k0 * x)};
-        }
-    }
-    ses::normalize(psi);
-    return psi;
+                     double kx, double ky = 0.0) {
+    return ses::gaussian_wavepacket(g, {x0, y0, g.z.coord(0)},
+                                    {sigma, sigma, 1.0}, {kx, ky, 0.0});
 }
 
 double mean_x(const Field3D& psi) { return ses::mean_position(psi).x; }
@@ -80,8 +69,10 @@ TEST(PeierlsLattice2D, SolenoidLinksCarryPureTopology) {
     const std::vector<double> v(static_cast<std::size_t>(g.size()), 0.0);
     ses::PeierlsLattice2D prop{g, v, 0.02};
     const double phi = 1.9;
-    const double xs = g.x.coord(15) + 0.5 * g.x.spacing();
-    const double ys = g.y.coord(12) + 0.5 * g.y.spacing();
+    constexpr int kSolI = 15;  // flux-carrying plaquette
+    constexpr int kSolJ = 12;
+    const double xs = g.x.coord(kSolI) + 0.5 * g.x.spacing();
+    const double ys = g.y.coord(kSolJ) + 0.5 * g.y.spacing();
     prop.set_solenoid(phi, xs, ys);
     int hot = 0;
     for (int j = 0; j + 1 < g.y.n; ++j) {
@@ -92,7 +83,7 @@ TEST(PeierlsLattice2D, SolenoidLinksCarryPureTopology) {
                 std::conj(prop.link_x(i, j + 1)) *
                 std::conj(prop.link_y(i, j));
             const double flux = std::arg(loop);
-            const bool at_solenoid = i == 15 && j == 12;
+            const bool at_solenoid = i == kSolI && j == kSolJ;
             if (at_solenoid) {
                 EXPECT_NEAR(std::remainder(flux - phi,
                                            2.0 * std::numbers::pi),
@@ -179,18 +170,7 @@ TEST(PeierlsLattice2D, CyclotronOrbitAndLandauRevival) {
     prop.set_uniform_field(b);
     // On the launch row y = 0, A = 0, so the plain plane-wave factor IS the
     // mechanical momentum +k0 in y.
-    Field3D psi{g};
-    for (int j = 0; j < g.y.n; ++j) {
-        for (int i = 0; i < g.x.n; ++i) {
-            const double x = g.x.coord(i);
-            const double y = g.y.coord(j);
-            const double env = std::exp(
-                -((x - 2.0) * (x - 2.0) + y * y) / (4.0 * 1.4 * 1.4));
-            psi(i, j, 0) = env * std::complex<double>{std::cos(k0 * y),
-                                                      std::sin(k0 * y)};
-        }
-    }
-    ses::normalize(psi);
+    Field3D psi = plane_packet(g, 2.0, 0.0, 1.4, 0.0, k0);
     const Field3D start = psi;
 
     const double period = 2.0 * std::numbers::pi / b;
@@ -331,8 +311,8 @@ TEST(PeierlsLattice2D, RelaxConfinesTheCorralGround) {
     EXPECT_LT(e, 2.0 * e_hard);
 }
 
-// Landau-level ladder operator in the set_uniform_field gauge A = (-B y, 0):
-//   a(+-) = (pi_x -+ i pi_y) / sqrt(2 B),  pi = -i grad - A;  a|n> = sqrt(n)|n-1>.
+// Landau-level ladder operator in the set_uniform_field gauge A_x = +B y:
+//   a^dag, a = (pi_x +- i pi_y) / sqrt(2 B),  pi = -i grad - A;  a|n> = sqrt(n)|n-1>.
 TEST(PeierlsLattice2D, LandauLadderClimbsOneCyclotronQuantum) {
     const ses::Grid3D g{ses::Grid1D{-20.0, 20.0, 128},
                         ses::Grid1D{-20.0, 20.0, 128}, ses::Grid1D{0.0, 2.0, 1}};
@@ -342,15 +322,7 @@ TEST(PeierlsLattice2D, LandauLadderClimbsOneCyclotronQuantum) {
     prop.set_uniform_field(b);
 
     // seed near the magnetic length 1/sqrt(b) ~ 1.41
-    ses::Field3D psi{g};
-    for (int j = 0; j < g.y.n; ++j) {
-        const double y = g.y.coord(j);
-        for (int i = 0; i < g.x.n; ++i) {
-            const double x = g.x.coord(i);
-            psi(i, j, 0) = std::exp(-(x * x + y * y) * 0.25);
-        }
-    }
-    ses::normalize(psi);
+    ses::Field3D psi = plane_packet(g, 0.0, 0.0, 1.0, 0.0);
     prop.relax(psi, 3000);
     ses::normalize(psi);
     const double e0 = prop.energy(psi);
@@ -380,46 +352,12 @@ TEST(PeierlsLattice2D, SinglePacketDrainsThroughTheOpenBoundary) {
     const std::vector<double> zero(static_cast<std::size_t>(g.size()), 0.0);
     const double dt = 0.01;
     ses::PeierlsLattice2D prop{g, zero, dt};
-    // Quadratic CAP W = W0 (1 - d/width)^2, absorb exp(-W dt) per step: the
-    // cos^2 display mask is too stiff here (reflects ~30% of a slow k0 = 1
-    // packet back in).
-    const double w0 = 4.0;
-    const double width = 6.0;
-    std::vector<double> mask(static_cast<std::size_t>(g.size()));
-    for (int j = 0; j < g.y.n; ++j) {
-        const double y = g.y.coord(j);
-        const double dy = std::min(y - g.y.xmin, g.y.xmax - y);
-        for (int i = 0; i < g.x.n; ++i) {
-            const double x = g.x.coord(i);
-            const double dx = std::min(x - g.x.xmin, g.x.xmax - x);
-            double w = 0.0;
-            if (dx < width) {
-                const double t = 1.0 - dx / width;
-                w += w0 * t * t;
-            }
-            if (dy < width) {
-                const double t = 1.0 - dy / width;
-                w += w0 * t * t;
-            }
-            mask[static_cast<std::size_t>(g.flat(i, j, 0))] =
-                std::exp(-w * dt);
-        }
-    }
+    const std::vector<double> mask = ses::quadratic_cap_mask(g, 6.0, 4.0, dt);
     const double k0 = 1.0;
-    ses::Field3D psi{g};
-    for (int j = 0; j < g.y.n; ++j) {
-        const double y = g.y.coord(j);
-        for (int i = 0; i < g.x.n; ++i) {
-            const double x = g.x.coord(i);
-            const double dxs = x + 18.0;
-            psi(i, j, 0) = std::exp(-dxs * dxs / 36.0 - y * y / 50.0) *
-                           std::complex<double>{std::cos(k0 * x),
-                                                std::sin(k0 * x)};
-        }
-    }
-    ASSERT_GT(ses::norm_sq(psi), 0.0);
-    ses::normalize(psi);
-    const int i_scr = 102;  // x ~ +18, the screen column
+    const double x_screen = 18.0;
+    ses::Field3D psi = ses::gaussian_wavepacket(
+        g, {-x_screen, 0.0, g.z.coord(0)}, {3.0, 3.5, 1.0}, {k0, 0.0, 0.0});
+    const int i_scr = ses::nearest_index(g.x, x_screen);
     double arrivals = 0.0;
     double arrivals_early = 0.0;
     auto run = [&](int nsteps) {
@@ -433,7 +371,7 @@ TEST(PeierlsLattice2D, SinglePacketDrainsThroughTheOpenBoundary) {
             }
         }
     };
-    // v_g = sin(k0 h)/h ~ 0.96: launch -18 -> screen +18 -> +x absorber.
+    // v_g = sin(k0 h)/h ~ 0.96: launch -> screen -> +x absorber.
     run(1000);
     arrivals_early = arrivals;
     const double n_mid = ses::norm_sq(psi);
@@ -476,7 +414,7 @@ TEST(PeierlsLattice2D, DegenerateZeroFieldAndNonPositiveFrequenciesStaySafe) {
 TEST(PeierlsLattice2D, FockDarwinNearZeroConfinementCapsRungEnumeration) {
     const Grid3D g = plane_grid(4.0, 8, 4.0, 8);
     const Field3D pkt = plane_packet(g, 0.0, 0.0, 1.2, 0.0);
-    // Tiny positive omega0: w_r ~ omega0^2 / b = 1e-10 > 0 does not underflow,
+    // Tiny positive omega0: w_l ~ omega0^2 / b = 1e-10 > 0 does not underflow,
     // so rung enumeration must hit a finite cap instead of spinning without bound.
     const auto lines = ses::fock_darwin_spectrum(pkt, 1.0e-5, 1.0, 0.500002);
     EXPECT_FALSE(lines.empty());

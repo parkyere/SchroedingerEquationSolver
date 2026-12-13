@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <numbers>
 #include <vector>
 
 import ses.scenario.landau2d_director;
@@ -69,6 +70,69 @@ TEST(Landau2DDirector, DisplayPeakFollowsALadderJump) {
     ASSERT_GT(std::abs(now - launch), 1e-2 * launch)
         << "the jumps must change the peak for this test to mean anything";
     EXPECT_NEAR(d.peak(), now, 1e-5 * now);
+}
+
+// The crossing records belong to the launched orbit: after a level jump the
+// clock runs on, and the next batch must not fill them from a late phase.
+TEST(Landau2DDirector, LadderLeavesTheCrossingRecordsEmptyUntilTheNextLaunch) {
+    ses_shell::Landau2DDirector d;
+    ses_shell::LandauApi* api = d.landau();
+    ASSERT_NE(api, nullptr);
+    api->set_field(1.2);
+    d.set_time_scale(16);
+    const double half_period = std::numbers::pi / api->omega_c();
+    const auto run_past_the_antipode = [&] {
+        while (d.sim_time() < half_period) {
+            d.tick();
+            d.run_frame();
+        }
+    };
+    run_past_the_antipode();
+    ASSERT_GE(api->antipode_dist(), 0.0);
+    ASSERT_TRUE(api->ladder(true));
+    d.tick();
+    d.run_frame();
+    EXPECT_EQ(api->antipode_dist(), -1.0);
+    api->refire();
+    run_past_the_antipode();
+    EXPECT_GE(api->antipode_dist(), 0.0);
+}
+
+// At a weak field the box, not the lattice band, bounds the ladder: a climbed
+// orbit must stay clear of the absorber frame.
+TEST(Landau2DDirector, LadderKeepsTheOrbitOffTheAbsorber) {
+    ses_shell::Landau2DDirector d;
+    ses_shell::LandauApi* api = d.landau();
+    ASSERT_NE(api, nullptr);
+    api->set_k0(2.5);
+    const double open = ses_shell::kLd2dBox - ses_shell::kLd2dEdgeW;
+    for (const double b : {0.15, 0.20}) {
+        api->set_field(b);
+        int climbed = 0;
+        while (climbed < 40 && api->ladder(true)) {
+            ++climbed;
+        }
+        EXPECT_GE(climbed, 1) << "B = " << b;
+        d.run_frame();
+        const std::vector<float>& s = d.psi_staging();
+        const ses::Grid3D& g = d.grid();
+        double edge = 0.0;
+        double all = 0.0;
+        for (int j = 0; j < g.y.n; ++j) {
+            for (int i = 0; i < g.x.n; ++i) {
+                const std::size_t c =
+                    2 * static_cast<std::size_t>(g.flat(i, j, 0));
+                const double w = static_cast<double>(s[c]) * s[c] +
+                                 static_cast<double>(s[c + 1]) * s[c + 1];
+                all += w;
+                if (std::abs(g.x.coord(i)) > open ||
+                    std::abs(g.y.coord(j)) > open) {
+                    edge += w;
+                }
+            }
+        }
+        EXPECT_LT(edge, 1e-2 * all) << "B = " << b << ", rungs " << climbed;
+    }
 }
 
 }  // namespace

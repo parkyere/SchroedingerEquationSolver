@@ -1,9 +1,10 @@
-// RED: factorized E1 dipole channel table.
+// Factorized E1 dipole channel table.
 // Tesseral Y_lm => 3D dipole factorizes: <f|r_q|i> = R * A_q(l'm';lm),
-// R = integral u_{n'l'} r u_{nl} dr. Replaces ~700 GPU passes with ~40 1D integrals.
+// R = integral u_{n'l'} r u_{nl} dr.
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
 #include <complex>
 #include <vector>
@@ -51,21 +52,10 @@ ShellPacket make_shell_packet(const RadialGrid& rg) {
     return s;
 }
 
-// <to| q_axis |from> by direct 3D quadrature (real synthesized orbitals).
-double numeric_dipole(const Grid3D& g, const Field3D& to, const Field3D& from,
-                      int axis) {
-    double num = 0.0;
-    for (int k = 0; k < g.z.n; ++k) {
-        for (int j = 0; j < g.y.n; ++j) {
-            for (int i = 0; i < g.x.n; ++i) {
-                const double q = axis == 0   ? g.x.coord(i)
-                                 : axis == 1 ? g.y.coord(j)
-                                             : g.z.coord(k);
-                num += to(i, j, k).real() * q * from(i, j, k).real();
-            }
-        }
-    }
-    return num * g.cell_volume();
+// <to| (x, y, z) |from> by direct 3D quadrature (real synthesized orbitals).
+std::array<double, 3> numeric_dipole(const Field3D& to, const Field3D& from) {
+    const ses::DipoleMatrixElement d = ses::dipole_matrix_element(to, from);
+    return {d.x.real(), d.y.real(), d.z.real()};
 }
 
 struct Pair {
@@ -140,8 +130,9 @@ TEST(TesseralE1, FactorizationMatchesNumeric3DIntegral) {
         const Field3D to = ses::synthesize_orbital(g, rg, u, p.l_to, p.m_to);
         const Field3D from =
             ses::synthesize_orbital(g, rg, u, p.l_from, p.m_from);
+        const std::array<double, 3> numeric = numeric_dipole(to, from);
         for (int axis = 0; axis < 3; ++axis) {
-            const double num = numeric_dipole(g, to, from, axis);
+            const double num = numeric[static_cast<std::size_t>(axis)];
             const double numeric_sq = num * num;
             const double predicted =
                 rint * rint *
@@ -199,8 +190,9 @@ TEST(TesseralE1, SignedFactorMatchesNumeric3DIntegralWithSign) {
         const Field3D to = ses::synthesize_orbital(g, rg, u, p.l_to, p.m_to);
         const Field3D from =
             ses::synthesize_orbital(g, rg, u, p.l_from, p.m_from);
+        const std::array<double, 3> numeric = numeric_dipole(to, from);
         for (int axis = 0; axis < 3; ++axis) {
-            const double num = numeric_dipole(g, to, from, axis);
+            const double num = numeric[static_cast<std::size_t>(axis)];
             const double predicted =
                 rint * ses::tesseral_e1_axis(axis, p.l_to, p.m_to, p.l_from,
                                              p.m_from);

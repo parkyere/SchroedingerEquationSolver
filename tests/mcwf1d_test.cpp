@@ -1,4 +1,4 @@
-// RED: 1D photon-loss MCWF step. Jump: even cat (+) -> odd cat (-); no-jump
+// 1D photon-loss MCWF step. Jump: even cat (+) -> odd cat (-); no-jump
 // damping bleeds <n> at kappa (amplitude alpha e^{-kappa t/2}; hence /2 in tau).
 
 #include <gtest/gtest.h>

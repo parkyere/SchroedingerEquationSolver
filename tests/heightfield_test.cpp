@@ -1,4 +1,4 @@
-// RED: ses.heightfield contract. z = z_scale*|psi|^2/norm; phase -> per-vertex
+// ses.heightfield contract. z = z_scale*|psi|^2/norm; phase -> per-vertex
 // ses::phase_color; triangle soup (pos+normal, ses::Mesh); stride decimates
 // the source lattice.
 
@@ -112,12 +112,44 @@ TEST(Heightfield, FlatFieldNormalsPointUp) {
     }
 }
 
+// A plane height = gain (c + a x + b y) has ONE normal everywhere: sign, each
+// axis's spacing, the one-sided edge weight and the stride all enter it.
+TEST(Heightfield, TiltedPlaneHasItsAnalyticNormalAtEveryVertex) {
+    const Grid3D g{Grid1D{-2.0, 2.0, 8}, Grid1D{-1.0, 1.0, 10},
+                   Grid1D{-1.0, 1.0, 1}};
+    const double a = 0.5;
+    const double b = -0.3;
+    Field3D psi{g};
+    for (int j = 0; j < g.y.n; ++j) {
+        for (int i = 0; i < g.x.n; ++i) {
+            psi(i, j, 0) =
+                std::sqrt(2.0 + a * g.x.coord(i) + b * g.y.coord(j));
+        }
+    }
+    const double gain = 3.0 / 2.0;
+    const double len = std::sqrt(gain * gain * (a * a + b * b) + 1.0);
+    for (const int stride : {1, 2}) {
+        const ses::Heightfield hf =
+            ses::heightfield_surface(psi, 3.0, 2.0, stride);
+        ASSERT_FALSE(hf.mesh.normals.empty());
+        for (const ses::Vec3d& n : hf.mesh.normals) {
+            EXPECT_NEAR(n.x, -gain * a / len, 1e-12) << "stride " << stride;
+            EXPECT_NEAR(n.y, -gain * b / len, 1e-12) << "stride " << stride;
+            EXPECT_NEAR(n.z, 1.0 / len, 1e-12) << "stride " << stride;
+        }
+    }
+}
+
 TEST(Heightfield, StrideDecimatesTheLattice) {
     // 8x8 plane, stride 2 -> samples 0,2,4,6 -> 4x4 vertex grid -> 54 soup.
     const Grid3D g{Grid1D{-2.0, 2.0, 8}, Grid1D{-2.0, 2.0, 8},
                    Grid1D{-1.0, 1.0, 1}};
     Field3D psi{g};
-    fill_plane(psi, 1.0);
+    for (int j = 0; j < g.y.n; ++j) {
+        for (int i = 0; i < g.x.n; ++i) {
+            psi(i, j, 0) = 1.0 + i + 10.0 * j;  // each sample names itself
+        }
+    }
     const ses::Heightfield hf = ses::heightfield_surface(psi, 1.0, 1.0, 2);
     EXPECT_EQ(hf.mesh.vertices.size(), 54u);
     // Decimated vertices sit on the SOURCE lattice coordinates.
@@ -129,6 +161,16 @@ TEST(Heightfield, StrideDecimatesTheLattice) {
         }
     }
     EXPECT_TRUE(has_stride_point);
+    for (int j = 0; j < g.y.n; ++j) {
+        for (int i = 0; i < g.x.n; ++i) {
+            const std::vector<std::size_t> at =
+                find_vertices_at(hf, g.x.coord(i), g.y.coord(j));
+            EXPECT_EQ(at.empty(), i % 2 != 0 || j % 2 != 0) << i << "," << j;
+            for (const std::size_t v : at) {
+                EXPECT_NEAR(hf.mesh.vertices[v].z, std::norm(psi(i, j, 0)), 1e-9);
+            }
+        }
+    }
 }
 
 TEST(Heightfield, AmpThresholdCropsToBoundingBox) {

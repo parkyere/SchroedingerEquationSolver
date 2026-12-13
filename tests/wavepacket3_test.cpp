@@ -3,9 +3,11 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <limits>
 #include <numbers>
 #include <vector>
 import ses.observables;
@@ -15,16 +17,16 @@ import ses.field;
 import ses.wavepacket;
 import ses.potential;
 
+#define SES_TEST_UTIL_HARMONIC
+#include "test_util.h"
+
 namespace {
 
 using ses::Field3D;
 using ses::Grid1D;
+using ses_test::cube;
 using ses::Grid3D;
 using ses::Vec3d;
-
-Grid3D cube(double lo, double hi, int n) {
-    return Grid3D{Grid1D{lo, hi, n}, Grid1D{lo, hi, n}, Grid1D{lo, hi, n}};
-}
 
 const Grid3D kGrid = cube(-10.0, 10.0, 64);
 const Vec3d kR0{1.0, -2.0, 0.5};
@@ -78,25 +80,38 @@ TEST(GaussianWavepacket3, IsNormalized) {
 TEST(Observables3, MeanPositionPerAxis) {
     const Field3D psi = ses::gaussian_wavepacket(kGrid, kR0, kSigma, kK0);
     const Vec3d r = ses::mean_position(psi);
-    EXPECT_NEAR(r.x, 1.0, 1e-10);
-    EXPECT_NEAR(r.y, -2.0, 1e-10);
-    EXPECT_NEAR(r.z, 0.5, 1e-10);
+    EXPECT_NEAR(r.x, kR0.x, 1e-10);
+    EXPECT_NEAR(r.y, kR0.y, 1e-10);
+    EXPECT_NEAR(r.z, kR0.z, 1e-10);
 }
 
 TEST(Observables3, SigmaPerAxis) {
     const Field3D psi = ses::gaussian_wavepacket(kGrid, kR0, kSigma, kK0);
     const Vec3d s = ses::sigma_position(psi);
-    EXPECT_NEAR(s.x, 0.8, 1e-10);
-    EXPECT_NEAR(s.y, 1.0, 1e-10);
-    EXPECT_NEAR(s.z, 1.2, 1e-10);
+    EXPECT_NEAR(s.x, kSigma.x, 1e-10);
+    EXPECT_NEAR(s.y, kSigma.y, 1e-10);
+    EXPECT_NEAR(s.z, kSigma.z, 1e-10);
 }
 
 TEST(Observables3, MeanMomentumPerAxis) {
     const Field3D psi = ses::gaussian_wavepacket(kGrid, kR0, kSigma, kK0);
     const Vec3d p = ses::mean_momentum(psi);
-    EXPECT_NEAR(p.x, 1.5, 1e-8);
-    EXPECT_NEAR(p.y, 0.0, 1e-8);
-    EXPECT_NEAR(p.z, -1.0, 1e-8);
+    EXPECT_NEAR(p.x, kK0.x, 1e-8);
+    EXPECT_NEAR(p.y, kK0.y, 1e-8);
+    EXPECT_NEAR(p.z, kK0.z, 1e-8);
+}
+
+// A broken state must not read as a converged E = 0 eigenstate.
+TEST(Observables3, NanAmplitudeReadsNanNotZero) {
+    const Grid3D g = cube(-4.0, 4.0, 8);
+    Field3D psi = ses::gaussian_wavepacket(g, Vec3d{}, Vec3d{1.0, 1.0, 1.0}, Vec3d{});
+    psi(1, 2, 3) = std::complex<double>{std::numeric_limits<double>::quiet_NaN(), 0.0};
+    const std::vector<double> v(static_cast<std::size_t>(g.size()), 1.0);
+    EXPECT_TRUE(std::isnan(ses::mean_position(psi).x));
+    EXPECT_TRUE(std::isnan(ses::sigma_position(psi).y));
+    EXPECT_TRUE(std::isnan(ses::mean_momentum(psi).z));
+    EXPECT_TRUE(std::isnan(ses::mean_energy(psi, v)));
+    EXPECT_TRUE(std::isnan(ses::mean_lz(psi)));
 }
 
 // n=8 on [0,8) -> integer grid points x=0..7; exact EXPECT_EQ below.

@@ -1,8 +1,9 @@
-// RED: three 1D solvable-well scenes. bound_states_1d reuses the radial engine's
+// Three 1D solvable-well scenes. bound_states_1d reuses the radial engine's
 // Dirichlet FD tridiagonal solver -- a 1D box [xmin, xmax] IS radial l = 0.
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -18,16 +19,11 @@ import ses.propagator;
 import ses.spectrum1d;
 import ses.wavepacket;
 
+#include "test_util.h"
+
 namespace {
 
-double overlap_sq(const ses::Field1D& a, const ses::Field1D& b) {
-    std::complex<double> acc{};
-    for (int i = 0; i < a.size(); ++i) {
-        acc += std::conj(a[i]) * b[i];
-    }
-    acc *= a.grid().spacing();
-    return std::norm(acc);
-}
+using ses_test::overlap_sq;
 
 int node_count(const ses::Field1D& f) {
     int nodes = 0;

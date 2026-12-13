@@ -1,4 +1,4 @@
-// RED: spontaneous decay via quantum jumps (Monte-Carlo wavefunction), a.u.
+// Spontaneous decay via quantum jumps (Monte-Carlo wavefunction), a.u.
 //   A = (4/3) alpha^3 omega^3 |<f|r|i>|^2   (Einstein A; forbidden => 0)
 //   p(jump in dt) = 1 - e^{-A P_e dt}
 //
@@ -15,7 +15,6 @@
 #include <algorithm>
 #include <cstddef>
 import ses.grid;
-import ses.vec;
 import ses.decay;
 import ses.field;
 
@@ -26,8 +25,8 @@ namespace {
 
 using ses::Field3D;
 using ses::Grid3D;
-using ses::Vec3d;
 using ses_test::cube;
+using ses_test::HoState;
 
 struct HarmonicStates {
     Field3D ground;
@@ -35,8 +34,8 @@ struct HarmonicStates {
 };
 
 HarmonicStates make_states(const Grid3D& g, double w0) {
-    return {ses_test::harmonic_state(g, w0, -1),
-            ses_test::harmonic_state(g, w0, 2)};
+    return {ses_test::harmonic_state(g, w0, HoState::Ground),
+            ses_test::harmonic_state(g, w0, HoState::Z)};
 }
 
 TEST(DipoleMatrixElement, HarmonicAnalyticValue) {
@@ -99,10 +98,7 @@ TEST(QuantumJump, NoJumpLeavesPsiUntouched) {
     const ses::JumpResult r =
         ses::quantum_jump(psi, s.excited_z, s.ground, 0.1, 1.0, 0.999);
     EXPECT_FALSE(r.jumped);
-    for (std::size_t i = 0; i < psi.data().size(); ++i) {
-        EXPECT_EQ(psi.data()[i].real(), before.data()[i].real());
-        EXPECT_EQ(psi.data()[i].imag(), before.data()[i].imag());
-    }
+    EXPECT_EQ(psi.data(), before.data());
 }
 
 TEST(QuantumJump, ProbabilityIsPopulationWeighted) {

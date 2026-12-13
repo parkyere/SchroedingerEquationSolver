@@ -328,6 +328,27 @@ TEST(BenzeneDirector, GpuLiveLzLifecycleAndMeasureReadbackFailureKeepsChiral) {
     EXPECT_EQ(ml->chiral_pair_base(), 13);
     EXPECT_DOUBLE_EQ(ml->live_lz(), lz_before_fault);
 
+    // A chiral request whose relax cannot start (table upload refused) leaves
+    // the pair on screen alone: psi was not touched.
+    ctx.fault.begin = true;
+    EXPECT_FALSE(ml->prepare_chiral(15, -1));
+    EXPECT_FALSE(ctx.fault.begin) << "the relax tables must be uploaded";
+    ctx.fault.begin = false;
+    EXPECT_EQ(ml->pending_chiral_sign(), 0);
+    EXPECT_EQ(ml->chiral_sign(), 1);
+    EXPECT_EQ(ml->chiral_pair_base(), 13);
+    EXPECT_DOUBLE_EQ(ml->live_lz(), lz_before_fault);
+
+    // So does a plain orbital request refused the same way.
+    ctx.fault.begin = true;
+    ml->prepare(15);
+    EXPECT_FALSE(ctx.fault.begin) << "the relax tables must be uploaded";
+    ctx.fault.begin = false;
+    EXPECT_EQ(ml->pending(), -1);
+    EXPECT_EQ(ml->chiral_sign(), 1);
+    EXPECT_EQ(ml->chiral_pair_base(), 13);
+    EXPECT_DOUBLE_EQ(ml->live_lz(), lz_before_fault);
+
     // Cached standing-wave orbital (pi 2, k = 13): numeric on show, then n/a
     // once real-time evolution advances without tracking <Lz>.
     ml->prepare(13);
@@ -607,5 +628,67 @@ TEST(BenzeneDirector, FailedChiralActivationMidRelaxCancelsRelaxCleanly) {
     d.release_gpu();
 }
 
+// The title writes the combination psi really is: (a + i s b)/sqrt(2) with
+// s = chirality * sgn(ell), ell the pair's own coupling (an arbitrary sign).
+TEST(BenzeneDirector, TheChiralCombinationCarriesThePhaseNotTheChirality) {
+    using ses_shell::chiral_combination;
+    EXPECT_EQ(chiral_combination(0.9, +1, "a", "b"), "(a + i b)");
+    EXPECT_EQ(chiral_combination(0.9, -1, "a", "b"), "(a - i b)");
+    EXPECT_EQ(chiral_combination(-0.9, +1, "a", "b"), "(a - i b)");
+    EXPECT_EQ(chiral_combination(-0.9, -1, "a", "b"), "(a + i b)");
+}
+
+// Requests that fail or wait, on the paused scene (no tick refreshes anything):
+//  1. A chiral request whose relax cannot start is refused and leaves nothing
+//     pending.
+//  2. A relax that starts replaces psi: the status line is due, and it does
+//     not show an energy nobody measured yet (0, or the previous rung's).
+//  3. Leaving the GPU path under a random state keeps that state's <Lz>.
+TEST(BenzeneDirector, RefusedAndStartedRequestsAreReportedWhilePaused) {
+    ses_vk::DeviceContext ctx;
+    const ses_vk::Boot boot = ctx.create(false);
+    if (boot == ses_vk::Boot::no_driver) {
+        GTEST_SKIP() << "no Vulkan driver";
+    }
+    ASSERT_EQ(boot, ses_vk::Boot::ok);
+
+    ses_shell::BenzeneDirector d;
+    ses_shell::MoleculeApi* ml = d.molecule();
+    ASSERT_NE(ml, nullptr);
+    d.init_compute(ctx, true, 0);
+    if (!d.gpu_ok()) {
+        d.release_gpu();
+        GTEST_SKIP() << "256^3 GPU engine unavailable";
+    }
+    d.run_frame();
+
+    ctx.fault.begin = true;
+    EXPECT_FALSE(ml->prepare_chiral(13, +1));
+    EXPECT_FALSE(ctx.fault.begin) << "the relax tables must be uploaded";
+    ctx.fault.begin = false;
+    EXPECT_EQ(ml->pending(), -1);
+    EXPECT_EQ(ml->pending_chiral_sign(), 0);
+    EXPECT_FALSE(ml->awaits_relax(13));
+    EXPECT_FALSE(ml->awaits_relax(14));
+
+    (void)d.take_title_dirty();
+    ml->prepare(13);
+    ASSERT_EQ(ml->pending(), 13);
+    EXPECT_TRUE(d.take_title_dirty());
+    EXPECT_EQ(d.title_text().find("E ~ 0.000"), std::string::npos)
+        << d.title_text();
+
+    ml->seed_random();
+    const double lz = ml->live_lz();
+    ASSERT_GT(std::abs(lz), 1e-3);
+    ctx.fault.begin = true;
+    d.run_frame();  // the seed's upload fails: CPU path
+    ctx.fault.begin = false;
+    ASSERT_FALSE(d.gpu_ok());
+    EXPECT_DOUBLE_EQ(ml->live_lz(), lz);
+    EXPECT_DOUBLE_EQ(ml->live_lz(), ml->mean_lz());
+
+    d.release_gpu();
+}
 
 }  // namespace

@@ -10,7 +10,6 @@
 #include <cmath>
 #include <complex>
 #include <cstddef>
-#include <numbers>
 #include <stdexcept>
 #include <vector>
 
@@ -33,10 +32,10 @@ using ses::Grid3D;
 using ses::MirrorSector;
 using ses::Vec3d;
 
-constexpr double kRingR = 2.63;
-constexpr double kCH = 2.06;
-constexpr double kZC = 6.0;
-constexpr double kZH = 1.0;
+constexpr double kRingR = ses::kBenzeneRingR;
+constexpr double kCH = ses::kBenzeneCH;
+constexpr double kZC = ses::kBenzeneZC;
+constexpr double kZH = ses::kBenzeneZH;
 
 Grid3D make_grid(double half_box, int n) {
     const Grid1D ax{-half_box, half_box, n};
@@ -44,12 +43,9 @@ Grid3D make_grid(double half_box, int n) {
 }
 
 std::vector<Vec3d> snapped_hexagon(const Grid3D& g, double radius) {
-    std::vector<Vec3d> out;
-    out.reserve(6);
-    for (int j = 0; j < 6; ++j) {
-        const double th = (std::numbers::pi / 3.0) * j;
-        out.push_back(ses::snap_to_grid(
-            g, {radius * std::cos(th), radius * std::sin(th), 0.0}));
+    std::vector<Vec3d> out = ses::hexagon_ring(radius);
+    for (Vec3d& p : out) {
+        p = ses::snap_to_grid(g, p);
     }
     return out;
 }
@@ -65,6 +61,18 @@ std::vector<double> stripped_benzene_potential(
         v[i] += vh[i];
     }
     return v;
+}
+
+// Index 0 of an even axis has no mirror image: the mirrored synthesis and a plain
+// AO sum agree on the other cells only.
+double max_diff_off_the_edge(const Field3D& a, const Field3D& b) {
+    double worst = 0.0;
+    ses::for_each_cell(a.grid(), [&](int i, int j, int k) {
+        if (i > 0 && j > 0 && k > 0) {
+            worst = std::max(worst, std::abs(a(i, j, k) - b(i, j, k)));
+        }
+    });
+    return worst;
 }
 
 double overlap_sq(const Field3D& a, const Field3D& b) {
@@ -159,6 +167,37 @@ TEST(BenzeneLcao, SynthesizedBasisIsRealOrthonormalAndPureInEachMirrorSector) {
     }
 }
 
+// synthesize_benzene_lcao copies one octant by the sector signs; the plain AO
+// sum has only the parity its SALC signs give it.
+TEST(BenzeneLcao, PlainAoSumCarriesTheMirroredOrbital) {
+    const Grid3D g = make_grid(6.4, 32);
+    const std::vector<Vec3d> carbons = ses::hexagon_ring(kRingR);
+    for (int k = 0; k < ses::kBenzeneOrbitals; ++k) {
+        const Field3D mirrored = ses::synthesize_benzene_lcao(g, carbons, kZC, k);
+        const Field3D plain = ses::synthesize_lcao_raw(
+            g, ses::benzene_lcao_terms(g, carbons, kZC, k));
+        EXPECT_LT(max_diff_off_the_edge(mirrored, plain), 1e-10) << "k=" << k;
+    }
+}
+
+// The SALCs mirror through the origin, whatever the box: an off-centre axis
+// must carry the seed of the centred one on the cells they share.
+TEST(BenzeneLcao, OffCentreBoxCarriesTheCentredSeed) {
+    const Grid1D yz{-6.0, 6.0, 48};
+    const Grid3D centred{Grid1D{-7.0, 7.0, 56}, yz, yz};
+    const Grid3D shifted{Grid1D{-6.0, 7.0, 52}, yz, yz};  // same h, lattice
+    const std::vector<Vec3d> carbons = snapped_hexagon(centred, kRingR);
+    for (const int k : {0, 7, 13}) {  // core, sigma x-odd, pi x-odd
+        const Field3D a = ses::synthesize_benzene_lcao(centred, carbons, kZC, k);
+        const Field3D b = ses::synthesize_benzene_lcao(shifted, carbons, kZC, k);
+        std::complex<double> ip{};
+        ses::for_each_cell(shifted, [&](int i, int j, int l) {
+            ip += std::conj(a(i + 4, j, l)) * b(i, j, l);
+        });
+        EXPECT_GT(std::norm(ip * shifted.cell_volume()), 0.999) << "k=" << k;
+    }
+}
+
 TEST(BenzeneLcao, SpatialLocalizationAndVariationalEnergiesSeparateTheBands) {
     const Grid3D g = make_grid(6.4, 64);
     const std::vector<Vec3d> carbons = snapped_hexagon(g, kRingR);
@@ -215,11 +254,7 @@ TEST(BenzeneLcao, DirectSectorScopedRelaxationFromLcaoBeatsBlindLadderSeeds) {
                                const std::vector<const Field3D*>& lower,
                                int blocks, int block_steps) {
         for (int b = 0; b < blocks; ++b) {
-            if (lower.empty()) {
-                relaxer.relax(psi, block_steps);
-            } else {
-                relaxer.relax_deflated(psi, lower, block_steps);
-            }
+            relaxer.relax_deflated(psi, lower, block_steps);
             ses::project_mirror_sector(psi, sec);
             ses::normalize(psi);
         }
@@ -277,12 +312,7 @@ TEST(BenzeneLcao, DirectSectorScopedRelaxationFromLcaoBeatsBlindLadderSeeds) {
 // are already unit-norm and mutually orthogonal without post-hoc Gram-Schmidt.
 TEST(BenzeneLcao, OddOriginSymmetricGridAssemblesExactRitzOverlapMatrix) {
     const Grid3D g = make_grid(6.6, 33);
-    std::vector<Vec3d> carbons;
-    carbons.reserve(6);
-    for (int j = 0; j < 6; ++j) {
-        const double th = (std::numbers::pi / 3.0) * j;
-        carbons.push_back({kRingR * std::cos(th), kRingR * std::sin(th), 0.0});
-    }
+    const std::vector<Vec3d> carbons = ses::hexagon_ring(kRingR);
     const Field3D r0 = ses::synthesize_lcao_raw(
         g, ses::benzene_lcao_terms(g, carbons, kZC, 0));
     const Field3D r6 = ses::synthesize_lcao_raw(
@@ -290,6 +320,9 @@ TEST(BenzeneLcao, OddOriginSymmetricGridAssemblesExactRitzOverlapMatrix) {
     EXPECT_NEAR(ses::norm_sq(r0), 1.0, 1e-12);
     EXPECT_NEAR(ses::norm_sq(r6), 1.0, 1e-12);
     EXPECT_LT(std::abs(ses::inner_product(r0, r6)), 1e-12);
+    // The projecting path (no octant copy on an odd grid) returns the Ritz root.
+    const Field3D projected = ses::synthesize_benzene_lcao(g, carbons, kZC, 6);
+    EXPECT_LT(max_diff_off_the_edge(projected, r6), 1e-10);
 }
 
 // On a single-slice z = 0 grid, every 2pz basis function vanishes identically
@@ -298,12 +331,7 @@ TEST(BenzeneLcao, OddOriginSymmetricGridAssemblesExactRitzOverlapMatrix) {
 TEST(BenzeneLcao, RankDeficientPlanarPiGridThrowsInvalidArgument) {
     const Grid3D g_planar{Grid1D{-4.0, 4.0, 8}, Grid1D{-4.0, 4.0, 8},
                           Grid1D{0.0, 1.0, 1}};
-    std::vector<Vec3d> carbons;
-    carbons.reserve(6);
-    for (int j = 0; j < 6; ++j) {
-        const double th = (std::numbers::pi / 3.0) * j;
-        carbons.push_back({kRingR * std::cos(th), kRingR * std::sin(th), 0.0});
-    }
+    const std::vector<Vec3d> carbons = ses::hexagon_ring(kRingR);
     EXPECT_THROW(ses::benzene_lcao_terms(g_planar, carbons, kZC, 12),
                  std::invalid_argument);
 }
@@ -330,6 +358,13 @@ TEST(BenzeneLcao, ShortCarbonSpanThrowsAndCustomBasisProfilesDoNotCollideWithCac
     ASSERT_EQ(terms_std[0].size(), terms_alt[0].size());
     EXPECT_GT(std::abs(terms_alt[0][0].weight - terms_std[0][0].weight),
               0.5 * std::abs(terms_std[0][0].weight));
+}
+
+// inner_product sums on the pool and may throw: noexcept on its caller would
+// turn that into std::terminate.
+TEST(BenzeneLcao, RealProjectionDoesNotPromiseNoexcept) {
+    Field3D f{make_grid(4.0, 8)};
+    EXPECT_FALSE(noexcept(ses::lcao_detail::subtract_real_projection(f, f)));
 }
 
 }  // namespace

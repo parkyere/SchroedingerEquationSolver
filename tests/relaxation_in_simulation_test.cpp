@@ -1,9 +1,12 @@
-// RED: imaginary-time relax() inside WavepacketSimulation.
+// Imaginary-time relax() inside WavepacketSimulation.
 
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
+#include <complex>
+#include <cstddef>
 #include <vector>
 import ses.simulation;
 import ses.observables;
@@ -12,24 +15,16 @@ import ses.vec;
 import ses.field;
 import ses.potential;
 
+#define SES_TEST_UTIL_SIMULATION
+#include "test_util.h"
+
 namespace {
 
-using ses::Grid1D;
-using ses::Grid3D;
 using ses::Vec3d;
 using ses::WavepacketSimulation;
 
 WavepacketSimulation::Config harmonic_config() {
-    const Grid1D axis{-8.0, 8.0, 16};
-    const Grid3D g{axis, axis, axis};
-    return WavepacketSimulation::Config{
-        g,
-        ses::harmonic_potential(g, 1.0, Vec3d{}),
-        Vec3d{1.5, 0.0, 0.0},
-        Vec3d{1.0, 1.0, 1.0},
-        Vec3d{},
-        0.02,
-    };
+    return ses_test::harmonic_sim_config(Vec3d{1.5, 0.0, 0.0}, Vec3d{});
 }
 
 TEST(SimulationRelax, PotentialAccessorReturnsConfigPotential) {

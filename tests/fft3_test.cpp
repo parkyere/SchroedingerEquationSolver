@@ -144,12 +144,26 @@ TEST(Fft3, InverseOfARejectedSizeLeavesTheFieldUntouched) {
     EXPECT_EQ(f.data(), before);
 }
 
+// The bad axis is y: the x pass must not have run when the refusal comes.
+TEST(Fft3, ForwardOfARejectedSizeLeavesTheFieldUntouched) {
+    Field3D f{make_grid(4, 6, 4)};
+    for (std::size_t c = 0; c < f.data().size(); ++c) {
+        f.data()[c] = std::complex<double>{1.0 + static_cast<double>(c),
+                                           0.5 - static_cast<double>(c)};
+    }
+    const std::vector<std::complex<double>> before = f.data();
+    EXPECT_THROW(ses::fft(f), std::invalid_argument);
+    EXPECT_EQ(f.data(), before);
+}
+
 // The 3D transform IS the 1D kernel per axis, bit for bit -- also on the planar
 // grids of the 2D scenes (nz = 1) and on any other grid with a unit axis,
 // where that axis has nothing to transform.
 TEST(Fft3, EqualsThePerAxisKernelBitwiseAlsoWithUnitAxes) {
     const int shapes[][3] = {
-        {8, 4, 2}, {16, 8, 1}, {16, 1, 8}, {1, 8, 16}, {1, 1, 8}, {8, 1, 1}};
+        {8, 4, 2}, {16, 8, 1}, {16, 1, 8}, {1, 8, 16}, {1, 1, 8}, {8, 1, 1},
+        // > 32 lines per pool chunk: runs inside one x-row, then across rows.
+        {128, 2, 64}, {128, 64, 2}, {8, 2, 512}, {8, 512, 2}};
     for (const auto& sh : shapes) {
         Field3D f{make_grid(sh[0], sh[1], sh[2])};
         for (int idx = 0; idx < f.size(); ++idx) {

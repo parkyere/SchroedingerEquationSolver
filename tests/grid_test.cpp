@@ -47,6 +47,8 @@ TEST(Grid1D, ExtentAccessors) {
 TEST(Grid1D, NearestIndexClampsHugeAndNonFiniteCoordinates) {
     constexpr Grid1D g{-5.0, 5.0, 100};
     EXPECT_EQ(ses::nearest_index(g, 0.0), 50);
+    EXPECT_EQ(ses::nearest_index(g, 0.04), 50);
+    EXPECT_EQ(ses::nearest_index(g, 0.06), 51);  // floor and trunc stay on 50
     EXPECT_EQ(ses::nearest_index(g, 1e300), 99);
     EXPECT_EQ(ses::nearest_index(g, -1e300), 0);
     EXPECT_EQ(ses::nearest_index(g, std::numeric_limits<double>::infinity()), 99);

@@ -1,4 +1,4 @@
-// RED: excited states via deflated imaginary-time relaxation.
+// Excited states via deflated imaginary-time relaxation.
 // Inner product: <a|b> = sum conj(a_i) b_i dV.
 
 #include <complex>

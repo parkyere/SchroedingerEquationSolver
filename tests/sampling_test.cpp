@@ -1,4 +1,4 @@
-// RED: trilinear complex-field sampling + per-vertex mesh phase colors.
+// Trilinear complex-field sampling + per-vertex mesh phase colors.
 
 #include <complex>
 

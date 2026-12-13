@@ -5,9 +5,11 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <complex>
+#include <cstddef>
 #include <vector>
 
 import ses.field;
@@ -20,7 +22,31 @@ import ses.vec;
 import ses.wavepacket;
 import ses.ladder;
 
+#include "test_util.h"
+
 namespace {
+
+// Three different axis lengths: each mirror uses its own.
+ses::Grid3D uneven_grid() {
+    return ses::Grid3D{ses::Grid1D{-8.0, 8.0, 16}, ses::Grid1D{-8.0, 8.0, 24},
+                       ses::Grid1D{-8.0, 8.0, 32}};
+}
+
+// (coordinate along `axis`) * even, normalized: odd along that axis only.
+ses::Field3D odd_along(const ses::Field3D& even, int axis) {
+    const ses::Grid3D& g = even.grid();
+    ses::Field3D odd{g};
+    for (int k = 0; k < g.z.n; ++k) {
+        for (int j = 0; j < g.y.n; ++j) {
+            for (int i = 0; i < g.x.n; ++i) {
+                const double u[3] = {g.x.coord(i), g.y.coord(j), g.z.coord(k)};
+                odd(i, j, k) = u[axis] * even(i, j, k);
+            }
+        }
+    }
+    ses::normalize(odd);
+    return odd;
+}
 
 TEST(ProbabilityInRange, DefinitionOnHandmadeField) {
     // h = 1, coords 0..7.
@@ -117,48 +143,16 @@ TEST(EnergyVariance, HighEnergyEigenstateStaysAtRoundOff) {
 }
 
 TEST(MirrorParity, EvenAndOddFieldsReadPlusAndMinusOne) {
-    // Three different axis lengths: each mirror uses its own.
-    const ses::Grid3D g{ses::Grid1D{-8.0, 8.0, 16}, ses::Grid1D{-8.0, 8.0, 24},
-                        ses::Grid1D{-8.0, 8.0, 32}};
     // sigma 1: nothing reaches the box edge, whose cells are their own mirror.
-    ses::Field3D even = ses::gaussian_wavepacket(
-        g, ses::Vec3d{}, ses::Vec3d{1.0, 1.0, 1.0}, ses::Vec3d{});
-    ses::Field3D odd{g};
-    for (int k = 0; k < g.z.n; ++k) {
-        for (int j = 0; j < g.y.n; ++j) {
-            for (int i = 0; i < g.x.n; ++i) {
-                odd(i, j, k) = g.z.coord(k) * even(i, j, k);
-            }
-        }
-    }
+    const ses::Field3D even = ses::gaussian_wavepacket(
+        uneven_grid(), ses::Vec3d{}, ses::Vec3d{1.0, 1.0, 1.0}, ses::Vec3d{});
+    const ses::Field3D odd = odd_along(even, 2);
     for (int axis = 0; axis < 3; ++axis) {
         EXPECT_NEAR(ses::mirror_parity(even, axis), 1.0, 1e-12);
     }
     EXPECT_NEAR(ses::mirror_parity(odd, 2), -1.0, 1e-12);
     EXPECT_NEAR(ses::mirror_parity(odd, 0), 1.0, 1e-12);  // only z is odd
     EXPECT_NEAR(ses::mirror_parity(odd, 1), 1.0, 1e-12);
-}
-
-// The same three axis lengths.
-ses::Grid3D uneven_grid() {
-    return ses::Grid3D{ses::Grid1D{-8.0, 8.0, 16}, ses::Grid1D{-8.0, 8.0, 24},
-                       ses::Grid1D{-8.0, 8.0, 32}};
-}
-
-// (coordinate along `axis`) * even, normalized: odd along that axis only.
-ses::Field3D odd_along(const ses::Field3D& even, int axis) {
-    const ses::Grid3D& g = even.grid();
-    ses::Field3D odd{g};
-    for (int k = 0; k < g.z.n; ++k) {
-        for (int j = 0; j < g.y.n; ++j) {
-            for (int i = 0; i < g.x.n; ++i) {
-                const double u[3] = {g.x.coord(i), g.y.coord(j), g.z.coord(k)};
-                odd(i, j, k) = u[axis] * even(i, j, k);
-            }
-        }
-    }
-    ses::normalize(odd);
-    return odd;
 }
 
 TEST(MirrorParity, OddAlongXOrYReadsMinusOneOnThatMirrorOnly) {
@@ -240,18 +234,8 @@ ses::Field3D mirror_mix(const ses::Grid3D& g, double c_even, double c_zodd,
                         double c_xyodd) {
     const ses::Field3D even = ses::gaussian_wavepacket(
         g, ses::Vec3d{}, ses::Vec3d{1.0, 1.0, 1.0}, ses::Vec3d{});
-    ses::Field3D zodd{g};
-    ses::Field3D xyodd{g};
-    for (int k = 0; k < g.z.n; ++k) {
-        for (int j = 0; j < g.y.n; ++j) {
-            for (int i = 0; i < g.x.n; ++i) {
-                zodd(i, j, k) = g.z.coord(k) * even(i, j, k);
-                xyodd(i, j, k) = g.x.coord(i) * g.y.coord(j) * even(i, j, k);
-            }
-        }
-    }
-    ses::normalize(zodd);
-    ses::normalize(xyodd);
+    const ses::Field3D zodd = odd_along(even, 2);
+    const ses::Field3D xyodd = odd_along(odd_along(even, 0), 1);
     ses::Field3D f{g};
     for (std::size_t n = 0; n < f.data().size(); ++n) {
         f.data()[n] = c_even * even.data()[n] + c_zodd * zodd.data()[n] +
@@ -259,6 +243,11 @@ ses::Field3D mirror_mix(const ses::Grid3D& g, double c_even, double c_zodd,
     }
     return f;
 }
+
+// Unit-norm three-way mix: shares even^2, zodd^2, xyodd^2.
+constexpr double kEven = 0.5;
+constexpr double kZodd = 0.3;
+const double kXyodd = std::sqrt(1.0 - kEven * kEven - kZodd * kZodd);
 
 TEST(MirrorSector, FindsTheSectorHoldingMostOfTheNorm) {
     const ses::Grid1D ax{-8.0, 8.0, 32};
@@ -270,11 +259,11 @@ TEST(MirrorSector, FindsTheSectorHoldingMostOfTheNorm) {
     EXPECT_EQ(a.sz, 1);
     EXPECT_NEAR(a.weight, 0.64, 1e-9);
     const ses::MirrorSector b =
-        ses::dominant_mirror_sector(mirror_mix(g, 0.5, 0.3, 0.812403840463596));
+        ses::dominant_mirror_sector(mirror_mix(g, kEven, kZodd, kXyodd));
     EXPECT_EQ(b.sx, -1);
     EXPECT_EQ(b.sy, -1);
     EXPECT_EQ(b.sz, 1);
-    EXPECT_NEAR(b.weight, 0.66, 1e-9);
+    EXPECT_NEAR(b.weight, kXyodd * kXyodd, 1e-9);
     // A tie goes to the first sector: an empty field reads +++, weight 0.
     const ses::MirrorSector none = ses::dominant_mirror_sector(ses::Field3D{g});
     EXPECT_EQ(none.sx, 1);
@@ -296,9 +285,8 @@ TEST(MirrorSector, ProjectionKeepsExactlyThatSector) {
     // Idempotent: a pure field is its own projection.
     const ses::Field3D once = f;
     ses::project_mirror_sector(f, s);
-    for (std::size_t n = 0; n < f.data().size(); n += 97) {
-        EXPECT_NEAR(std::abs(f.data()[n] - once.data()[n]), 0.0, 1e-15);
-    }
+    EXPECT_LE(ses_test::max_abs_diff(f, once), 1e-15);
+    EXPECT_NEAR(ses::norm_sq(f), 0.64, 1e-9);
     // The odd sector of the same mixture.
     ses::Field3D h = mirror_mix(g, 0.8, 0.6, 0.0);
     ses::project_mirror_sector(h, ses::MirrorSector{1, 1, -1, 0.0});
@@ -334,15 +322,15 @@ TEST(MirrorSector, TheEightSharesAddUpToTheNorm) {
     const ses::Grid1D ax{-8.0, 8.0, 32};
     const ses::Grid3D g{ax, ax, ax};
     const std::array<ses::MirrorSector, 8> s =
-        ses::mirror_sectors(mirror_mix(g, 0.5, 0.3, 0.812403840463596));
+        ses::mirror_sectors(mirror_mix(g, kEven, kZodd, kXyodd));
     double sum = 0.0;
     for (const ses::MirrorSector& q : s) {
         sum += q.weight;
     }
     EXPECT_NEAR(sum, 1.0, 1e-12);
-    EXPECT_NEAR(s[0].weight, 0.25, 1e-9);  // +++
-    EXPECT_NEAR(s[4].weight, 0.09, 1e-9);  // z odd
-    EXPECT_NEAR(s[3].weight, 0.66, 1e-9);  // x and y odd
+    EXPECT_NEAR(s[0].weight, kEven * kEven, 1e-9);  // +++
+    EXPECT_NEAR(s[4].weight, kZodd * kZodd, 1e-9);  // z odd
+    EXPECT_NEAR(s[3].weight, kXyodd * kXyodd, 1e-9);  // x and y odd
     EXPECT_EQ(s[3].sx, -1);
     EXPECT_EQ(s[3].sy, -1);
     EXPECT_EQ(s[3].sz, 1);
@@ -351,14 +339,14 @@ TEST(MirrorSector, TheEightSharesAddUpToTheNorm) {
 TEST(MirrorSector, AGlobalPhaseChangesNoShare) {
     const ses::Grid1D ax{-8.0, 8.0, 32};
     const ses::Grid3D g{ax, ax, ax};
-    ses::Field3D f = mirror_mix(g, 0.5, 0.3, 0.812403840463596);
+    ses::Field3D f = mirror_mix(g, kEven, kZodd, kXyodd);
     for (std::complex<double>& z : f.data()) {
         z *= std::complex<double>{0.0, 1.0};
     }
     const std::array<ses::MirrorSector, 8> s = ses::mirror_sectors(f);
-    EXPECT_NEAR(s[0].weight, 0.25, 1e-9);
-    EXPECT_NEAR(s[4].weight, 0.09, 1e-9);
-    EXPECT_NEAR(s[3].weight, 0.66, 1e-9);
+    EXPECT_NEAR(s[0].weight, kEven * kEven, 1e-9);
+    EXPECT_NEAR(s[4].weight, kZodd * kZodd, 1e-9);
+    EXPECT_NEAR(s[3].weight, kXyodd * kXyodd, 1e-9);
 }
 
 TEST(MirrorSector, TheLowestSectorIsTheOneWithTheLowerEnergyNotTheHeavierOne) {
@@ -466,9 +454,7 @@ TEST(MirrorParityPart, TheTwoPartsAreOrthogonalFixedPointsThatAddUp) {
     EXPECT_NEAR(ses::mirror_parity(even, 2), 1.0, 1e-12);
     ses::Field3D again = odd;
     ses::project_mirror_parity(again, 2, -1);
-    for (std::size_t n = 0; n < f.data().size(); ++n) {
-        ASSERT_EQ(again.data()[n], odd.data()[n]) << n;
-    }
+    EXPECT_EQ(again.data(), odd.data());
 }
 
 TEST(MirrorParityPart, TheBoxEdgeCellIsItsOwnImage) {
@@ -639,10 +625,14 @@ TEST(ChiralSuperposition, UnsnappedBenzeneRingPairsCarryUniformRingDensityAndLz)
 
     // 1. All four 1st-order LCAO ring pairs: real partners have <Lz> == 0 and
     //    sign-lock Chiral + / Chiral - to +-coup.magnitude.
-    constexpr std::array<std::pair<int, int>, 4> kPairs = {{
-        {7, 8}, {9, 10}, {13, 14}, {15, 16},
+    struct Pair {
+        int ka, kb;
+        double l0;  // regression lock: measured on this grid
+    };
+    constexpr std::array<Pair, 4> kPairs = {{
+        {7, 8, 0.15120}, {9, 10, 0.10977}, {13, 14, 0.17114}, {15, 16, 0.14544},
     }};
-    for (const auto [ka, kb] : kPairs) {
+    for (const auto [ka, kb, l0] : kPairs) {
         const ses::Field3D psi_a =
             ses::synthesize_benzene_lcao(g, carbons, 6.0, ka);
         const ses::Field3D psi_b =
@@ -651,8 +641,7 @@ TEST(ChiralSuperposition, UnsnappedBenzeneRingPairsCarryUniformRingDensityAndLz)
         EXPECT_NEAR(ses::mean_lz(psi_b), 0.0, 1e-13) << "kb=" << kb;
 
         const ses::ChiralCoupling coup = ses::chiral_coupling(psi_a, psi_b);
-        EXPECT_GT(coup.magnitude, 0.0) << "pair (" << ka << "," << kb << ")";
-        EXPECT_LT(coup.magnitude, 1.0) << "pair (" << ka << "," << kb << ")";
+        EXPECT_NEAR(coup.magnitude, l0, 1e-4) << "pair (" << ka << "," << kb << ")";
 
         const ses::Field3D plus = ses::make_chiral_pair(psi_a, psi_b, +1);
         const ses::Field3D minus = ses::make_chiral_pair(psi_a, psi_b, -1);

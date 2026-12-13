@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cmath>
 #include <complex>
@@ -142,6 +143,29 @@ TEST(ParallelSum, ComplexAccumulatorAndEmptyRange) {
     EXPECT_EQ(ses::parallel_sum(0, 42.0, [](int) { return 1.0; }), 42.0);
 }
 
+// Regions entered from two threads at once are serialized, not mixed.
+TEST(ParallelSum, TwoCallerThreadsBothGetTheSingleCallerValue) {
+    const int n = 4001;
+    auto term = [](int i) { return 1.0 / (1.0 + i); };
+    const double want = ses::parallel_sum(n, 0.0, term);
+    std::atomic<int> mismatches{0};
+    std::barrier together{2};
+    {
+        std::vector<std::jthread> callers;
+        for (int t = 0; t < 2; ++t) {
+            callers.emplace_back([&] {
+                for (int rep = 0; rep < 200; ++rep) {
+                    together.arrive_and_wait();
+                    if (ses::parallel_sum(n, 0.0, term) != want) {
+                        ++mismatches;
+                    }
+                }
+            });
+        }
+    }
+    EXPECT_EQ(mismatches.load(), 0);
+}
+
 // gtest assertions are not thread-safe on every platform (Windows), so the
 // bodies only RECORD; every check runs on the main thread afterwards.
 TEST(ParallelRanges, DisjointCoverageAndWorkerIndexBounds) {
@@ -175,6 +199,29 @@ TEST(ParallelRanges, DisjointCoverageAndWorkerIndexBounds) {
     ses::parallel_for(-200, [&](int) { ++calls; });
     EXPECT_EQ(calls.load(), 0) << "n<0 parallel_for must not call body";
     EXPECT_EQ(ses::parallel_sum(-200, 7, [](int) { return 1; }), 7);
+}
+
+// Per-worker scratch is safe only if no two chunks running at once get the
+// same worker index. Every chunk holds its slot until all of them run.
+TEST(ParallelRanges, ConcurrentChunksNeverShareAWorkerIndex) {
+    const int chunks = std::min(ses::parallel_workers(), 64);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    std::vector<std::atomic<int>> held(
+        static_cast<std::size_t>(ses::parallel_workers()));
+    std::atomic<int> running{0};
+    std::atomic<int> collisions{0};
+    ses::parallel_ranges(chunks, [&](int worker, int, int) {
+        std::atomic<int>& slot = held[static_cast<std::size_t>(worker)];
+        if (slot.fetch_add(1) != 0) {
+            ++collisions;
+        }
+        ++running;
+        while (running.load() < chunks && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        slot.fetch_sub(1);
+    });
+    EXPECT_EQ(collisions.load(), 0);
 }
 
 }  // namespace

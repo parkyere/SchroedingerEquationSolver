@@ -1,4 +1,4 @@
-// marching_cubes_at_fraction: isovalue = fraction*peak, keeps a dispersing cloud visible.
+// WavepacketSimulation facade contract.
 
 
 #include <gtest/gtest.h>
@@ -17,40 +17,27 @@ import ses.field;
 import ses.wavepacket;
 import ses.potential;
 
+#define SES_TEST_UTIL_SIMULATION
 #include "test_util.h"
 
 namespace {
 
 using ses::Field3D;
-using ses::Grid1D;
 using ses::Grid3D;
 using ses::Vec3d;
 using ses::WavepacketSimulation;
 
-Grid3D small_grid() {
-    const Grid1D axis{-8.0, 8.0, 16};
-    return Grid3D{axis, axis, axis};
-}
-
 WavepacketSimulation::Config demo_config() {
-    const Grid3D g = small_grid();
-    return WavepacketSimulation::Config{
-        g,
-        ses::harmonic_potential(g, 1.0, Vec3d{}),
-        Vec3d{2.0, 0.0, 0.0},   // r0
-        Vec3d{1.0, 1.0, 1.0},   // sigma
-        Vec3d{0.0, 0.5, 0.0},   // k0
-        0.02,                   // dt
-    };
+    return ses_test::harmonic_sim_config(Vec3d{2.0, 0.0, 0.0}, Vec3d{0.0, 0.5, 0.0});
 }
 
 TEST(WavepacketSimulation, TimeAdvancesByStepsTimesDt) {
     WavepacketSimulation sim{demo_config()};
     EXPECT_EQ(sim.time(), 0.0);
     sim.advance(3);
-    EXPECT_DOUBLE_EQ(sim.time(), 3 * 0.02);
+    EXPECT_DOUBLE_EQ(sim.time(), 3 * ses_test::kHarmonicSimDt);
     sim.advance(2);
-    EXPECT_DOUBLE_EQ(sim.time(), 5 * 0.02);
+    EXPECT_DOUBLE_EQ(sim.time(), 5 * ses_test::kHarmonicSimDt);
 }
 
 TEST(WavepacketSimulation, ConservesNormWhileAdvancing) {
@@ -82,9 +69,10 @@ TEST(WavepacketSimulation, DensityMatchesProbabilityDensity) {
     }
 }
 
+// isovalue = fraction * peak.
 TEST(MarchingCubesAtFraction, EqualsExplicitIsovalue) {
-    const Grid3D g = small_grid();
     WavepacketSimulation sim{demo_config()};
+    const Grid3D& g = sim.grid();
     const std::vector<double> rho = sim.density();
 
     double peak = 0.0;

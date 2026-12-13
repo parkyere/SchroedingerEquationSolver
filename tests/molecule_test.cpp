@@ -6,12 +6,12 @@
 #include <cmath>
 #include <complex>
 #include <cstddef>
-#include <numbers>
 #include <vector>
 
 import ses.field;
 import ses.grid;
 import ses.imaginary_time;
+import ses.lcao;
 import ses.observables;
 import ses.potential;
 import ses.vec;
@@ -89,26 +89,22 @@ TEST(StrippedBenzene, FirstElectronLivesOnTheCarbonsInADeepQuasiBand) {
     // cores. Centers snapped to lattice for reproducible on-point depths.
     const Grid1D ax{-8.0, 8.0, 32};
     const Grid3D g{ax, ax, ax};
-    const double ring_r = 2.63;  // benzene C-C = 1.39 A in bohr
-    const double ch = 2.06;      // C-H bond = 1.09 A in bohr
-    const double kPi = std::numbers::pi;
+    const double ring_r = ses::kBenzeneRingR;
 
     auto ring = [&](double radius) {
-        std::vector<Vec3d> c;
-        for (int i = 0; i < 6; ++i) {
-            const double th = kPi / 3.0 * i;
-            c.push_back(ses::snap_to_grid(
-                g, {radius * std::cos(th), radius * std::sin(th), 0.0}));
+        std::vector<Vec3d> c = ses::hexagon_ring(radius);
+        for (Vec3d& p : c) {
+            p = ses::snap_to_grid(g, p);
         }
         return c;
     };
     const std::vector<Vec3d> carbons = ring(ring_r);
-    const std::vector<Vec3d> hydrogens = ring(ring_r + ch);
+    const std::vector<Vec3d> hydrogens = ring(ring_r + ses::kBenzeneCH);
 
     std::vector<double> v =
-        ses::regularized_coulomb_potential(g, 6.0, carbons);
+        ses::regularized_coulomb_potential(g, ses::kBenzeneZC, carbons);
     const std::vector<double> vh =
-        ses::regularized_coulomb_potential(g, 1.0, hydrogens);
+        ses::regularized_coulomb_potential(g, ses::kBenzeneZH, hydrogens);
     for (std::size_t i = 0; i < v.size(); ++i) {
         v[i] += vh[i];
     }
@@ -135,29 +131,9 @@ TEST(StrippedBenzene, FirstElectronLivesOnTheCarbonsInADeepQuasiBand) {
     EXPECT_LT(hi, -5.0) << "Z = 6 core states, far below hydrogenic scales";
     EXPECT_LT(hi - lo, 1.5) << "a quasi-degenerate carbon-core band";
 
-    auto blob = [&](const Field3D& f, const Vec3d& p) {
-        double acc = 0.0;
-        for (int k = 0; k < g.z.n; ++k) {
-            for (int j = 0; j < g.y.n; ++j) {
-                for (int i = 0; i < g.x.n; ++i) {
-                    const double dx = g.x.coord(i) - p.x;
-                    const double dy = g.y.coord(j) - p.y;
-                    const double dz = g.z.coord(k) - p.z;
-                    if (dx * dx + dy * dy + dz * dz < 0.49) {
-                        acc += std::norm(f(i, j, k));
-                    }
-                }
-            }
-        }
-        return acc;
-    };
-    double on_c = 0.0;
-    double on_h = 0.0;
-    for (int i = 0; i < 6; ++i) {
-        on_c += blob(e0, carbons[static_cast<std::size_t>(i)]);
-        on_h += blob(e0, hydrogens[static_cast<std::size_t>(i)]);
-    }
-    EXPECT_GT(on_c, 10.0 * (on_h + 1e-12))
+    constexpr double kNucleusR = 0.7;
+    EXPECT_GT(ses::probability_near(e0, carbons, kNucleusR),
+              10.0 * (ses::probability_near(e0, hydrogens, kNucleusR) + 1e-12))
         << "Z = 6 wins: the electron sits on the carbon ring";
 }
 

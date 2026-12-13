@@ -90,7 +90,7 @@ TEST(Fft, RealCosineSplitsIntoConjugateBinPair) {
 }
 
 CVec deterministic_signal(std::size_t n) {
-    // Non-symmetric, non-sparse; no RNG per repo rules.
+    // Non-symmetric, non-sparse.
     CVec a(n);
     for (std::size_t i = 0; i < n; ++i) {
         const double x = static_cast<double>(i);

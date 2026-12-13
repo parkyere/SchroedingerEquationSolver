@@ -1,4 +1,4 @@
-// RED: exact 4x4 Heisenberg contracts.
+// Exact 4x4 Heisenberg contracts.
 
 #include <gtest/gtest.h>
 
@@ -7,6 +7,7 @@
 #include <complex>
 #include <cstddef>
 #include <numbers>
+#include <stdexcept>
 #include <vector>
 
 import ses.spinexact;
@@ -313,6 +314,30 @@ TEST(SpinCheby, NegativeTimeStepInvertsForwardEvolution) {
     ses::chebyshev_evolve(s, bx, by, bz, jj, dt);
     ASSERT_NO_THROW(ses::chebyshev_evolve(s, bx, by, bz, jj, -dt));
     EXPECT_LT(max_amp_diff(s, s0), 1e-12);
+}
+
+// J = 0, all up: H psi = 8 Bz psi sits on the spectral bound (x = 1), so the
+// exact answer is the phase exp(-i alpha) and every T_k weighs fully -- the
+// truncated Bessel tail shows undamped. Round-off there grows as alpha^2 eps.
+TEST(SpinCheby, LargeAlphaKeepsTheTailBelowRoundOff) {
+    for (const double alpha : {5.0, 22.0, 100.0}) {
+        ses::SpinState16 s = ses::exact_from_product(product_updown(-1));
+        ses::chebyshev_evolve(s, 0.0, 0.0, 1.0, 0.0, alpha / 8.0);
+        const std::complex<double> want = std::polar(1.0, -alpha);
+        EXPECT_LT(std::abs(s.c[0] - want),
+                  std::max(1e-13, 1e-15 * alpha * alpha))
+            << "alpha = " << alpha;
+    }
+}
+
+TEST(SpinExact, ProductBootRefusesALatticeThatIsNotFourByFour) {
+    ses::SpinLattice l = product_updown(-1);
+    l.nx = 8;
+    l.ny = 2;
+    ASSERT_THROW(ses::exact_from_product(l), std::invalid_argument);
+    l = product_updown(-1);
+    l.s.resize(ses::kExactSites - 1);
+    EXPECT_THROW(ses::exact_from_product(l), std::invalid_argument);
 }
 
 }  // namespace

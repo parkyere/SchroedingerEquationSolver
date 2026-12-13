@@ -6,7 +6,9 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <complex>
 #include <cstddef>
+#include <numbers>
 #include <vector>
 import ses.vec;
 import ses.photon_display;
@@ -14,6 +16,8 @@ import ses.photon_display;
 namespace {
 
 using ses::Vec3d;
+
+constexpr double kLymanAlpha = 0.375;  // 3/8 Ha, 2p -> 1s
 
 // Flash: linear decay with the peak capped at 1/3 (full bright hurt the eye).
 
@@ -31,7 +35,7 @@ TEST(PhotonFlightPool, CapacityCoversThreeOverlappingCascades) {
     EXPECT_EQ(ses::kMaxPhotonFlights, 16);  // 3 x 5-photon Yrast + margin
     ses::PhotonFlightPool pool;
     for (int i = 0; i < ses::kMaxPhotonFlights; ++i) {
-        pool.spawn(ses::PhotonRecord{Vec3d{0.0, 0.0, 1.0}, +1}, 0.375, 120);
+        pool.spawn(ses::PhotonRecord{Vec3d{0.0, 0.0, 1.0}, +1}, kLymanAlpha, 120);
         EXPECT_EQ(pool.count(), i + 1);
     }
 }
@@ -100,8 +104,8 @@ TEST(PhotonFlightPool, OverflowEvictsByFractionSpentNotByAge) {
 
 TEST(PhotonFlightPool, AdvanceExpiresFlightsPastTheirTotal) {
     ses::PhotonFlightPool pool;
-    pool.spawn(ses::PhotonRecord{Vec3d{0.0, 0.0, 1.0}, +1}, 0.375, 2);
-    pool.spawn(ses::PhotonRecord{Vec3d{0.0, 0.0, 1.0}, -1}, 0.375, 120);
+    pool.spawn(ses::PhotonRecord{Vec3d{0.0, 0.0, 1.0}, +1}, kLymanAlpha, 2);
+    pool.spawn(ses::PhotonRecord{Vec3d{0.0, 0.0, 1.0}, -1}, kLymanAlpha, 120);
     pool.advance();
     pool.advance();
     EXPECT_EQ(pool.count(), 2);  // age == total: still drawn
@@ -110,6 +114,31 @@ TEST(PhotonFlightPool, AdvanceExpiresFlightsPastTheirTotal) {
     const ses::PhotonFlightPool::Flight* f = pool.active(0);
     ASSERT_NE(f, nullptr);
     EXPECT_EQ(f->rec.helicity, -1);  // the long flight survives
+}
+
+// Flights live on the wall clock: the same elapsed ticks age them equally
+// whether they come one per call, three per call (slow frames) or with idle
+// calls in between (a display faster than the tick).
+TEST(PhotonFlightPool, AgesByElapsedTicksNotByCalls) {
+    const ses::PhotonRecord rec{Vec3d{0.0, 0.0, 1.0}, +1};
+    ses::PhotonFlightPool even;
+    ses::PhotonFlightPool slow;
+    ses::PhotonFlightPool fast;
+    for (ses::PhotonFlightPool* p : {&even, &slow, &fast}) {
+        p->spawn(rec, kLymanAlpha, 120);
+    }
+    for (int t = 0; t < 60; ++t) {
+        even.advance(1);
+        slow.advance(t % 3 == 0 ? 3 : 0);
+        fast.advance(0);
+        fast.advance(1);
+    }
+    for (const ses::PhotonFlightPool* p : {&even, &slow, &fast}) {
+        ASSERT_EQ(p->count(), 1);
+        EXPECT_EQ(p->active(0)->age_frames, 60);
+    }
+    slow.advance(61);  // past the total in one jump
+    EXPECT_EQ(slow.count(), 0);
 }
 
 // Photon streak: helix e^{i lambda k s} in the (theta_hat, phi_hat) frame,
@@ -122,7 +151,7 @@ TEST(PhotonStreak, FlightConstantsMatchTheUserSpec) {
 }
 
 TEST(PhotonStreak, TravelAddsTheFourWavelengthTail) {
-    for (const double de : {0.375, 0.75, 0.0694}) {
+    for (const double de : {kLymanAlpha, 0.75, 0.0694}) {
         EXPECT_DOUBLE_EQ(ses::photon_travel(de),
                          ses::kPhotonTravel +
                              ses::kPhotonTurns *
@@ -131,11 +160,11 @@ TEST(PhotonStreak, TravelAddsTheFourWavelengthTail) {
 }
 
 TEST(PhotonStreak, LymanAlphaTwoSecondsOthersSameDisplaySpeed) {
-    EXPECT_EQ(ses::photon_flight_frames(0.375), ses::kPhotonFlightTicks);
+    EXPECT_EQ(ses::photon_flight_frames(kLymanAlpha), ses::kPhotonFlightTicks);
     // Constant speed: frames scale with travel (round to whole frames).
     for (const double de : {0.75, 0.486, 0.0694}) {
         const double want = ses::kPhotonFlightTicks * ses::photon_travel(de) /
-                            ses::photon_travel(0.375);
+                            ses::photon_travel(kLymanAlpha);
         EXPECT_NEAR(ses::photon_flight_frames(de), want, 0.51) << de;
     }
     // Softer than Lyman-alpha flies farther -> lives longer; harder shorter.
@@ -144,7 +173,7 @@ TEST(PhotonStreak, LymanAlphaTwoSecondsOthersSameDisplaySpeed) {
 }
 
 TEST(PhotonStreak, WavelengthIsInverseInEnergy) {
-    EXPECT_DOUBLE_EQ(ses::photon_display_wavelength(0.375), 25.0);
+    EXPECT_DOUBLE_EQ(ses::photon_display_wavelength(kLymanAlpha), 25.0);
     EXPECT_DOUBLE_EQ(ses::photon_display_wavelength(0.75), 12.5);
 }
 
@@ -162,7 +191,7 @@ TEST(PhotonStreak, AlphaHoldsThenFadesToZero) {
 }
 
 TEST(PhotonStreak, HelixTwistSenseFollowsHelicity) {
-    const double de = 0.375;  // lambda_display = 25 Bohr, tail = 100
+    const double de = kLymanAlpha;
     for (const int lam : {+1, -1}) {
         const ses::PhotonRecord ph{Vec3d{0.0, 0.0, 1.0}, lam};
         const auto v = ses::photon_streak_vertices(ph, de, 0.5);
@@ -186,7 +215,9 @@ TEST(PhotonStreak, HelixTwistSenseFollowsHelicity) {
         EXPECT_NEAR(head.y, 0.0, 1e-9);
         // ...and the fully-unspooled tail start sits 4 whole turns behind:
         // same phase, same +R x_hat transverse.
-        EXPECT_NEAR(v[0].z, sh - ses::kPhotonTurns * 25.0, 1e-9);
+        EXPECT_NEAR(v[0].z,
+                    sh - ses::kPhotonTurns * ses::photon_display_wavelength(de),
+                    1e-9);
         EXPECT_NEAR(v[0].x, ses::kPhotonStreakRadius, 1e-9);
         EXPECT_NEAR(v[0].y, 0.0, 1e-9);
         // Screw sense: along +n the field of helicity lam rotates th -> -lam ph
@@ -204,14 +235,14 @@ TEST(PhotonStreak, HelixTwistSenseFollowsHelicity) {
 // the head, and the same screw sense about n as on the z axis -- also in the
 // lower hemisphere, where a frame built from |n_z| would turn the other way.
 TEST(PhotonStreak, TiltedDirectionsKeepTheFrameAndTheScrewSense) {
-    const double de = 0.375;
+    const double de = kLymanAlpha;
     const double sh = 0.5 * ses::photon_travel(de);
     struct Dir {
         double theta;
         double phi;
     };
     for (const Dir d : {Dir{0.6, 0.9}, Dir{1.3, -2.2}, Dir{2.4, 0.4},
-                        Dir{2.9, 3.0}, Dir{1.5707963267948966, 1.0}}) {
+                        Dir{2.9, 3.0}, Dir{0.5 * std::numbers::pi, 1.0}}) {
         const Vec3d n{std::sin(d.theta) * std::cos(d.phi),
                       std::sin(d.theta) * std::sin(d.phi), std::cos(d.theta)};
         const Vec3d th{std::cos(d.theta) * std::cos(d.phi),
@@ -249,10 +280,35 @@ TEST(PhotonStreak, TiltedDirectionsKeepTheFrameAndTheScrewSense) {
     }
 }
 
+// The drawn field is the sampled photon's own polarization,
+// Re[e_lambda(n) e^{i k (s - s_head)}], poles included.
+TEST(PhotonStreak, TheHelixIsTheSampledPolarizationVector) {
+    const double de = kLymanAlpha;
+    const double k = 2.0 * std::numbers::pi / ses::photon_display_wavelength(de);
+    const double sh = 0.5 * ses::photon_travel(de);
+    const double amp = std::sqrt(2.0) * ses::kPhotonStreakRadius;  // |Re e| = 1/sqrt 2
+    for (const Vec3d& n : {Vec3d{0.0, 0.0, 1.0}, Vec3d{0.0, 0.0, -1.0},
+                           Vec3d{0.36, 0.48, 0.8}, Vec3d{-0.8, 0.36, -0.48}}) {
+        for (const int lam : {+1, -1}) {
+            const auto v =
+                ses::photon_streak_vertices(ses::PhotonRecord{n, lam}, de, 0.5);
+            const auto e = ses::helicity_vector(n, lam);
+            for (std::size_t i = 0; i + 1 < v.size(); ++i) {
+                const double s = ses::dot(v[i], n);
+                const std::complex<double> ph = std::polar(amp, k * (s - sh));
+                const Vec3d want{(e.x * ph).real(), (e.y * ph).real(),
+                                 (e.z * ph).real()};
+                EXPECT_NEAR(ses::length(v[i] - s * n - want), 0.0, 1e-9)
+                    << "n_z " << n.z << " lam " << lam << " i " << i;
+            }
+        }
+    }
+}
+
 TEST(PhotonStreak, TipIsOnAxisAheadAndTailAnchorsAtTheNucleus) {
     const ses::PhotonRecord ph{Vec3d{0.0, 0.0, 1.0}, +1};
     // Early flight (head < tail length): still anchored at the nucleus.
-    const auto early = ses::photon_streak_vertices(ph, 0.375, 0.1);
+    const auto early = ses::photon_streak_vertices(ph, kLymanAlpha, 0.1);
     ASSERT_FALSE(early.empty());
     EXPECT_NEAR(early.front().z, 0.0, 1e-9);
     // The tip is on-axis, strictly ahead of every body vertex.
@@ -262,9 +318,9 @@ TEST(PhotonStreak, TipIsOnAxisAheadAndTailAnchorsAtTheNucleus) {
         EXPECT_LT(early[i].z, tip.z);
     }
     // Full flight reaches past the wavelength-scaled travel.
-    const auto done = ses::photon_streak_vertices(ph, 0.375, 1.0);
+    const auto done = ses::photon_streak_vertices(ph, kLymanAlpha, 1.0);
     ASSERT_FALSE(done.empty());
-    EXPECT_GE(done.back().z, ses::photon_travel(0.375));
+    EXPECT_GE(done.back().z, ses::photon_travel(kLymanAlpha));
 }
 
 // A vanishing photon energy unrolls an unbounded tail (lambda ~ 1/dE): the

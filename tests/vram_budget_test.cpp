@@ -1,8 +1,4 @@
-// RED: pick the resident eigenstate-atlas precision that fits GPU VRAM.
-// Overflowing fp32 pages into WDDM shared RAM -> framerate collapse, so fall to fp16.
-// Decision is pure integer arithmetic (this function); the VK_EXT_memory_budget
-// query that feeds it is the untested Humble-Object shell (app/src/main.cpp).
-
+// Pure integer decision; the probe is ses.vk.vram_probe (untested shell).
 
 #include <gtest/gtest.h>
 
@@ -17,7 +13,7 @@ using ses::GpuPrecision;
 
 // Real workload: the n<=6 manifold at 256^3.
 constexpr int kNumStates = 91;
-constexpr std::int64_t kBytesPerStateFp32 = 134217728;  // 256^3 * 2 floats * 4 B
+constexpr std::int64_t kBytesPerStateFp32 = 256LL * 256 * 256 * 2 * 4;  // complex fp32
 constexpr std::int64_t kHeadroom = 512LL * 1024 * 1024;  // textures/fbo/working
 constexpr std::int64_t kGiB = 1024LL * 1024 * 1024;
 

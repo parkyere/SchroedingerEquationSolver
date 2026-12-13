@@ -32,6 +32,23 @@ TEST(PhaseColormap, ComponentsStayInRange) {
     }
 }
 
+// Known answers: +-pi red, 0 cyan, and the turn's sense (+pi/2 violet,
+// -pi/2 yellow-green).
+TEST(PhaseColormap, AnchorsTheWheelAndItsSense) {
+    struct Anchor {
+        double theta;
+        Rgb want;
+    };
+    for (const Anchor& a : {Anchor{-kPi, {1.0, 0.0, 0.0}}, Anchor{0.0, {0.0, 1.0, 1.0}},
+                            Anchor{0.5 * kPi, {0.5, 0.0, 1.0}},
+                            Anchor{-0.5 * kPi, {0.5, 1.0, 0.0}}}) {
+        const Rgb c = ses::phase_color(a.theta);
+        EXPECT_NEAR(c.r, a.want.r, 1e-12) << a.theta;
+        EXPECT_NEAR(c.g, a.want.g, 1e-12) << a.theta;
+        EXPECT_NEAR(c.b, a.want.b, 1e-12) << a.theta;
+    }
+}
+
 TEST(PhaseColormap, DistinguishesOppositePhases) {
     const Rgb a = ses::phase_color(0.0);
     const Rgb b = ses::phase_color(kPi);

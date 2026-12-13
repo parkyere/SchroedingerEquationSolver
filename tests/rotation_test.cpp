@@ -15,7 +15,9 @@ import ses.observables;
 import ses.grid;
 import ses.vec;
 import ses.field;
+import ses.wavepacket;
 
+#define SES_TEST_UTIL_HARMONIC
 #include "test_util.h"
 
 namespace {
@@ -23,43 +25,26 @@ namespace {
 using ses_test::max_abs_diff;
 
 using ses::Field3D;
-using ses::Grid1D;
 using ses::Grid3D;
 
-Grid3D cube(double half, int n) {
-    const Grid1D a{-half, half, n};
-    return Grid3D{a, a, a};
-}
+const Grid3D kGrid = ses_test::cube(-16.0, 16.0, 64);
 
-Field3D blob(const Grid3D& g, double x0, double y0, double sigma) {
-    Field3D f{g};
-    for (int k = 0; k < g.z.n; ++k) {
-        for (int j = 0; j < g.y.n; ++j) {
-            for (int i = 0; i < g.x.n; ++i) {
-                const double x = g.x.coord(i) - x0;
-                const double y = g.y.coord(j) - y0;
-                const double z = g.z.coord(k);
-                const double e =
-                    std::exp(-(x * x + y * y + z * z) / (2.0 * sigma * sigma));
-                f(i, j, k) = std::complex<double>{e, 0.0};
-            }
-        }
-    }
-    ses::normalize(f);
-    return f;
+// exp(-|r - (x0, y0, 0)|^2 / (2 sigma^2)), normalized.
+Field3D blob(double x0, double y0, double sigma) {
+    const double s = sigma / std::sqrt(2.0);
+    return ses::gaussian_wavepacket(kGrid, ses::Vec3d{x0, y0, 0.0},
+                                    ses::Vec3d{s, s, s}, ses::Vec3d{});
 }
 
 TEST(RotateZ, ConservesNormExactly) {
-    const Grid3D g = cube(16.0, 64);
-    Field3D f = blob(g, 4.0, 0.0, 1.5);
+    Field3D f = blob(4.0, 0.0, 1.5);
     const double n0 = ses::norm_sq(f);
     ses::rotate_z(f, 0.6);
     EXPECT_NEAR(ses::norm_sq(f), n0, 1e-11);
 }
 
 TEST(RotateZ, MeanPositionRotates) {
-    const Grid3D g = cube(16.0, 64);
-    Field3D f = blob(g, 4.0, 0.0, 1.5);
+    Field3D f = blob(4.0, 0.0, 1.5);
     const double theta = 0.6;
     ses::rotate_z(f, theta);
     const ses::Vec3d r = ses::mean_position(f);
@@ -69,7 +54,7 @@ TEST(RotateZ, MeanPositionRotates) {
 }
 
 TEST(RotateZ, ZSymmetricFieldIsInvariant) {
-    const Grid3D g = cube(16.0, 64);
+    const Grid3D& g = kGrid;
     Field3D f{g};
     for (int k = 0; k < g.z.n; ++k) {
         for (int j = 0; j < g.y.n; ++j) {
@@ -88,8 +73,7 @@ TEST(RotateZ, ZSymmetricFieldIsInvariant) {
 }
 
 TEST(RotateAxis, AgreesWithRotateZForAxisTwo) {
-    const Grid3D g = cube(16.0, 64);
-    Field3D a = blob(g, 3.0, 1.0, 1.6);
+    Field3D a = blob(3.0, 1.0, 1.6);
     Field3D b = a;
     ses::rotate_z(a, 0.5);
     ses::rotate_axis(b, 2, 0.5);
@@ -97,8 +81,7 @@ TEST(RotateAxis, AgreesWithRotateZForAxisTwo) {
 }
 
 TEST(RotateAxis, AboutXRotatesInTheYZPlane) {
-    const Grid3D g = cube(16.0, 64);
-    Field3D f = blob(g, 0.0, 4.0, 1.5);
+    Field3D f = blob(0.0, 4.0, 1.5);
     const double theta = 0.6;
     const double n0 = ses::norm_sq(f);
     ses::rotate_axis(f, 0, theta);
@@ -110,7 +93,7 @@ TEST(RotateAxis, AboutXRotatesInTheYZPlane) {
 }
 
 TEST(RotateAxis, AboutYConservesNormAndLeavesAYSymmetricFieldInvariant) {
-    const Grid3D g = cube(16.0, 64);
+    const Grid3D& g = kGrid;
     Field3D f{g};
     for (int k = 0; k < g.z.n; ++k) {
         for (int j = 0; j < g.y.n; ++j) {
@@ -133,8 +116,7 @@ TEST(RotateAxis, AboutYConservesNormAndLeavesAYSymmetricFieldInvariant) {
 // Right-handed about +y turns z toward x, so a blob on +x moves toward -z.
 // The y-symmetric field above is blind to that sign.
 TEST(RotateAxis, AboutYRotatesInTheZXPlaneRightHanded) {
-    const Grid3D g = cube(16.0, 64);
-    Field3D f = blob(g, 4.0, 0.0, 1.5);
+    Field3D f = blob(4.0, 0.0, 1.5);
     const double theta = 0.6;
     ses::rotate_axis(f, 1, theta);
     const ses::Vec3d r = ses::mean_position(f);
@@ -144,8 +126,7 @@ TEST(RotateAxis, AboutYRotatesInTheZXPlaneRightHanded) {
 }
 
 TEST(RotateZ, ComposesAdditively) {
-    const Grid3D g = cube(16.0, 64);
-    Field3D a = blob(g, 3.0, 1.0, 1.6);
+    Field3D a = blob(3.0, 1.0, 1.6);
     Field3D b = a;
     ses::rotate_z(a, 0.3);
     ses::rotate_z(a, 0.4);

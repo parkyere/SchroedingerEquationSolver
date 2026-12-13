@@ -5,10 +5,13 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <numbers>
+#include <random>
 #include <vector>
 
 import ses.scenario.molecular_seed;
@@ -131,6 +134,49 @@ TEST(MolecularSeed, RandomIsNormalizedDeterministicAndArbitrary) {
     }
     EXPECT_LT(std::abs(ov) / self, 0.9)
         << "a random shape is not an inversion eigenstate";
+}
+
+// The field is the cell-by-cell sum of five Gaussians, whatever the evaluation
+// order: same draws, exp of the full r^2 per cell.
+TEST(MolecularSeed, RandomMatchesTheDirectBlobSum) {
+    const Grid3D g = grid();
+    const std::uint64_t seed = 11;
+    const Field3D f = random_molecular_seed(g, seed);
+
+    std::mt19937_64 rng{seed};
+    std::uniform_real_distribution<double> pos(-1.0, 1.0);
+    std::uniform_real_distribution<double> phase(0.0, 2.0 * std::numbers::pi);
+    std::uniform_real_distribution<double> amp(0.5, 1.0);
+    struct Blob {
+        Vec3d c;
+        std::complex<double> w;
+    };
+    std::vector<Blob> blobs(5);
+    for (Blob& b : blobs) {
+        b.c.x = 0.30 * 8.0 * pos(rng);
+        b.c.y = 0.30 * 8.0 * pos(rng);
+        b.c.z = 0.30 * 8.0 * pos(rng);
+        const double ph = phase(rng);
+        b.w = amp(rng) * std::complex<double>{std::cos(ph), std::sin(ph)};
+    }
+    Field3D want{g};
+    for (int k = 0; k < g.z.n; ++k) {
+        for (int j = 0; j < g.y.n; ++j) {
+            for (int i = 0; i < g.x.n; ++i) {
+                const Vec3d r{g.x.coord(i), g.y.coord(j), g.z.coord(k)};
+                for (const Blob& b : blobs) {
+                    want(i, j, k) +=
+                        b.w * std::exp(-ses::dot(r - b.c, r - b.c) / 25.0);
+                }
+            }
+        }
+    }
+    ses::normalize(want);
+    double worst = 0.0;
+    for (std::size_t n = 0; n < want.data().size(); ++n) {
+        worst = std::max(worst, std::abs(want.data()[n] - f.data()[n]));
+    }
+    EXPECT_LT(worst, 1e-14);
 }
 
 TEST(MolecularSeed, SeedsRelaxToTheOrderedH2plusOrbitals) {

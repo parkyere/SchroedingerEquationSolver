@@ -94,6 +94,7 @@ set(SES_SCENARIO_CORE_TESTS
     kepler_test.cpp
     lcao_test.cpp
     molecular_seed_test.cpp
+    panel_model_test.cpp
     scheduler_test.cpp
     state_ladder_test.cpp
 )
@@ -101,21 +102,33 @@ set(SES_SCENARIO_CORE_TESTS
 # GPU layers are configured (scenario/ gates ses_scenario on SES_BUILD_GPU).
 set(SES_SCENARIO_TESTS
     anderson1d_test.cpp
+    base_director_test.cpp
     benzene_director_test.cpp
     billiard2d_test.cpp
+    bloch1d_director_test.cpp
     bouncer1d_test.cpp
     carpet1d_test.cpp
     corral2d_director_test.cpp
     doubleslit2d_director_test.cpp
     doublewell1d_director_test.cpp
     harmonic1d_director_test.cpp
+    harmonic_director_test.cpp
+    hydrogen_director_test.cpp
     landau2d_director_test.cpp
+    lattice2d_director_test.cpp
     molecule_director_test.cpp
+    ptwell1d_director_test.cpp
     qdot2d_director_test.cpp
     qpc2d_test.cpp
     rutherford3d_director_test.cpp
     spin_director_test.cpp
     time_scale_realtime_test.cpp
+    tunneling_director_test.cpp
+    tunneling1d_director_test.cpp
+)
+# Device-free renderer decisions (ses_viz: same gate).
+set(SES_VIZ_TESTS
+    scene_renderer_test.cpp
 )
 
 add_executable(sesolver_tests ${SES_CORE_TESTS} ${SES_SCENARIO_CORE_TESTS})
@@ -132,6 +145,10 @@ if(TARGET ses_scenario)
 else()
     message(STATUS "SES_BUILD_GPU=OFF - director-contract tests skipped (no ses_scenario).")
 endif()
+if(TARGET ses_viz)
+    target_sources(sesolver_tests PRIVATE ${SES_VIZ_TESTS})
+    target_link_libraries(sesolver_tests PRIVATE ses_viz)
+endif()
 target_compile_features(sesolver_tests PRIVATE cxx_std_20)
 # _CRT_SECURE_NO_WARNINGS: MSVC std::getenv (the pool-width override check).
 if(MSVC)
@@ -139,18 +156,40 @@ if(MSVC)
 endif()
 
 include(GoogleTest)
-gtest_discover_tests(sesolver_tests)
+# A suite whose source file opens a Vulkan device takes the lock VkCheck and
+# Arc.* take; read from the sources, so no name convention to forget.
+get_target_property(_sources sesolver_tests SOURCES)
+set(_gpu_suites "")
+foreach(_src IN LISTS _sources)
+    file(READ ${_src} _text)
+    if(_text MATCHES "ses_vk::DeviceContext ctx")
+        string(REGEX MATCHALL "\nTEST(_F)?\\([A-Za-z0-9_]+" _heads "${_text}")
+        list(TRANSFORM _heads REPLACE "\nTEST(_F)?\\(([A-Za-z0-9_]+)" "\\2.*")
+        list(APPEND _gpu_suites ${_heads})
+    endif()
+endforeach()
+if(_gpu_suites)
+    list(REMOVE_DUPLICATES _gpu_suites)
+    list(JOIN _gpu_suites ":" _gpu_filter)
+    gtest_discover_tests(sesolver_tests TEST_FILTER "-${_gpu_filter}")
+    gtest_discover_tests(sesolver_tests TEST_FILTER "${_gpu_filter}"
+        PROPERTIES LABELS "gpu" RESOURCE_LOCK gpu)
+else()
+    gtest_discover_tests(sesolver_tests)
+endif()
 
 # The pool's determinism contract (bitwise results independent of the worker
 # count): rerun the pool-sensitive pinned-value suites at two other widths.
-# ParallelWorkers.* (matched by Parallel*) asserts the width took effect; an
-# empty selection (a renamed suite) fails instead of passing vacuously.
+# ParallelWorkers.* (in Parallel*) asserts the width took effect. One entry per
+# suite: an empty selection (a renamed suite) fails instead of passing vacuously.
 foreach(_w IN ITEMS 1 3)
-    add_test(NAME sesolver_tests.workers${_w}
-             COMMAND sesolver_tests
-                 --gtest_filter=Parallel*:Fft3*:PropagatorTables*:ImaginaryTables*:Fft.*)
-    set_tests_properties(sesolver_tests.workers${_w} PROPERTIES
-        ENVIRONMENT "SES_PARALLEL_WORKERS=${_w}"
-        FAIL_REGULAR_EXPRESSION "Running 0 tests"
-        LABELS "pool")
+    foreach(_suite IN ITEMS Parallel* Fft3 PropagatorTables ImaginaryTables Fft Field3D)
+        string(REPLACE "*" "" _name ${_suite})
+        add_test(NAME sesolver_tests.workers${_w}.${_name}
+                 COMMAND sesolver_tests --gtest_filter=${_suite}.*)
+        set_tests_properties(sesolver_tests.workers${_w}.${_name} PROPERTIES
+            ENVIRONMENT "SES_PARALLEL_WORKERS=${_w}"
+            FAIL_REGULAR_EXPRESSION "Running 0 tests"
+            LABELS "pool")
+    endforeach()
 endforeach()

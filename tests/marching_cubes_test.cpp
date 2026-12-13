@@ -1,4 +1,4 @@
-// RED: marching_cubes isosurface + probability_density bridge.
+// marching_cubes isosurface + probability_density bridge.
 // Convention: surface encloses field > isovalue; normals point OUTWARD (down-gradient).
 
 
@@ -50,15 +50,6 @@ double two_blob_field(double x, double y, double z) {
     const double d1 = (x + 1.25) * (x + 1.25) + y * y + z * z;
     const double d2 = (x - 1.25) * (x - 1.25) + (y - 0.3) * (y - 0.3) + z * z;
     return std::exp(-d1) + std::exp(-d2);
-}
-
-double vec_len(const Vec3d& v) { return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z); }
-
-double triangle_area(const Vec3d& a, const Vec3d& b, const Vec3d& c) {
-    const Vec3d u{b.x - a.x, b.y - a.y, b.z - a.z};
-    const Vec3d w{c.x - a.x, c.y - a.y, c.z - a.z};
-    const Vec3d cr{u.y * w.z - u.z * w.y, u.z * w.x - u.x * w.z, u.x * w.y - u.y * w.x};
-    return 0.5 * vec_len(cr);
 }
 
 // Every undirected edge of a closed triangle soup must appear exactly twice.
@@ -134,7 +125,7 @@ TEST(MarchingCubes, SphereVerticesLieOnTheSphere) {
     const Mesh mesh = ses::marching_cubes(sample(g, sphere_field), g, 0.0);
     ASSERT_GT(mesh.vertices.size(), 100u);
     for (const Vec3d& v : mesh.vertices) {
-        EXPECT_NEAR(vec_len(v), 1.2, 0.02);
+        EXPECT_NEAR(length(v), 1.2, 0.02);
     }
 }
 
@@ -143,7 +134,8 @@ TEST(MarchingCubes, SphereAreaMatchesAnalytic) {
     const Mesh mesh = ses::marching_cubes(sample(g, sphere_field), g, 0.0);
     double area = 0.0;
     for (std::size_t t = 0; t + 2 < mesh.vertices.size(); t += 3) {
-        area += triangle_area(mesh.vertices[t], mesh.vertices[t + 1], mesh.vertices[t + 2]);
+        const Vec3d& a = mesh.vertices[t];
+        area += 0.5 * length(cross(mesh.vertices[t + 1] - a, mesh.vertices[t + 2] - a));
     }
     const double analytic = 4.0 * std::numbers::pi * 1.44;
     EXPECT_NEAR(area, analytic, 0.02 * analytic);
@@ -168,10 +160,8 @@ TEST(MarchingCubes, NormalsPointOutwardAndAreUnit) {
     for (std::size_t i = 0; i < mesh.vertices.size(); ++i) {
         const Vec3d& v = mesh.vertices[i];
         const Vec3d& n = mesh.normals[i];
-        EXPECT_NEAR(vec_len(n), 1.0, 1e-9);
-        const double r = vec_len(v);
-        const double dot = (n.x * v.x + n.y * v.y + n.z * v.z) / r;
-        EXPECT_GT(dot, 0.9);
+        EXPECT_NEAR(length(n), 1.0, 1e-9);
+        EXPECT_GT(dot(n, v) / length(v), 0.9);
     }
 }
 

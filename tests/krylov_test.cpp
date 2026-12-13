@@ -256,76 +256,65 @@ TEST(RitzEnergy, InvertsThePropagatorEigenvalue) {
     EXPECT_NEAR(ses::ritz_energy(std::exp(-0.3 * 2.0), 2.0), 0.3, 1e-12);
 }
 
-TEST(KrylovRitz, FullBasisRecoversTheDominantPairExactly) {
-    // U = diag(4, 2, 1); exact Lanczos from (1,1,1)/sqrt3 by hand.
-    const std::vector<double> lam{4.0, 2.0, 1.0};
+// Exact Lanczos columns of U = diag(4, 2, 1) from (1,1,1)/sqrt3, by hand.
+const std::vector<double> kDiagU{4.0, 2.0, 1.0};
+
+struct HandLanczos {
     std::vector<std::vector<double>> q;
-    std::vector<double> w{1.0, 1.0, 1.0};
-    ses::KrylovRitz kr(3);
-    for (int j = 0; j < 3; ++j) {
-        const double n = std::sqrt(dot(w, w));
-        for (double& v : w) {
-            v /= n;
-        }
-        q.push_back(w);
-        for (std::size_t i = 0; i < 3; ++i) {
-            w[i] = lam[i] * q.back()[i];
-        }
-        std::vector<double> h;
-        for (const std::vector<double>& b : q) {
-            const double c = dot(b, w);
-            h.push_back(c);
+    ses::KrylovRitz kr{3};
+
+    explicit HandLanczos(int columns) {
+        std::vector<double> w{1.0, 1.0, 1.0};
+        for (int j = 0; j < columns; ++j) {
+            const double n = std::sqrt(dot(w, w));
+            for (double& v : w) {
+                v /= n;
+            }
+            q.push_back(w);
             for (std::size_t i = 0; i < 3; ++i) {
-                w[i] -= c * b[i];
+                w[i] = kDiagU[i] * q.back()[i];
+            }
+            std::vector<double> h;
+            for (const std::vector<double>& b : q) {
+                const double c = dot(b, w);
+                h.push_back(c);
+                for (std::size_t i = 0; i < 3; ++i) {
+                    w[i] -= c * b[i];
+                }
+            }
+            kr.record(h, std::sqrt(dot(w, w)));
+        }
+    }
+
+    std::vector<double> ritz_vector(const ses::RitzPair& p) const {
+        std::vector<double> x(3, 0.0);
+        for (std::size_t j = 0; j < q.size(); ++j) {
+            for (std::size_t i = 0; i < 3; ++i) {
+                x[i] += p.y[j] * q[j][i];
             }
         }
-        kr.record(h, std::sqrt(dot(w, w)));
+        return x;
     }
-    EXPECT_TRUE(kr.full());
-    const ses::RitzPair p = kr.top();
+};
+
+TEST(KrylovRitz, FullBasisRecoversTheDominantPairExactly) {
+    const HandLanczos lanczos(3);
+    EXPECT_TRUE(lanczos.kr.full());
+    const ses::RitzPair p = lanczos.kr.top();
     EXPECT_NEAR(p.theta, 4.0, 1e-12);
     EXPECT_LT(p.residual, 1e-10);
-    std::vector<double> x(3, 0.0);
-    for (std::size_t j = 0; j < 3; ++j) {
-        for (std::size_t i = 0; i < 3; ++i) {
-            x[i] += p.y[j] * q[j][i];
-        }
-    }
-    EXPECT_NEAR(std::abs(x[0]), 1.0, 1e-10);
+    EXPECT_NEAR(std::abs(lanczos.ritz_vector(p)[0]), 1.0, 1e-10);
 }
 
 TEST(KrylovRitz, APartialBasisReportsTheResidualOfItsRitzVector) {
-    // Two Lanczos columns of U = diag(4, 2, 1) from (1,1,1)/sqrt3: the
-    // reported residual is ||U x - theta x|| / theta of x = sum y_j q_j.
-    const std::vector<double> lam{4.0, 2.0, 1.0};
-    std::vector<std::vector<double>> q;
-    std::vector<double> w{1.0, 1.0, 1.0};
-    ses::KrylovRitz kr(3);
-    for (int j = 0; j < 2; ++j) {
-        const double n = std::sqrt(dot(w, w));
-        for (double& v : w) {
-            v /= n;
-        }
-        q.push_back(w);
-        for (std::size_t i = 0; i < 3; ++i) {
-            w[i] = lam[i] * q.back()[i];
-        }
-        std::vector<double> h;
-        for (const std::vector<double>& b : q) {
-            const double c = dot(b, w);
-            h.push_back(c);
-            for (std::size_t i = 0; i < 3; ++i) {
-                w[i] -= c * b[i];
-            }
-        }
-        kr.record(h, std::sqrt(dot(w, w)));
-    }
-    EXPECT_FALSE(kr.full());
-    const ses::RitzPair p = kr.top();
+    // residual = ||U x - theta x|| / theta of x = sum y_j q_j.
+    const HandLanczos lanczos(2);
+    EXPECT_FALSE(lanczos.kr.full());
+    const ses::RitzPair p = lanczos.kr.top();
+    const std::vector<double> x = lanczos.ritz_vector(p);
     std::vector<double> r(3, 0.0);
     for (std::size_t i = 0; i < 3; ++i) {
-        const double xi = p.y[0] * q[0][i] + p.y[1] * q[1][i];
-        r[i] = (lam[i] - p.theta) * xi;
+        r[i] = (kDiagU[i] - p.theta) * x[i];
     }
     const double direct = std::sqrt(dot(r, r)) / p.theta;
     EXPECT_GT(direct, 0.1);  // far from converged: the formula is on the line

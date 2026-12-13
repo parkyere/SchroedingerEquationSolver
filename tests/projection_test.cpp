@@ -1,4 +1,4 @@
-// RED: orbital-free angular-decomposition projection.
+// Orbital-free angular-decomposition projection.
 // Reorg identity: |n>=(u_nl/r)Y_lm reorganizes <n|psi> = sum_j u_nl[j] g_lm[c][j],
 // which must EQUAL the direct inner product to ~1e-12 (same sum reassociated).
 // Oracle = fill_orbital((u/r)Y_lm).
@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <numbers>
 #include <vector>
 import ses.projection;
 import ses.radial;
@@ -80,8 +81,10 @@ TEST(RadialAngularProjection, OriginAndRmaxShape) {
         psi(24, 24, 24) = std::complex<double>{1.0, 0.0};
         const ses::RadialAngularProjection proj =
             ses::project_radial_angular(psi, rg, u_by_level, states, 5);
-        // l=0 origin cell deposits weight 1/h into bin 0 only.
-        EXPECT_GT(std::abs(proj.g_lm[static_cast<std::size_t>(ses::lm_index(0, 0))][0]), 0.0);
+        // l=0 origin cell deposits psi dV Y_00 / h into bin 0 only.
+        EXPECT_DOUBLE_EQ(
+            proj.g_lm[static_cast<std::size_t>(ses::lm_index(0, 0))][0].real(),
+            g.cell_volume() / (2.0 * std::sqrt(std::numbers::pi) * rg.h()));
         for (int jr = 1; jr < rg.n; ++jr) {
             EXPECT_EQ(std::abs(proj.g_lm[static_cast<std::size_t>(ses::lm_index(0, 0))]
                                        [static_cast<std::size_t>(jr)]),
@@ -242,10 +245,8 @@ TEST(RadialAngularProjection, StaticRadialBinIndex) {
     EXPECT_EQ(idx.bin_off, idx2.bin_off);
 }
 
-// GO/NO-GO for the GPU deposit: the GPU accumulates each bin's g_lm in fp32 (one
-// workgroup per bin). Does fp32-per-bin stay under the vkcheck ~1e-4 tolerance even
-// on the adversarial continuum case? CPU sim is conservative (sequential float,
-// u-dot in double). GO -> fp32-per-bin; NO-GO -> fp32 partials summed in double.
+// CONTRACT: fp32 per-bin accumulation (project_deposit.comp.slang) vs fp64 stays
+// under the vkcheck 1e-4; sequential float is the conservative sum.
 namespace {
 double fp32_accum_worst_rel(const ses::Field3D& psi, const ses::RadialGrid& rg,
                             const std::vector<std::vector<double>>& u_by_level,
@@ -343,7 +344,7 @@ TEST(RadialAngularProjection, Fp32PerBinAccumulationHoldsTolerance) {
             }
     const double e_continuum = fp32_accum_worst_rel(plane, rg, u_by_level, states);
 
-    std::printf("[fp32-per-bin go/no-go] bound rel err = %.3e, continuum rel err = %.3e\n",
+    std::printf("[fp32-per-bin] bound rel err = %.3e, continuum rel err = %.3e\n",
                 e_bound, e_continuum);
     EXPECT_LT(e_bound, 1e-4);
     EXPECT_LT(e_continuum, 1e-4);

@@ -54,9 +54,7 @@ TEST(ImaginaryTime, FindsSoftCoulombBoundState) {
     EXPECT_NEAR(ses::mean_position(psi), 0.0, 1e-6);
 }
 
-// relax() IS the Strang step of the public blocks -- half weight, transform,
-// kinetic weight, inverse, half weight, renormalize -- bit for bit. Pins the
-// result ahead of a change in how the propagator holds its FFT tables.
+// relax() == Strang step of the public blocks + renormalize, bitwise.
 TEST(ImaginaryTime, RelaxIsTheStrangStepOfThePublicBlocksBitwise) {
     const std::vector<double> v = ses::harmonic_potential(kGrid, 1.0, 0.0);
     const double dtau = 0.005;

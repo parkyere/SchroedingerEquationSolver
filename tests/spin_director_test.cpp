@@ -6,9 +6,11 @@
 #include <algorithm>
 #include <cmath>
 #include <numbers>
+#include <string>
 
 import ses.scenario.spin_director;
 import ses.scenario.spins_director;
+import ses.vk.device;
 
 namespace {
 
@@ -183,6 +185,74 @@ TEST(SpinDirector, SpinEchoDisarmsRfAndPausedFramesPreserveStaticDisplay) {
     // Paused frame (no tick): static Bloch display must not invalidate accumulation.
     d.run_frame();
     EXPECT_FALSE(d.take_volume_written());
+}
+
+// overlay_curve() is valid from construction, like every other scene's.
+TEST(SpinsDirector, ArrowsExistBeforeTheFirstFrame) {
+    const ses_shell::SpinsDirector d;
+    for (int site = 0; site < ses_shell::kSlN * ses_shell::kSlN; ++site) {
+        EXPECT_EQ(d.overlay_curve(3 * site + 2).count, 2) << "site " << site;
+    }
+}
+
+// A measurement the GPU refused measured nothing: no tally in the title, and
+// the spins stay as they were.
+TEST(SpinsDirector, GpuRefusedExactMeasurementIsNotReportedAsMeasured) {
+    ses_vk::DeviceContext ctx;
+    const ses_vk::Boot boot = ctx.create(false);
+    if (boot == ses_vk::Boot::no_driver) {
+        GTEST_SKIP() << "no Vulkan driver";
+    }
+    ASSERT_EQ(boot, ses_vk::Boot::ok);
+    ses_shell::SpinsDirector d;
+    ses_shell::SpinsApi* s = d.spins();
+    d.init_compute(ctx, true, 0);
+    s->seed_ferro();
+    s->set_exact(true);
+    ASSERT_NE(d.title_text().find("(GPU)"), std::string::npos)
+        << d.title_text();
+    const double m0 = s->magnetization();
+
+    ctx.fault.begin_fail_after = 1;  // n -> z rotation passes, sampling fails
+    d.measure_now();
+    EXPECT_LT(ctx.fault.begin_fail_after, 0) << "fault not consumed";
+    ctx.fault.begin_fail_after = -1;
+    EXPECT_FALSE(ctx.device_lost);
+    EXPECT_EQ(d.title_text().find("measured:"), std::string::npos)
+        << d.title_text();
+    EXPECT_NEAR(s->magnetization(), m0, 1e-5);
+
+    d.measure_now();
+    EXPECT_NE(d.title_text().find("measured:"), std::string::npos)
+        << d.title_text();
+    d.release_gpu();
+}
+
+// A seed whose upload loses the device continues on the CPU from THAT seed,
+// not from the engine's previous Bloch vectors.
+TEST(SpinsDirector, GpuLossDuringASeedUploadKeepsTheSeed) {
+    for (const bool exact : {false, true}) {
+        ses_vk::DeviceContext ctx;
+        const ses_vk::Boot boot = ctx.create(false);
+        if (boot == ses_vk::Boot::no_driver) {
+            GTEST_SKIP() << "no Vulkan driver";
+        }
+        ASSERT_EQ(boot, ses_vk::Boot::ok);
+        ses_shell::SpinsDirector d;
+        ses_shell::SpinsApi* s = d.spins();
+        d.init_compute(ctx, true, 0);
+        s->set_exact(exact);
+        d.run_frame();
+        ASSERT_LT(s->magnetization(), 0.9) << "random boot seed";
+
+        ctx.fault.submit_fail_after = 0;
+        s->seed_ferro();
+        EXPECT_TRUE(ctx.device_lost) << "fault not consumed";
+        ctx.fault.submit_fail_after = -1;
+        d.run_frame();
+        EXPECT_NEAR(s->magnetization(), 1.0, 1e-9) << "exact " << exact;
+        d.release_gpu();
+    }
 }
 
 }  // namespace

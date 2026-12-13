@@ -1,5 +1,5 @@
-// RED: MCWF no-jump damping. On survival, scale excited amplitudes by
-// exp(-gamma_n dt/2) then renormalize -- caller-side transform, mirrors GPU apply_mcwf_damping.
+// MCWF no-jump damping. On survival, scale excited amplitudes by
+// exp(-gamma_n dt/2) then renormalize -- caller-side transform.
 
 #include <complex>
 
@@ -33,13 +33,15 @@ TEST(NoJumpDamping, DrainsTheFasterDecayingComponentAndConservesNorm) {
     const double s = 1.0 / std::sqrt(2.0);
     const std::vector<std::complex<double>> c{{s, 0.0}, {s, 0.0}};
     const std::vector<double> gamma{0.0, 0.4};
-    const std::vector<std::complex<double>> out =
-        ses::nojump_damped_amplitudes(c, gamma, 1.0);
-    EXPECT_GT(pop(out, 0), 0.5);
-    EXPECT_LT(pop(out, 1), 0.5);
-    EXPECT_NEAR(pop(out, 0) + pop(out, 1), 1.0, 1e-12);
-    // Analytic no-jump: p0 = 1/(1+e^{-gamma dt}).
-    EXPECT_NEAR(pop(out, 0), 1.0 / (1.0 + std::exp(-0.4)), 1e-12);
+    for (const double dt : {1.0, 0.7}) {
+        const std::vector<std::complex<double>> out =
+            ses::nojump_damped_amplitudes(c, gamma, dt);
+        EXPECT_GT(pop(out, 0), 0.5);
+        EXPECT_LT(pop(out, 1), 0.5);
+        EXPECT_NEAR(pop(out, 0) + pop(out, 1), 1.0, 1e-12);
+        // Analytic no-jump: p0 = 1/(1+e^{-gamma dt}).
+        EXPECT_NEAR(pop(out, 0), 1.0 / (1.0 + std::exp(-0.4 * dt)), 1e-12);
+    }
 }
 
 TEST(NoJumpDamping, GroundGrowsMonotonicallyTowardOne) {
@@ -86,6 +88,13 @@ TEST(IonizationTally, IsolatesAbsorptionWhenBothActed) {
     // post=0.90; backing out L recovers the absorbed survival 0.95.
     const double L = 0.05;
     EXPECT_NEAR(ses::bound_survival_ratio(0.95 - L, L, 1.0), 0.95, 1e-15);
+}
+
+TEST(IonizationTally, RatiosAgainstTheIntervalBaseline) {
+    EXPECT_NEAR(ses::bound_survival_ratio(0.9, 0.0, 0.99), 0.9 / 0.99, 1e-15);
+    EXPECT_NEAR(ses::bound_survival_ratio(0.94, 0.05, 0.99), 1.0, 1e-15);
+    EXPECT_DOUBLE_EQ(ses::bound_survival_ratio(0.9, 0.0, 0.0), 1.0);
+    EXPECT_DOUBLE_EQ(ses::bound_survival_ratio(0.9, 0.0, -0.5), 1.0);
 }
 
 // Chained first-arrival jumps: cascade hops fire within ONE accumulated

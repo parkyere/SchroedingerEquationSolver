@@ -1,4 +1,4 @@
-// RED: z = 0 stage-plane pick must round-trip through perspective * look_at.
+// z = 0 stage-plane pick must round-trip through perspective * look_at.
 
 #include <gtest/gtest.h>
 
@@ -9,16 +9,6 @@ import ses.camera;
 import ses.vec;
 
 namespace {
-
-// column-major m[c*4 + r] -- the pinned Mat4 convention.
-void mul4(const ses::Mat4& m, const double v[4], double out[4]) {
-    for (int r = 0; r < 4; ++r) {
-        out[r] = 0.0;
-        for (int c = 0; c < 4; ++c) {
-            out[r] += m.m[c * 4 + r] * v[c];
-        }
-    }
-}
 
 TEST(PickPlane, CenterHitsTheOriginAndPointsRoundTrip) {
     const double kPi = std::numbers::pi;
@@ -38,18 +28,14 @@ TEST(PickPlane, CenterHitsTheOriginAndPointsRoundTrip) {
     const ses::Vec3d eye = ses::orbit_eye(az, el, dist, ses::Vec3d{});
     const ses::Mat4 view =
         ses::look_at(eye, ses::Vec3d{}, ses::Vec3d{0.0, 1.0, 0.0});
-    const ses::Mat4 mvp = proj * view;
-    const double wpt[4] = {7.0, -4.0, 0.0, 1.0};
-    double clip[4];
-    mul4(mvp, wpt, clip);
-    ASSERT_GT(clip[3], 0.0);
-    const double ndc_x = clip[0] / clip[3];
-    const double ndc_y = clip[1] / clip[3];
+    const ses::Vec3d on_stage{7.0, -4.0, 0.0};
+    ASSERT_LT(transform_point(view, on_stage).z, 0.0);  // ahead of the camera
+    const ses::Vec3d ndc = transform_point(proj * view, on_stage);
     const ses::StagePick pick =
-        ses::unproject_to_z0(az, el, dist, fovy, aspect, ndc_x, ndc_y);
+        ses::unproject_to_z0(az, el, dist, fovy, aspect, ndc.x, ndc.y);
     ASSERT_TRUE(pick.hit);
-    EXPECT_NEAR(pick.x, 7.0, 1e-6);
-    EXPECT_NEAR(pick.y, -4.0, 1e-6);
+    EXPECT_NEAR(pick.x, on_stage.x, 1e-6);
+    EXPECT_NEAR(pick.y, on_stage.y, 1e-6);
 
     // Degenerate: elevation pi/2 => ray lies in z = 0; must refuse, not divide by zero.
     EXPECT_FALSE(

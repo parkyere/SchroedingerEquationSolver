@@ -1,9 +1,10 @@
-// RED: real spherical harmonics + 3D orbital synthesis.
+// Real spherical harmonics + 3D orbital synthesis.
 // psi = (u_nl/r) Y_lm -- exact separation of variables, no imaginary-time ladder.
 
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -114,6 +115,56 @@ TEST(RealSphericalHarmonic, LEqualsFivePointValues) {
     EXPECT_NEAR(ses::real_spherical_harmonic(5, 5, 0.0, 0.0, 1.0), 0.0, 1e-12);
 }
 
+// Gram matrix of the raw table over the unit sphere: synthesize_orbital
+// renormalizes, so only this pins the Y_lm norms. Gauss-Legendre 8 in z
+// (exact to degree 15) x 16 uniform phi (exact to |m| = 15); products reach 10.
+TEST(RealSphericalHarmonic, TableIsOrthonormalOverTheSphere) {
+    constexpr int kNodes = 8;
+    constexpr int kPhi = 16;
+    constexpr std::size_t kCount = 36;  // sum_{l <= 5} (2l + 1)
+    std::array<std::array<double, kCount>, kCount> gram{};
+    for (int q = 0; q < kNodes; ++q) {
+        double z = std::cos(kPi * (q + 0.75) / (kNodes + 0.5));
+        double dp = 0.0;
+        for (int it = 0; it < 8; ++it) {  // Newton on P_8
+            double p0 = 1.0;
+            double p1 = z;
+            for (int k = 2; k <= kNodes; ++k) {
+                const double p2 = ((2.0 * k - 1.0) * z * p1 - (k - 1.0) * p0) / k;
+                p0 = p1;
+                p1 = p2;
+            }
+            dp = kNodes * (z * p1 - p0) / (z * z - 1.0);
+            z -= p1 / dp;
+        }
+        const double weight =
+            2.0 / ((1.0 - z * z) * dp * dp) * (2.0 * kPi / kPhi);
+        const double rho = std::sqrt(1.0 - z * z);
+        for (int t = 0; t < kPhi; ++t) {
+            const double phi = 2.0 * kPi * (t + 0.5) / kPhi;
+            std::array<double, kCount> y{};
+            std::size_t next = 0;
+            for (int l = 0; l <= 5; ++l) {
+                for (int m = -l; m <= l; ++m) {
+                    y[next++] = ses::real_spherical_harmonic(
+                        l, m, rho * std::cos(phi), rho * std::sin(phi), z);
+                }
+            }
+            for (std::size_t a = 0; a < kCount; ++a) {
+                for (std::size_t b = a; b < kCount; ++b) {
+                    gram[a][b] += weight * y[a] * y[b];
+                }
+            }
+        }
+    }
+    for (std::size_t a = 0; a < kCount; ++a) {
+        for (std::size_t b = a; b < kCount; ++b) {
+            EXPECT_NEAR(gram[a][b], a == b ? 1.0 : 0.0, 1e-13)
+                << "pair " << a << "," << b;  // index l(l + 1) + m
+        }
+    }
+}
+
 struct SynthCase {
     int l;
     int m;
@@ -159,28 +210,19 @@ TEST(SynthesizeOrbital, SetIsOrthonormalOnTheGrid) {
         vr[static_cast<std::size_t>(i)] = 0.5 * rg.r(i) * rg.r(i);
     }
 
-    std::vector<Field3D> states;
-    const SynthCase cases[] = {
-        {0, 0, 0, 0.0}, {0, 0, 1, 0.0},
-        {1, -1, 0, 0.0}, {1, 0, 0, 0.0}, {1, 1, 0, 0.0},
-        {2, -2, 0, 0.0}, {2, -1, 0, 0.0}, {2, 0, 0, 0.0}, {2, 1, 0, 0.0},
-        {2, 2, 0, 0.0},
-        {3, -3, 0, 0.0}, {3, -2, 0, 0.0}, {3, -1, 0, 0.0}, {3, 0, 0, 0.0},
-        {3, 1, 0, 0.0}, {3, 2, 0, 0.0}, {3, 3, 0, 0.0},
-        {4, -4, 0, 0.0}, {4, -3, 0, 0.0}, {4, -2, 0, 0.0}, {4, -1, 0, 0.0},
-        {4, 0, 0, 0.0}, {4, 1, 0, 0.0}, {4, 2, 0, 0.0}, {4, 3, 0, 0.0},
-        {4, 4, 0, 0.0},
-        {5, -5, 0, 0.0}, {5, -4, 0, 0.0}, {5, -3, 0, 0.0}, {5, -2, 0, 0.0},
-        {5, -1, 0, 0.0}, {5, 0, 0, 0.0}, {5, 1, 0, 0.0}, {5, 2, 0, 0.0},
-        {5, 3, 0, 0.0}, {5, 4, 0, 0.0}, {5, 5, 0, 0.0},
+    const auto solve = [&](int l, int k) {
+        return ses::radial_eigenstate(rg, ses::radial_hamiltonian(rg, vr, l), k);
     };
-    for (const SynthCase& c : cases) {
-        const ses::RadialState st =
-            ses::radial_eigenstate(rg, ses::radial_hamiltonian(rg, vr, c.l), c.k);
-        states.push_back(ses::synthesize_orbital(g, rg, st.u, c.l, c.m));
+    std::vector<Field3D> states;
+    for (int l = 0; l <= ses::kMaxTesseralL; ++l) {
+        const ses::RadialState st = solve(l, 0);
+        for (int m = -l; m <= l; ++m) {
+            states.push_back(ses::synthesize_orbital(g, rg, st.u, l, m));
+        }
     }
+    states.push_back(ses::synthesize_orbital(g, rg, solve(0, 1).u, 0, 0));
     for (std::size_t a = 0; a < states.size(); ++a) {
-        for (std::size_t b = 0; b < states.size(); ++b) {
+        for (std::size_t b = a; b < states.size(); ++b) {
             const double overlap = std::abs(ses::inner_product(states[a], states[b]));
             if (a == b) {
                 EXPECT_NEAR(overlap, 1.0, 1e-9);
@@ -214,6 +256,10 @@ TEST(SynthesizeOrbital, ParityFollowsTheHarmonic) {
         // d_xy even under simultaneous x,y flip.
         EXPECT_NEAR(dxy(i, 3, 9).real(), dxy(n - i, n - 3, 9).real(), 1e-12);
     }
+    // Whole-grid <P>, one mirror at a time.
+    EXPECT_NEAR(ses::mirror_parity(px, 0), -1.0, 1e-12);
+    EXPECT_NEAR(ses::mirror_parity(dxy, 0), -1.0, 1e-12);
+    EXPECT_NEAR(ses::mirror_parity(dxy, 1), -1.0, 1e-12);
 }
 
 TEST(RealSphericalHarmonic, CosSinPairsCombineToLzEigenfunctions) {

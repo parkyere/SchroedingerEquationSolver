@@ -1,4 +1,4 @@
-// RED: symbolic nucleus marker (nucleus invisible at scene scale).
+// Symbolic nucleus marker (nucleus invisible at scene scale).
 
 
 #include <gtest/gtest.h>
@@ -36,8 +36,7 @@ TEST(SphereMesh, IsANonEmptyTriangleSoup) {
 TEST(SphereMesh, VerticesLieExactlyOnTheSphere) {
     const Mesh m = make_sphere();
     for (const Vec3d& v : m.vertices) {
-        const Vec3d d{v.x - kCenter.x, v.y - kCenter.y, v.z - kCenter.z};
-        EXPECT_NEAR(std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z), kRadius, 1e-12);
+        EXPECT_NEAR(length(v - kCenter), kRadius, 1e-12);
     }
 }
 
@@ -46,9 +45,8 @@ TEST(SphereMesh, NormalsAreUnitOutwardRadials) {
     for (std::size_t i = 0; i < m.vertices.size(); ++i) {
         const Vec3d& v = m.vertices[i];
         const Vec3d& n = m.normals[i];
-        EXPECT_NEAR(std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z), 1.0, 1e-12);
-        const Vec3d r{(v.x - kCenter.x) / kRadius, (v.y - kCenter.y) / kRadius,
-                      (v.z - kCenter.z) / kRadius};
+        EXPECT_NEAR(length(n), 1.0, 1e-12);
+        const Vec3d r = (1.0 / kRadius) * (v - kCenter);
         EXPECT_NEAR(n.x, r.x, 1e-12);
         EXPECT_NEAR(n.y, r.y, 1e-12);
         EXPECT_NEAR(n.z, r.z, 1e-12);
@@ -84,7 +82,7 @@ TEST(ArrowMesh, IsANonEmptyTriangleSoupWithUnitNormals) {
     EXPECT_EQ(a.vertices.size() % 3, 0u);
     EXPECT_EQ(a.normals.size(), a.vertices.size());
     for (const Vec3d& n : a.normals) {
-        EXPECT_NEAR(std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z), 1.0, 1e-9);
+        EXPECT_NEAR(length(n), 1.0, 1e-9);
     }
 }
 

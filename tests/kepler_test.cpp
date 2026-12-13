@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -53,6 +54,25 @@ TEST(KeplerSeed, CoefficientsAreNormalizedAndPureMPlus) {
     }
 }
 
+// |a_n|^2 ~ exp(-(n - n_bar)^2 / (2 sigma^2)): sigma is the spread of n.
+TEST(KeplerSeed, SigmaIsTheSpreadOfThePrincipalNumber) {
+    const double n_bar = 4.0;
+    const double sigma = 0.7;
+    const auto c = ses_shell::kepler_coefficients(n_bar, sigma);
+    const auto weight = [&](const ses_shell::KeplerPair& p) {
+        return std::norm(c[p.idx_cos]) + std::norm(c[p.idx_sin]);
+    };
+    const auto pairs = ses_shell::kepler_pairs();
+    for (std::size_t i = 0; i + 1 < pairs.size(); ++i) {
+        const double d_lo = pairs[i].n - n_bar;
+        const double d_hi = pairs[i + 1].n - n_bar;
+        const double want =
+            std::exp((d_lo * d_lo - d_hi * d_hi) / (2.0 * sigma * sigma));
+        EXPECT_NEAR(weight(pairs[i + 1]) / weight(pairs[i]), want, 1e-12 * want)
+            << "n = " << pairs[i].n;
+    }
+}
+
 TEST(KeplerSeed, PacketOrbitsCcwAtTheKeplerRate) {
     const double n_bar = 4.5;
     const auto c = ses_shell::kepler_coefficients(n_bar, 1.0);
@@ -87,6 +107,66 @@ TEST(KeplerSeed, PacketOrbitsCcwAtTheKeplerRate) {
     // generous 0.7-1.8 window: low-n tail skews the weighted mean fast of n_bar^-3
     EXPECT_GT(dphi, 0.7 * w_kepler * t_probe);
     EXPECT_LT(dphi, 1.8 * w_kepler * t_probe);
+}
+
+// ---- the manifold in signed m (slot i = |n, l, m = kStateSpec[i].m>) ----
+
+using Amplitudes = std::array<std::complex<double>, kNumStates>;
+
+// The probability of each signed m within a level, against the pair formula.
+TEST(SignedManifold, SlotsAreTheSignedMStatesOfTheirLevel) {
+    Amplitudes c{};
+    for (int i = 0; i < kNumStates; ++i) {
+        c[static_cast<std::size_t>(i)] = {0.01 * (i + 1), 0.07 - 0.003 * i};
+    }
+    const Amplitudes a = ses_shell::to_signed_m(c);
+    for (int i = 0; i < kNumStates; ++i) {
+        const std::size_t s = static_cast<std::size_t>(i);
+        const StateSpec& sp = kStateSpec[i];
+        if (sp.m == 0) {
+            EXPECT_EQ(a[s], c[s]);
+            continue;
+        }
+        const int j = ses_shell::m_partner(i);
+        ASSERT_EQ(kStateSpec[j].level, sp.level);
+        ASSERT_EQ(kStateSpec[j].m, -sp.m);
+        const std::size_t t = static_cast<std::size_t>(j);
+        const ses::SignedM want = sp.m > 0
+                                      ? ses::signed_m_amplitudes(c[s], c[t])
+                                      : ses::signed_m_amplitudes(c[t], c[s]);
+        EXPECT_LT(std::abs(a[s] - (sp.m > 0 ? want.plus : want.minus)), 1e-15);
+    }
+}
+
+TEST(SignedManifold, RoundTripsOnTheWholeManifold) {
+    Amplitudes c{};
+    for (int i = 0; i < kNumStates; ++i) {
+        c[static_cast<std::size_t>(i)] = {std::cos(1.0 * i), std::sin(2.5 * i)};
+    }
+    const Amplitudes back =
+        ses_shell::from_signed_m(ses_shell::to_signed_m(c));
+    for (std::size_t i = 0; i < c.size(); ++i) {
+        EXPECT_LT(std::abs(back[i] - c[i]), 1e-14) << kStateSpec[i].name;
+    }
+}
+
+// An L_z eigenstate occupies one slot, so an (n, l, m) measurement returns it
+// with certainty: the circular orbit's slots are the m = +l ones.
+TEST(SignedManifold, CircularStatesOccupyOneSlotPerShell) {
+    const Amplitudes a =
+        ses_shell::to_signed_m(ses_shell::kepler_coefficients(4.5, 1.0));
+    double sum = 0.0;
+    for (int i = 0; i < kNumStates; ++i) {
+        const StateSpec& sp = kStateSpec[i];
+        const double p = std::norm(a[static_cast<std::size_t>(i)]);
+        if (sp.l > 0 && sp.m == sp.l && state_n(i) == sp.l + 1) {
+            EXPECT_GT(p, 0.0) << sp.name;
+            sum += p;
+        } else {
+            EXPECT_LT(p, 1e-24) << sp.name;
+        }
+    }
+    EXPECT_NEAR(sum, 1.0, 1e-12);
 }
 
 }  // namespace

@@ -85,4 +85,28 @@ TEST(Qdot2DDirector, StationaryGrabFreezesEvolutionAndDoesNotRemeshDisplay) {
     EXPECT_EQ(d.time_scale(), 1);
 }
 
+// a|0> = 0: the relaxed lattice ground keeps a ~1e-5 residual (Strang bias),
+// which normalized is a band-edge state hundreds of eV up, not a rung.
+TEST(Qdot2DDirector, LadderDownFromTheRelaxedGroundIsRefused) {
+    ses_shell::Qdot2DDirector d;
+    ses_shell::QdotApi* q = d.qdot();
+    ASSERT_NE(q, nullptr);
+    q->set_omega0(1.0);  // the stiffest dot relaxes fastest
+    q->set_field(0.0);
+    for (int t = 0; t < 400 && q->relaxing(); ++t) {
+        d.tick();
+        d.run_frame();
+    }
+    ASSERT_FALSE(q->relaxing());
+    const double ground = q->energy_meas();
+    EXPECT_NEAR(ground, 1.0, 0.03);
+    EXPECT_FALSE(q->ho_ladder(false));
+    EXPECT_NEAR(q->energy_meas(), ground, 1e-12);
+    // A real rung still comes down.
+    ASSERT_TRUE(q->ho_ladder(true));
+    EXPECT_NEAR(q->energy_meas() - ground, 1.0, 0.05);
+    EXPECT_TRUE(q->ho_ladder(false));
+    EXPECT_NEAR(q->energy_meas(), ground, 0.05);
+}
+
 }  // namespace

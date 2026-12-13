@@ -76,4 +76,33 @@ TEST(Harmonic1DDirector, ResetClearsPhotonLossJumpCount) {
     EXPECT_EQ(ld->jump_count(), 0);
 }
 
+// A w = 4 ground state quenched to w = 0.05 leaves ~1e-3 of its weight past
+// the Fock band. Climbing from there must stay a state the grid can hold (or
+// be refused): amplified k_max round-off would read <N> ~ 1e5. The first rung
+// is the exact one: squeezed vacuum, <N> -> 3 <N> + 1.
+TEST(Harmonic1DDirector, LadderAfterAStiffQuenchStaysInsideTheFockBand) {
+    ses_shell::Harmonic1DDirector d;
+    ses_shell::Ladder1dApi* ld = d.ladder1d();
+    ASSERT_NE(ld, nullptr);
+    ld->set_omega(ses_shell::kHo1dOmegaMax);
+    d.reset_simulation();
+    ld->set_omega(ses_shell::kHo1dOmegaMin);
+    for (int k = 0; k < 300; ++k) {
+        d.tick();
+        d.run_frame();
+    }
+    const double n0 = ld->level_energy() / ld->omega() - 0.5;
+    ASSERT_TRUE(ld->ladder(ses_shell::Rung::Up)) << d.title_text();
+    EXPECT_NEAR(ld->level_energy() / ld->omega() - 0.5, 3.0 * n0 + 1.0, 4.0);
+    const double top = ld->max_level() + 1.0;
+    for (int press = 2; press <= 8; ++press) {
+        ld->ladder(ses_shell::Rung::Up);
+        const double mean_n = ld->level_energy() / ld->omega() - 0.5;
+        ASSERT_LE(mean_n, top) << "press " << press << "  " << d.title_text();
+    }
+    // A refused climb is no dead end: every weight it left is a legal rung.
+    EXPECT_TRUE(ld->ladder(ses_shell::Rung::Down)) << d.title_text();
+    EXPECT_LE(ld->level_energy() / ld->omega() - 0.5, top);
+}
+
 }  // namespace

@@ -1,4 +1,4 @@
-// RED: phasor curve = (x_i, r cos phi, r sin phi), r = scale |psi_i|^2, phi = arg psi_i.
+// Phasor curve = (x_i, r cos phi, r sin phi), r = scale |psi_i|^2, phi = arg psi_i.
 // potential = second polyline in z=0, y = min(v_i * e_scale, y_clamp).
 
 #include <gtest/gtest.h>
@@ -80,7 +80,7 @@ TEST(PhasorCurve, GlobalPhaseRotatesTheWholeCurveRigidly) {
     }
 }
 
-// RED: density band = |psi|^2 shadow on z=0, TRIANGLE_STRIP. Colors use the same
+// Density band = |psi|^2 shadow on z=0, TRIANGLE_STRIP. Colors use the same
 // phase_color wheel as the 3D volume view (hue is scene-invariant), premultiplied
 // for the overlay blend.
 TEST(DensityBand, ProjectsAmplitudeSquaredSymmetricallyOntoThePlane) {
@@ -137,6 +137,28 @@ TEST(PotentialCurve, MapsToTheYPlaneAndClampsTheWalls) {
     EXPECT_NEAR(c[3 * 2 + 1], 0.5, 1e-6);
     EXPECT_NEAR(c[3 * 5 + 1], 4.0, 1e-6);  // 40 * 0.5 = 20 -> clamped
     EXPECT_EQ(c[3 * 0 + 1], 0.0f);
+}
+
+// The reuse overloads write the same floats into the caller's storage and do
+// not reallocate once it is large enough (per-frame path of the 1D scenes).
+TEST(PhasorCurve, ReuseOverloadsMatchAndKeepTheStorage) {
+    ses::Field1D psi{kGrid};
+    for (int i = 0; i < kGrid.n; ++i) {
+        psi[i] = std::polar(0.2 + 0.1 * i, 0.9 * i);
+    }
+    std::vector<float> curve(100, -7.0f);
+    std::vector<float> band(100, -7.0f);
+    std::vector<float> cols(100, -7.0f);
+    const float* const at[] = {curve.data(), band.data(), cols.data()};
+    ses::phasor_curve(psi, 0.5, curve);
+    ses::density_band(psi, 0.5, band);
+    ses::phase_band_colors(psi, 0.35f, cols);
+    EXPECT_EQ(curve, ses::phasor_curve(psi, 0.5));
+    EXPECT_EQ(band, ses::density_band(psi, 0.5));
+    EXPECT_EQ(cols, ses::phase_band_colors(psi, 0.35f));
+    EXPECT_EQ(curve.data(), at[0]);
+    EXPECT_EQ(band.data(), at[1]);
+    EXPECT_EQ(cols.data(), at[2]);
 }
 
 }  // namespace

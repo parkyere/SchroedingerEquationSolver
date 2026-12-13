@@ -1,4 +1,4 @@
-// RED: pinned-spin contracts.
+// Pinned-spin contracts.
 
 #include <gtest/gtest.h>
 
@@ -143,6 +143,72 @@ TEST(Spin, PiPulseRefocusesTheDetunedEnsemble) {
         }
     }
     EXPECT_GT(mxy(), 0.999);  // refocus at 2 tau
+}
+
+// The spinor keeps the tilt of a Bloch vector arbitrarily close to a pole:
+// acos(z) alone loses it (condition number 1/sin theta).
+TEST(Spin, SpinorFromBlochKeepsSmallTiltsAtBothPoles) {
+    for (const double pole : {1.0, -1.0}) {
+        for (const double th : {1e-3, 1e-6, 1e-8}) {
+            const double x = 0.6 * std::sin(th);
+            const double y = -0.8 * std::sin(th);
+            const ses::Vec3d p = ses::bloch_vector(
+                ses::spinor_from_bloch(x, y, pole * std::cos(th)));
+            EXPECT_NEAR(p.x / x, 1.0, 1e-6) << "theta = " << th;
+            EXPECT_NEAR(p.y / y, 1.0, 1e-6) << "theta = " << th;
+            EXPECT_NEAR(p.z, pole * std::cos(th), 1e-12);
+        }
+    }
+}
+
+// Half-angle amplitudes from the components, not from an angle: pi - theta is
+// quantized to 4e-16, which is 2e-5 of a 1e-11 tilt at the -z pole.
+TEST(Spin, SpinorFromBlochHasNoAngleQuantumAtTheLowerPole) {
+    for (const double pole : {1.0, -1.0}) {
+        for (const double th : {1e-4, 1e-9, 1e-11}) {
+            const double x = 0.6 * std::sin(th);
+            const double y = -0.8 * std::sin(th);
+            const ses::Vec3d p = ses::bloch_vector(
+                ses::spinor_from_bloch(x, y, pole * std::cos(th)));
+            EXPECT_NEAR(p.x / x, 1.0, 1e-12) << "theta = " << pole * th;
+            EXPECT_NEAR(p.y / y, 1.0, 1e-12) << "theta = " << pole * th;
+        }
+    }
+}
+
+// |+n> = cos(theta/2) |up> + e^{i phi} sin(theta/2) |dn>: the global phase is
+// part of the product states the exact 4x4 lattice starts from.
+TEST(Spin, SpinorFromBlochKeepsTheUpAmplitudeRealAndPositive) {
+    for (const double th : {0.3, 1.2, 1.9, 3.0}) {
+        for (const double phi : {0.4, 2.5, -1.1}) {
+            const ses::Spinor s = ses::spinor_from_bloch(
+                std::sin(th) * std::cos(phi), std::sin(th) * std::sin(phi),
+                std::cos(th));
+            EXPECT_NEAR(std::abs(s.up - std::cos(0.5 * th)), 0.0, 1e-14);
+            EXPECT_NEAR(std::abs(s.dn - std::polar(std::sin(0.5 * th), phi)),
+                        0.0, 1e-14);
+        }
+    }
+}
+
+// z_to_axis: the rotation exp(-i angle/2 axis.sigma) that carries +z onto n.
+TEST(Spin, ZToAxisCarriesUpOntoTheDirectionAndBack) {
+    const double r = 1.0 / std::sqrt(3.0);
+    const ses::Vec3d dirs[] = {{0.0, 0.0, 1.0}, {0.0, 0.0, -1.0}, {r, r, -r},
+                               {0.6, -0.8, 0.0}, {-0.28, 0.0, 0.96}};
+    for (const ses::Vec3d& n : dirs) {
+        const ses::AxisAngle a = ses::z_to_axis(n);
+        ses::Spinor s;
+        ses::spin_rotate(s, a.axis.x, a.axis.y, a.axis.z, a.angle);
+        const ses::Vec3d p = ses::bloch_vector(s);
+        EXPECT_NEAR(ses::length(p - n), 0.0, 1e-12) << n.x << "," << n.z;
+        ses::Spinor back = ses::spinor_from_bloch(n.x, n.y, n.z);
+        ses::spin_rotate(back, a.axis.x, a.axis.y, a.axis.z, -a.angle);
+        EXPECT_NEAR(ses::bloch_vector(back).z, 1.0, 1e-12) << n.x << "," << n.z;
+    }
+    // acos(n.z) = 0 here: the tilt lives in the transverse components only.
+    const double tilt = 1e-9;
+    EXPECT_NEAR(ses::z_to_axis({tilt, 0.0, 1.0}).angle / tilt, 1.0, 1e-12);
 }
 
 }  // namespace
