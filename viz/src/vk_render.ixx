@@ -4,7 +4,6 @@ module;
 #include "ses_vma.h"  // the one VMA configuration, shared with ses_solver
 #include <algorithm>
 #include <array>
-#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -150,7 +149,99 @@ public:
         // Scene overlay polylines and triangle strips; count 0 = none.
         OverlayCurve overlay[kMaxOverlayCurves]{};
         int overlay_count = 0;
+
+        // Whether this frame joins the temporal average: an upload is a new
+        // picture, so it restarts the window.
+        bool averaged() const {
+            return accumulate && mesh == nullptr && volume_staging == nullptr;
+        }
     };
+
+    // Far clip distance from the eye, which orbits the origin at in.distance:
+    // holds the box and every overlay vertex (photon streaks leave the box).
+    static double far_plane(const ses::Grid3D& grid, const FrameInput& in) {
+        const double bx = std::max(std::abs(grid.x.xmin), std::abs(grid.x.xmax));
+        const double by = std::max(std::abs(grid.y.xmin), std::abs(grid.y.xmax));
+        const double bz = std::max(std::abs(grid.z.xmin), std::abs(grid.z.xmax));
+        const double box_reach = std::sqrt(bx * bx + by * by + bz * bz);
+        double overlay_reach_sq = 0.0;
+        for (int c = 0; c < std::min(in.overlay_count, kMaxOverlayCurves); ++c) {
+            const OverlayCurve& cv = in.overlay[c];
+            for (int i = 0; cv.xyz != nullptr && i < cv.count; ++i) {
+                const double x = cv.xyz[3 * i + 0];
+                const double y = cv.xyz[3 * i + 1];
+                const double z = cv.xyz[3 * i + 2];
+                overlay_reach_sq =
+                    std::max(overlay_reach_sq, x * x + y * y + z * z);
+            }
+        }
+        return in.distance + std::max(box_reach, std::sqrt(overlay_reach_sq)) +
+               1.0;
+    }
+
+    // Size of the new buffer when `need` no longer fits in `have` bytes;
+    // geometric, for a trail grows every frame and each regrow idles the device.
+    static constexpr VkDeviceSize grown_bytes(VkDeviceSize have,
+                                              VkDeviceSize need) {
+        return std::max(need, 2 * have);
+    }
+
+    // The corner gizmo's camera: the scene's direction, its own distance.
+    struct GizmoCamera {
+        ses::Vec3d eye;
+        ses::Mat4 view;
+        ses::Mat4 mvp;
+    };
+    static GizmoCamera gizmo_camera(double azimuth, double elevation) {
+        // Holds the "z" glyph's far edge (1.18 + 0.12) seen from any side.
+        const double d_g = 3.4;
+        const ses::Vec3d eye =
+            ses::orbit_eye(azimuth, elevation, d_g, ses::Vec3d{});
+        const ses::Mat4 proj =
+            ses::perspective(45.0 * std::numbers::pi / 180.0, 1.0, 0.1, 50.0);
+        const ses::Mat4 view =
+            ses::look_at(eye, ses::Vec3d{}, ses::Vec3d{0.0, 1.0, 0.0});
+        return {eye, view, proj * view};
+    }
+
+    static constexpr std::size_t kMeshVertexFloats = 9;  // pos3 normal3 rgb3
+    // Billboarded "z" glyph just past the +Z arrow tip.
+    // 18 verts = 3 quads; buffer size, draw count, and builder share it.
+    static constexpr std::uint32_t kZLabelVerts = 18;
+    using ZLabelVerts = std::array<float, kZLabelVerts * kMeshVertexFloats>;
+    static ZLabelVerts build_z_label_verts(const ses::Mat4& view,
+                                           const ses::Vec3d& eye) {
+        const ses::Vec3d right{view.m[0], view.m[4], view.m[8]};
+        const ses::Vec3d up{view.m[1], view.m[5], view.m[9]};
+        const ses::Vec3d center{0.0, 0.0, 1.18};
+        const double s = 0.24;
+        const ses::Vec3d nrm = normalized(eye - center);
+
+        std::array<std::array<double, 2>, kZLabelVerts> pts;
+        auto next_pt = pts.begin();
+        auto quad = [&](std::array<double, 2> a, std::array<double, 2> b,
+                        std::array<double, 2> c, std::array<double, 2> d) {
+            for (const std::array<double, 2>& p : {a, b, c, a, c, d}) {
+                *next_pt++ = p;
+            }
+        };
+        quad({-0.4, 0.5}, {0.4, 0.5}, {0.4, 0.34}, {-0.4, 0.34});
+        quad({-0.4, -0.34}, {0.4, -0.34}, {0.4, -0.5}, {-0.4, -0.5});
+        const double ax = 0.4, ay = 0.40, bx = -0.4, by = -0.40, ht = 0.11;
+        const double dx = bx - ax, dy = by - ay;
+        const double dl = std::sqrt(dx * dx + dy * dy);
+        const double px = -dy / dl * ht, py = dx / dl * ht;
+        quad({ax + px, ay + py}, {ax - px, ay - py}, {bx - px, by - py},
+             {bx + px, by + py});
+
+        ZLabelVerts verts;
+        float* row = verts.data();
+        for (const std::array<double, 2>& p : pts) {
+            const ses::Vec3d w = center + (p[0] * s) * right + (p[1] * s) * up;
+            row = put_vertex(row, w, nrm, 0.75f, 0.85f, 1.0f);
+        }
+        return verts;
+    }
 
     SceneRenderer() = default;
     SceneRenderer(const SceneRenderer&) = delete;
@@ -176,8 +267,8 @@ public:
         if (!create_samplers() || !create_ubos() ||
             !create_pipelines(blobs) || !create_static_geometry() ||
             !create_phase_lut() || !create_post_kernels(blobs) ||
-            !create_flow(blobs) || !create_overlay(blobs) ||
-            !create_volume_aux(blobs)) {
+            !create_volume_aux(blobs) ||  // occ_b_ seeds create_flow's set
+            !create_flow(blobs) || !create_overlay(blobs)) {
             return false;
         }
         scene_set_ = arena_.allocate(*ctx_, mesh_dsl_holder_.set);
@@ -214,6 +305,10 @@ public:
         }
         if (w == width_ && h == height_ && targets_ready_) {
             return true;
+        }
+        // The new targets' layout transition would be refused: keep the old.
+        if (ctx_->device_lost) {
+            return false;
         }
         vkDeviceWaitIdle(ctx_->device);
         destroy_target();
@@ -254,21 +349,24 @@ public:
         // window at kAccumCap) later frames only move a static scene by the
         // rotating jitter/dither residual -- visually converged, so skip the
         // submission; the blit keeps sampling the finished present image.
-        if (in.accumulate) {
-            if (accum_frames_ >= kAccumCap && in.volume_staging == nullptr &&
-                in.mesh == nullptr) {
-                return true;
-            }
-            ++accum_frames_;
-        } else {
-            accum_frames_ = 0;
+        if (in.averaged() && accum_frames_ >= kAccumCap) {
+            return true;
         }
+        // Counted only once submitted: a frame lost on the way restarts the
+        // window, for accum_ never saw it.
+        const int window = in.averaged() ? accum_frames_ + 1 : 0;
+        accum_frames_ = 0;
         update_ubos(in);
         if (in.volume_staging != nullptr) {
-            upload_fallback_volume(*in.volume_staging);
+            if (!reported("volume",
+                          upload_fallback_volume(*in.volume_staging))) {
+                return false;
+            }
         }
         if (in.mesh != nullptr && in.mesh_colors != nullptr) {
-            upload_mesh(*in.mesh, *in.mesh_colors);
+            if (!reported("mesh", upload_mesh(*in.mesh, *in.mesh_colors))) {
+                return false;
+            }
         }
         if (in.cloud) {
             point_volume_binding(in.psi_volume);
@@ -314,8 +412,8 @@ public:
         // by the line draw inside it). Dispatch only on the enable-edge (a reset
         // that collapses every trail to a fresh seed) and on animated frames; a
         // paused frame leaves the frozen trail as-is.
-        // A null velocity view would leave the seeded 1D LUT bound to the
-        // Sampler3D slot (2D cloud scenes, CPU fallback): no volume, no flow.
+        // A null velocity view leaves the occupancy seed in binding 3 (2D cloud
+        // scenes, CPU fallback): no velocity volume, no flow.
         const bool flow_active = in.flow && in.cloud &&
                                  in.flow_velocity != VK_NULL_HANDLE &&
                                  volume_bound_view_ != VK_NULL_HANDLE;
@@ -564,18 +662,15 @@ public:
         // Per-frame post parameters, then the post chain in the same cb.
         // Interactive frames SKIP the accumulation pass (it degenerates to a
         // copy) and feed bloom + composite from the scene color; accum_ goes
-        // stale, so the first accumulating frame runs the pass in reset mode
-        // (accum_frames_ was already incremented above: ==1 on that frame).
-        const bool use_accum = in.accumulate && !force_accum_reset_;
-        if (!use_accum) {
-            accum_frames_ = 0;  // a skipped/reset frame restarts the window
-        }
+        // stale, so the first accumulating frame (window == 1) runs the pass in
+        // reset mode.
+        const bool use_accum = in.averaged() && !force_accum_reset_;
         struct alignas(16) AccumParams {
             std::int32_t accumulate;
             std::int32_t p0, p1, p2;
         };
         static_assert(sizeof(AccumParams) == 16, "accum_ubo_ is 16 bytes");
-        const AccumParams ap{(use_accum && accum_frames_ > 1) ? 1 : 0, 0, 0, 0};
+        const AccumParams ap{(use_accum && window > 1) ? 1 : 0, 0, 0, 0};
         force_accum_reset_ = false;
         std::memcpy(accum_ubo_.mapped, &ap, sizeof(ap));
         vmaFlushAllocation(ctx_->allocator, accum_ubo_.alloc, 0,
@@ -593,8 +688,11 @@ public:
                            VK_WHOLE_SIZE);
         record_post(cb, use_accum);
 
-        const bool ok = shot.submit_and_wait(*ctx_);
-        return ok;
+        if (!shot.submit_and_wait(*ctx_)) {
+            return false;
+        }
+        accum_frames_ = use_accum ? window : 0;
+        return true;
     }
 
     void destroy() {
@@ -899,7 +997,7 @@ private:
                write_host(&volume_ubuf_, &v0, sizeof(v0),
                           VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) &&
                write_host(&zlabel_vbuf_, nullptr,
-                          kZLabelVerts * 9 * sizeof(float),
+                          kZLabelVerts * kMeshVertexFloats * sizeof(float),
                           VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
     }
 
@@ -1643,13 +1741,14 @@ private:
         if (bytes > overlay_buf_bytes_) {
             vkDeviceWaitIdle(ctx_->device);
             ctx_->destroy_buffer(&overlay_buf_);
+            const VkDeviceSize grown = grown_bytes(overlay_buf_bytes_, bytes);
             if (!ctx_->create_host_buffer(
-                    bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                    grown, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                     &overlay_buf_)) {
                 overlay_buf_bytes_ = 0;
                 return false;
             }
-            overlay_buf_bytes_ = bytes;
+            overlay_buf_bytes_ = grown;
             arena_.write_buffer(*ctx_, overlay_set_, 0,
                                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                 overlay_buf_.buf);
@@ -1748,31 +1847,18 @@ private:
     }
 
     // ---- static geometry --------------------------------------------------
-    static std::vector<float> interleave_mesh(
-        const ses::Mesh& mesh, const float* solid_rgb,
-        const std::vector<ses::Rgb>* colors) {
-        std::vector<float> out;
-        out.reserve(mesh.vertices.size() * 9);
-        for (std::size_t i = 0; i < mesh.vertices.size(); ++i) {
-            const ses::Vec3d& pt = mesh.vertices[i];
-            const ses::Vec3d& n = mesh.normals[i];
-            out.push_back(static_cast<float>(pt.x));
-            out.push_back(static_cast<float>(pt.y));
-            out.push_back(static_cast<float>(pt.z));
-            out.push_back(static_cast<float>(n.x));
-            out.push_back(static_cast<float>(n.y));
-            out.push_back(static_cast<float>(n.z));
-            if (colors != nullptr) {
-                out.push_back(static_cast<float>((*colors)[i].r));
-                out.push_back(static_cast<float>((*colors)[i].g));
-                out.push_back(static_cast<float>((*colors)[i].b));
-            } else {
-                out.push_back(solid_rgb[0]);
-                out.push_back(solid_rgb[1]);
-                out.push_back(solid_rgb[2]);
-            }
-        }
-        return out;
+    static float* put_vertex(float* row, const ses::Vec3d& pt,
+                             const ses::Vec3d& n, float r, float g, float b) {
+        row[0] = static_cast<float>(pt.x);
+        row[1] = static_cast<float>(pt.y);
+        row[2] = static_cast<float>(pt.z);
+        row[3] = static_cast<float>(n.x);
+        row[4] = static_cast<float>(n.y);
+        row[5] = static_cast<float>(n.z);
+        row[6] = r;
+        row[7] = g;
+        row[8] = b;
+        return row + kMeshVertexFloats;
     }
 
     bool upload_device_vbuf(Buffer* dst, const void* data,
@@ -1810,6 +1896,7 @@ private:
         }
         vkDeviceWaitIdle(ctx_->device);
         ctx_->destroy_buffer(&staging_);
+        staging_bytes_ = 0;
         if (!ctx_->create_host_buffer(bytes,
                                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                       &staging_)) {
@@ -1900,12 +1987,16 @@ private:
             for (const Axis& ax : axes) {
                 const ses::Mesh arrow =
                     ses::arrow_mesh(ax.dir, 1.0, 0.045, 0.13, 0.32, 16);
-                const float rgb[3] = {ax.r, ax.g, ax.b};
-                const std::vector<float> part =
-                    interleave_mesh(arrow, rgb, nullptr);
-                iv.insert(iv.end(), part.begin(), part.end());
+                const std::size_t at = iv.size();
+                iv.resize(at + arrow.vertices.size() * kMeshVertexFloats);
+                float* row = iv.data() + at;
+                for (std::size_t i = 0; i < arrow.vertices.size(); ++i) {
+                    row = put_vertex(row, arrow.vertices[i], arrow.normals[i],
+                                     ax.r, ax.g, ax.b);
+                }
             }
-            gizmo_vertex_count_ = static_cast<int>(iv.size() / 9);
+            gizmo_vertex_count_ =
+                static_cast<int>(iv.size() / kMeshVertexFloats);
             if (!upload_device_vbuf(&gizmo_vbuf_, iv.data(),
                                     iv.size() * sizeof(float))) {
                 return false;
@@ -2025,9 +2116,19 @@ private:
         });
     }
 
+    // Says a failed upload on stderr, once per streak of failures.
+    bool reported(const char* what, bool ok) {
+        if (!ok && !upload_failure_reported_) {
+            std::fprintf(stderr, "SceneRenderer: %s upload failed\n", what);
+        }
+        upload_failure_reported_ = !ok;
+        return ok;
+    }
+
     // CPU fallback (no GPU engine): the RG staging IS the texel layout, whole
     // volume in one buffer-to-image copy.
-    void upload_fallback_volume(const std::vector<float>& psi_staging) {
+    [[nodiscard]] bool upload_fallback_volume(
+        const std::vector<float>& psi_staging) {
         const std::uint32_t nx = static_cast<std::uint32_t>(grid_.x.n);
         const std::uint32_t ny = static_cast<std::uint32_t>(grid_.y.n);
         const std::uint32_t nz = static_cast<std::uint32_t>(grid_.z.n);
@@ -2038,7 +2139,7 @@ private:
                                                VK_FORMAT_R32G32_SFLOAT,
                                                &fallback_tex_, false,
                                                VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
-                return;
+                return false;
             }
             first = true;
         }
@@ -2051,11 +2152,12 @@ private:
                 // again (it was re-transitioned as SHADER_READ_ONLY).
                 ctx_->destroy_image(&fallback_tex_);
             }
-            return;
+            return false;
         }
         // Same view, new field: the occupancy/shadow volumes built from the
         // old one would let rays skip the cloud's new position.
         aux_valid_ = false;
+        return true;
     }
 
     // Point the psi bindings (raymarch, particle advection, occupancy/shadow)
@@ -2088,44 +2190,45 @@ private:
     }
 
     // Grow-only host-visible mesh vertex buffer (isosurface refresh).
-    void upload_mesh(const ses::Mesh& mesh,
-                     const std::vector<ses::Rgb>& colors) {
-        const std::vector<float> iv = interleave_mesh(mesh, nullptr, &colors);
+    [[nodiscard]] bool upload_mesh(const ses::Mesh& mesh,
+                                   const std::vector<ses::Rgb>& colors) {
         mesh_vertex_count_ = static_cast<int>(mesh.vertices.size());
-        const VkDeviceSize bytes = iv.size() * sizeof(float);
+        const VkDeviceSize bytes =
+            mesh.vertices.size() * kMeshVertexFloats * sizeof(float);
         if (bytes == 0) {
-            return;
+            return true;
         }
         if (mesh_vbuf_.buf == VK_NULL_HANDLE || mesh_vbuf_bytes_ < bytes) {
             vkDeviceWaitIdle(ctx_->device);
             ctx_->destroy_buffer(&mesh_vbuf_);
+            const VkDeviceSize grown = grown_bytes(mesh_vbuf_bytes_, bytes);
             if (!ctx_->create_host_buffer(
-                    bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &mesh_vbuf_)) {
+                    grown, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &mesh_vbuf_)) {
+                mesh_vbuf_bytes_ = 0;
                 mesh_vertex_count_ = 0;
-                return;
+                return false;
             }
-            mesh_vbuf_bytes_ = bytes;
+            mesh_vbuf_bytes_ = grown;
         }
-        std::memcpy(mesh_vbuf_.mapped, iv.data(), bytes);
+        float* row = static_cast<float*>(mesh_vbuf_.mapped);
+        for (std::size_t i = 0; i < mesh.vertices.size(); ++i) {
+            row = put_vertex(row, mesh.vertices[i], mesh.normals[i],
+                             static_cast<float>(colors[i].r),
+                             static_cast<float>(colors[i].g),
+                             static_cast<float>(colors[i].b));
+        }
         vmaFlushAllocation(ctx_->allocator, mesh_vbuf_.alloc, 0,
                            VK_WHOLE_SIZE);
+        return true;
     }
 
     // Per-frame camera math.
     void update_ubos(const FrameInput& in) {
         const double aspect = static_cast<double>(width_) /
                               std::max(1u, height_);
-        const double bx =
-            std::max(std::abs(grid_.x.xmin), std::abs(grid_.x.xmax));
-        const double by =
-            std::max(std::abs(grid_.y.xmin), std::abs(grid_.y.xmax));
-        const double bz =
-            std::max(std::abs(grid_.z.xmin), std::abs(grid_.z.xmax));
-        const double box_reach = std::sqrt(bx * bx + by * by + bz * bz);
-        const double zfar = in.distance + box_reach + 1.0;
-        const double kPi = std::numbers::pi;
         const ses::Mat4 proj =
-            ses::perspective(ses::kStageFovy, aspect, 0.1, zfar);  // = pick_stage
+            ses::perspective(ses::kStageFovy, aspect, 0.1,  // = pick_stage
+                             far_plane(grid_, in));
         const ses::Vec3d eye =
             ses::orbit_eye(in.azimuth, in.elevation, in.distance, ses::Vec3d{});
         const ses::Mat4 view =
@@ -2139,26 +2242,16 @@ private:
         scene_u.eye[2] = static_cast<float>(eye.z);
         std::memcpy(scene_ubuf_.mapped, &scene_u, sizeof(scene_u));
 
-        const double d_g = 3.2;
-        const ses::Vec3d geye =
-            ses::orbit_eye(in.azimuth, in.elevation, d_g, ses::Vec3d{});
-        const ses::Mat4 gproj =
-            ses::perspective(45.0 * kPi / 180.0, 1.0, 0.1, 50.0);
-        const ses::Mat4 gview =
-            ses::look_at(geye, ses::Vec3d{}, ses::Vec3d{0.0, 1.0, 0.0});
-        const ses::Mat4 gmvp = gproj * gview;
+        const GizmoCamera gizmo = gizmo_camera(in.azimuth, in.elevation);
         MeshUbo gizmo_u{};
-        store_corrected_mvp(gmvp, gizmo_u.mvp);
-        gizmo_u.eye[0] = static_cast<float>(geye.x);
-        gizmo_u.eye[1] = static_cast<float>(geye.y);
-        gizmo_u.eye[2] = static_cast<float>(geye.z);
+        store_corrected_mvp(gizmo.mvp, gizmo_u.mvp);
+        gizmo_u.eye[0] = static_cast<float>(gizmo.eye.x);
+        gizmo_u.eye[1] = static_cast<float>(gizmo.eye.y);
+        gizmo_u.eye[2] = static_cast<float>(gizmo.eye.z);
         std::memcpy(gizmo_ubuf_.mapped, &gizmo_u, sizeof(gizmo_u));
 
-        const std::vector<float> zdata = build_z_label_verts(gview, geye);
-        assert(zdata.size() == kZLabelVerts * 9u);
-        std::memcpy(zlabel_vbuf_.mapped, zdata.data(),
-                    std::min<std::size_t>(zdata.size(), kZLabelVerts * 9u) *
-                        sizeof(float));
+        const ZLabelVerts zdata = build_z_label_verts(gizmo.view, gizmo.eye);
+        std::memcpy(zlabel_vbuf_.mapped, zdata.data(), sizeof(zdata));
 
         VolumeUbo vol_u{};
         store_corrected_mvp(mvp, vol_u.mvp);
@@ -2191,7 +2284,7 @@ private:
         // Rotate the raymarch jitter only while accumulating: a still frame
         // averages the pattern into many samples; a moving scene keeps a static
         // dither (no shimmer).
-        vol_u.jitter_frame = in.accumulate ? in.frame_index : 0.0f;
+        vol_u.jitter_frame = in.averaged() ? in.frame_index : 0.0f;
         vol_u.clip[0] = in.clip_on ? 1.0f : 0.0f;
         vol_u.clip[1] = static_cast<float>(in.clip_axis);
         vol_u.clip[2] = static_cast<float>(in.clip_sign);
@@ -2216,53 +2309,6 @@ private:
                            VK_WHOLE_SIZE);
         vmaFlushAllocation(ctx_->allocator, volume_ubuf_.alloc, 0,
                            VK_WHOLE_SIZE);
-    }
-
-    // Billboarded "z" glyph just past the +Z arrow tip.
-    // 18 verts = 3 quads; buffer size, draw count, and builder share it.
-    static constexpr std::uint32_t kZLabelVerts = 18;
-    static std::vector<float> build_z_label_verts(const ses::Mat4& view,
-                                                  const ses::Vec3d& eye) {
-        const ses::Vec3d right{view.m[0], view.m[4], view.m[8]};
-        const ses::Vec3d up{view.m[1], view.m[5], view.m[9]};
-        const ses::Vec3d center{0.0, 0.0, 1.18};
-        const double s = 0.24;
-        const ses::Vec3d nrm = normalized(eye - center);
-
-        std::vector<std::array<double, 2>> pts;
-        auto quad = [&](std::array<double, 2> a, std::array<double, 2> b,
-                        std::array<double, 2> c, std::array<double, 2> d) {
-            pts.push_back(a);
-            pts.push_back(b);
-            pts.push_back(c);
-            pts.push_back(a);
-            pts.push_back(c);
-            pts.push_back(d);
-        };
-        quad({-0.4, 0.5}, {0.4, 0.5}, {0.4, 0.34}, {-0.4, 0.34});
-        quad({-0.4, -0.34}, {0.4, -0.34}, {0.4, -0.5}, {-0.4, -0.5});
-        const double ax = 0.4, ay = 0.40, bx = -0.4, by = -0.40, ht = 0.11;
-        const double dx = bx - ax, dy = by - ay;
-        const double dl = std::sqrt(dx * dx + dy * dy);
-        const double px = -dy / dl * ht, py = dx / dl * ht;
-        quad({ax + px, ay + py}, {ax - px, ay - py}, {bx - px, by - py},
-             {bx + px, by + py});
-
-        std::vector<float> verts;
-        verts.reserve(pts.size() * 9);
-        for (const std::array<double, 2>& p : pts) {
-            const ses::Vec3d w = center + (p[0] * s) * right + (p[1] * s) * up;
-            verts.push_back(static_cast<float>(w.x));
-            verts.push_back(static_cast<float>(w.y));
-            verts.push_back(static_cast<float>(w.z));
-            verts.push_back(static_cast<float>(nrm.x));
-            verts.push_back(static_cast<float>(nrm.y));
-            verts.push_back(static_cast<float>(nrm.z));
-            verts.push_back(0.75f);
-            verts.push_back(0.85f);
-            verts.push_back(1.0f);
-        }
-        return verts;
     }
 
     DeviceContext* ctx_ = nullptr;
@@ -2394,6 +2440,7 @@ private:
     int marker_instance_count_ = 0;
     int gizmo_vertex_count_ = 0;
     int mesh_vertex_count_ = 0;
+    bool upload_failure_reported_ = false;
 };
 
 }  // namespace ses_vk

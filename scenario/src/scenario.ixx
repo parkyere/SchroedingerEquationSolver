@@ -329,7 +329,7 @@ struct CorralApi {
     virtual double confinement() const = 0;  // probability inside the ring
     virtual bool relaxing() const = 0;
     virtual void fire_packet() = 0;  // scatter a packet off the fence
-    // Standing wave AT the Fermi energy (k_F R ~ j0_10, ~10 nodes), not the ground.
+    // Standing wave at the Fermi energy (k_F R = j_{0,3}: a node on the fence).
     virtual void fermi_wave() = 0;
 };
 
@@ -509,9 +509,8 @@ inline void unpack_interleaved(const float* s,
 }
 
 // z = 0 plane -> interleaved float pairs, replicated nz-deep into the display
-// slab (x-fastest flat layout: the plane IS the field's linear data).
-// SERIAL on purpose: ses::parallel_for in a shared module function crashes a
-// pool worker (MSVC modules footgun; fine in leaf scene modules). ~1 ms at 512^2.
+// slab (x-fastest flat layout: the plane IS the field's linear data). Serial:
+// ~1 ms at 512^2.
 inline void pack_plane_staging(const std::vector<std::complex<double>>& plane,
                                int nz, std::vector<float>& staging) {
     const std::size_t n = plane.size();

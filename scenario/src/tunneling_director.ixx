@@ -25,7 +25,7 @@ public:
     TunnelApi* tunnel() override { return this; }
 
     // Selftest hook.
-    double transmitted_max() const override { return t_max_; }
+    double transmitted_max() const override { return t_max_.value_or(0.0); }
 
 protected:
     ses::WavepacketSimulation remake_simulation() const override { return make(); }
@@ -44,10 +44,12 @@ protected:
 
     std::string title_suffix() override {
         return strf("  V0 = {:.2f} eV, E = {:.2f} eV (forbidden)  P(x<{:.0f}) {:.3f} | "
-                    "P(x>{:.0f}) {:.3f} (max T {:.3f})",
+                    "P(x>{:.0f}) {:.3f} ({})",
                     kTunnelV0 * kHaToEv,
                     0.5 * kTunnelK0 * kTunnelK0 * kHaToEv, kTunnelXLo,
-                    p_left_, kTunnelXHi, p_right_, t_max_);
+                    p_left_, kTunnelXHi, p_right_,
+                    t_max_ ? strf("max T {:.3f}", *t_max_)
+                           : std::string("measured: no max T until reset"));
     }
 
     // Slab transmission tallies via the base probe (gate/cadence/skip there).
@@ -69,15 +71,19 @@ protected:
         }
         p_left_ = left;
         p_right_ = right;
-        t_max_ = std::max(t_max_, p_right_);
+        if (t_max_) {
+            t_max_ = std::max(*t_max_, p_right_);
+        }
         title_dirty_ = true;
     }
 
-    void after_reset() override {
+    // A measured packet is not the fired one: its P(x>hi) is no transmission.
+    void on_new_state() override {
         p_left_ = 0.0;
         p_right_ = 0.0;
-        t_max_ = 0.0;
+        t_max_.reset();
     }
+    void after_reset() override { t_max_ = 0.0; }
 
 private:
     static ses::WavepacketSimulation make() {
@@ -95,7 +101,7 @@ private:
 
     double p_left_ = 0.0;
     double p_right_ = 0.0;
-    double t_max_ = 0.0;
+    std::optional<double> t_max_ = 0.0;  // none = not the fired packet
 };
 
 }  // namespace ses_shell

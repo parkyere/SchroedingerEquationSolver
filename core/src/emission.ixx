@@ -1,7 +1,7 @@
 module;
 #include <numbers>
 #include <algorithm>
-
+#include <cassert>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -82,15 +82,24 @@ struct PhotonRecord {
     int helicity;  // +1 / -1 along n
 };
 
-// e_lambda(n) = (theta_hat + i lambda phi_hat)/sqrt2; e_+(z_hat) =
-// (x_hat + i y_hat)/sqrt2 pins the convention (sigma+ along +z). n unit.
-inline DipoleMatrixElement helicity_vector(const Vec3d& n, int lambda) noexcept {
-    const double st = std::sqrt(std::max(0.0, n.x * n.x + n.y * n.y));
+// theta_hat x phi_hat = n.
+struct TransverseFrame {
+    Vec3d theta_hat;
+    Vec3d phi_hat;
+};
+
+inline TransverseFrame transverse_frame(const Vec3d& n) noexcept {
+    assert(std::abs(dot(n, n) - 1.0) < 1e-9);
+    const double st = std::sqrt(n.x * n.x + n.y * n.y);
     const double cph = st > 0.0 ? n.x / st : 1.0;  // poles: phi = 0
     const double sph = st > 0.0 ? n.y / st : 0.0;
-    const double ct = n.z;
-    const Vec3d th{ct * cph, ct * sph, -st};
-    const Vec3d ph{-sph, cph, 0.0};
+    return {{n.z * cph, n.z * sph, -st}, {-sph, cph, 0.0}};
+}
+
+// e_lambda(n) = (theta_hat + i lambda phi_hat)/sqrt2; e_+(z_hat) =
+// (x_hat + i y_hat)/sqrt2 pins the convention (sigma+ along +z).
+inline DipoleMatrixElement helicity_vector(const Vec3d& n, int lambda) noexcept {
+    const auto [th, ph] = transverse_frame(n);
     const double s2 = std::sqrt(0.5);
     const double l = lambda >= 0 ? 1.0 : -1.0;
     return DipoleMatrixElement{{th.x * s2, l * ph.x * s2},

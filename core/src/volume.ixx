@@ -87,16 +87,22 @@ struct VolumeSample {
     double alpha{};
 };
 
-// Premultiplied front-to-back compositing; early-out at a >= 0.999 drops <= 1e-3 of alpha.
-inline Rgba composite_front_to_back(const std::vector<VolumeSample>& samples) noexcept {
+inline constexpr double kAlphaSaturated = 0.999;  // march early-out: drops <= 1e-3 of alpha
+
+// Premultiplied front-to-back "over": s goes behind what `out` already holds.
+inline constexpr void composite_over(Rgba& out, const VolumeSample& s) noexcept {
+    const double w = (1.0 - out.a) * s.alpha;
+    out.r += w * s.color.r;
+    out.g += w * s.color.g;
+    out.b += w * s.color.b;
+    out.a += w;
+}
+
+inline Rgba composite_front_to_back(std::span<const VolumeSample> samples) noexcept {
     Rgba out{};
     for (const VolumeSample& s : samples) {
-        const double w = (1.0 - out.a) * s.alpha;
-        out.r += w * s.color.r;
-        out.g += w * s.color.g;
-        out.b += w * s.color.b;
-        out.a += w;
-        if (out.a >= 0.999) {
+        composite_over(out, s);
+        if (out.a >= kAlphaSaturated) {
             break;
         }
     }
@@ -178,26 +184,19 @@ struct DepthSample {
 inline Rgba composite_with_layers(std::span<const DepthSample> samples,
                                   std::span<const DepthSample> layers) noexcept {
     Rgba out{};
-    const auto over = [&out](const VolumeSample& s) {
-        const double w = (1.0 - out.a) * s.alpha;
-        out.r += w * s.color.r;
-        out.g += w * s.color.g;
-        out.b += w * s.color.b;
-        out.a += w;
-    };
     std::size_t next = 0;
     for (const DepthSample& s : samples) {
         while (next < layers.size() && layers[next].t <= s.t) {
-            over(layers[next].sample);
+            composite_over(out, layers[next].sample);
             ++next;
         }
-        over(s.sample);
-        if (out.a >= 0.999) {
+        composite_over(out, s.sample);
+        if (out.a >= kAlphaSaturated) {
             break;
         }
     }
     while (next < layers.size()) {
-        over(layers[next].sample);
+        composite_over(out, layers[next].sample);
         ++next;
     }
     return out;

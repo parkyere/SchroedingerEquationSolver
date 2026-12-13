@@ -4,6 +4,7 @@ module;
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <limits>
 #include <utility>
 #include <vector>
 export module ses.ladder;
@@ -19,7 +20,16 @@ import ses.spectral;
 
 export namespace ses {
 
+// ||a psi||^2 below this = annihilated: psi stays untouched.
+inline constexpr double kLadderVanishEps = 1e-6;
+
 namespace ladder_detail {
+
+inline constexpr double kEdgeLeakTol = 1e-6;     // edge / bulk density
+inline constexpr double kEnergyRelTol = 1e-3;    // |E - (n+1/2)w| / E
+inline constexpr double kBandLeftover = 1e-10;   // norm^2 left to scan
+inline constexpr double kMaxResidual = 0.5;      // weight outside the band
+inline constexpr double kMajorityWeight = 0.5;   // |<claimed|psi>|^2
 
 // Shared a/adag kernel; d/dx spectral (FFT ik).
 inline std::vector<std::complex<double>> apply(const Field1D& psi, double omega,
@@ -61,6 +71,11 @@ inline void store_normalized(Field1D& psi, const std::vector<std::complex<double
         psi[i] = inv * v[static_cast<std::size_t>(i)];
     }
 }
+
+// Odd level: jump J = 2 psi_edge at the periodic seam, so the spectral T
+// (T_m = (-1)^m / (h m)^2) leaves ||(H - E) psi||^2 = kSeamVariance psi_edge^2 / h^3,
+// kSeamVariance = 8 sum_{j >= 0} (sum_{m > j} (-1)^m / m^2)^2. Even levels: less.
+constexpr double kSeamVariance = 5.7273;
 
 // ---- scaled Hermite chain ------------------------------------------------
 // Plain seed exp(-omega x^2/2) underflows to EXACT zero (arg > ~745), zeroing
@@ -239,9 +254,16 @@ inline std::vector<std::pair<double, double>> ho1d_spectrum(
 }
 
 // Representability ceiling: largest level whose Hermite oracle stays faithful
-// on the grid (energy within 0.1% of (n+1/2)w). Box-limited for a soft well,
-// Nyquist-limited for a stiff one; caps the STABLE rungs (>> ladder_cap).
-inline int ho_level_cap(const Grid1D& g, double omega) {
+// on the grid. Box-limited for a soft well, Nyquist-limited for a stiff one;
+// caps the STABLE rungs (>> ladder_cap).
+// seam_var_tol (Ha^2) bounds the Var(H) the periodic seam adds to any level up
+// to the cap: pass the caller's eigenstate gate.
+inline int ho_level_cap(
+    const Grid1D& g, double omega,
+    double seam_var_tol = std::numeric_limits<double>::infinity()) {
+    if (!(omega > 0.0) || !std::isfinite(omega)) {
+        return 0;
+    }
     std::vector<double> v(static_cast<std::size_t>(g.n));
     for (int i = 0; i < g.n; ++i) {
         const double x = g.coord(i);
@@ -251,10 +273,10 @@ inline int ho_level_cap(const Grid1D& g, double omega) {
     // Faithful = (a) contained AND (b) energy-exact.
     // (a) catches box truncation that (b) CANNOT: a clipped Hermite slice still
     //     satisfies k(x)^2/2 + V = E at every sample, so its grid energy stays
-    //     within ~1e-5 of (n+1/2)w with turning points outside the box. Test:
-    //     boundary density below 1e-6 of the bulk.
+    //     within ~1e-5 of (n+1/2)w with turning points outside the box.
     // (b) catches the Nyquist side (aliased <T>); scale-invariant.
     std::vector<std::complex<double>> phi(static_cast<std::size_t>(g.n));
+    const double h4 = std::pow(g.spacing(), 4);
     auto faithful = [&](const ladder_detail::ScaledChain& chain, int n) {
         parallel_for(g.n, [&](int i) {
             phi[static_cast<std::size_t>(i)] = chain.value(i);
@@ -270,8 +292,11 @@ inline int ho_level_cap(const Grid1D& g, double omega) {
         }
         const double edge = std::max(std::norm(phi.front()),
                                      std::norm(phi.back()));
-        if (edge > 1e-6 * bulk) {
+        if (edge > ladder_detail::kEdgeLeakTol * bulk) {
             return false;  // leaks out of the box: not this grid's state
+        }
+        if (ladder_detail::kSeamVariance * edge > seam_var_tol * den_x * h4) {
+            return false;
         }
         fft(phi);
         double num_t = 0.0;
@@ -283,7 +308,7 @@ inline int ho_level_cap(const Grid1D& g, double omega) {
         }
         const double e = num_t / den_k + num_v / den_x;
         const double e_exact = (n + 0.5) * omega;
-        return std::abs(e - e_exact) <= 1e-3 * e_exact;
+        return std::abs(e - e_exact) <= ladder_detail::kEnergyRelTol * e_exact;
     };
     // Probe bound: a safety net above the physics ceilings, not the cap. The
     // measured boundary can overhang n_box (faithfulness fades over an Airy
@@ -338,24 +363,27 @@ inline int ho_level_cap(const Grid1D& g, double omega) {
 // counterpart of ladder_rung_stable. Project c_n = <n|psi>, act on the
 // coefficients, resynthesize from noise-free oracles: no spectral derivative,
 // so it works at ANY grid k_max. residual = outside-band weight; psi is
-// written only when the band holds the state (residual <= 1/2) AND the
-// result does not vanish. norm2 = counting norm^2 inside the band.
+// written only when the band holds the state (residual_tol) AND the
+// result does not vanish. norm2 = counting norm^2 inside the band. A caller
+// that discards above a smaller residual passes it as residual_tol and skips
+// the resynthesis.
 struct LadderBand {
     double norm2 = 0.0;
     double residual = 0.0;
 };
 
 inline LadderBand ladder_fock(Field1D& psi, double omega, Rung rung, int n_top,
-                              double vanish_eps = 1e-6) {
+                              double vanish_eps = kLadderVanishEps,
+                              double residual_tol = ladder_detail::kMaxResidual) {
     const bool up = rung == Rung::Raise;
     const Grid1D& g = psi.grid();
     const double h = g.spacing();
     const double psi_n2 = norm_sq(psi);
     // Pass 1: project c_n = <n|psi> off ONE scaled chain -- no basis storage
     // (O(band*grid) memory would forbid deep bands). Early stop once the band
-    // holds all but 1e-10 of the state: every unscanned |c_n|^2 is then bounded
-    // by that leftover, so the residual stays honest. Sums use the chunk-ordered
-    // parallel reduction (bitwise-deterministic).
+    // holds all but kBandLeftover of the state: every unscanned |c_n|^2 is then
+    // bounded by that leftover, so the residual stays honest. Sums use the
+    // chunk-ordered parallel reduction (bitwise-deterministic).
     struct DotAcc {
         std::complex<double> dot{};
         double n2 = 0.0;
@@ -380,7 +408,7 @@ inline LadderBand ladder_fock(Field1D& psi, double omega, Rung rung, int n_top,
         inv_norm.push_back(inv);
         c.push_back(acc.dot * h * inv);
         inside += std::norm(c.back());
-        if (inside >= (1.0 - 1e-10) * psi_n2) {
+        if (inside >= (1.0 - ladder_detail::kBandLeftover) * psi_n2) {
             break;  // the band holds the whole state; higher c_n ~ 0
         }
     }
@@ -403,7 +431,7 @@ inline LadderBand ladder_fock(Field1D& psi, double omega, Rung rung, int n_top,
             norm2 += (n + 1.0) * std::norm(c[static_cast<std::size_t>(n + 1)]);
         }
     }
-    if (residual > 0.5 || norm2 < vanish_eps) {
+    if (residual > residual_tol || norm2 < vanish_eps) {
         return {norm2, residual};  // outside the band or annihilated: psi untouched
     }
     // Pass 2: resynthesize psi = sum d_n |n> off a fresh chain, reusing the
@@ -468,7 +496,8 @@ inline int ladder_cap(const Grid1D& g, double omega, double defect_tol = 1e-6) {
 // a: psi <- a psi / ||a psi|| unless annihilated (||a psi||^2 < vanish_eps,
 // e.g. the ground state), in which case psi is untouched; returns ||a psi||^2
 // (n on |n>, <N> in general) either way.
-inline double ladder_lower(Field1D& psi, double omega, double vanish_eps = 1e-6) {
+inline double ladder_lower(Field1D& psi, double omega,
+                           double vanish_eps = kLadderVanishEps) {
     const std::vector<std::complex<double>> out =
         ladder_detail::apply(psi, omega, +1.0);
     const double norm2 = ladder_detail::norm_sq_h(out, psi.grid().spacing());
@@ -485,12 +514,20 @@ inline double ladder_lower(Field1D& psi, double omega, double vanish_eps = 1e-6)
 // rebuilt from the direct Hermite oracle carrying that phase, so the round-off
 // floor RESETS each rung instead of compounding (cap becomes ho_level_cap, not
 // the raw-chain noise cap). At the ground the operator refuses (returns ~0,
-// psi untouched). If psi is NOT the claimed eigenstate (oracle overlap < 1/2),
-// the raw result is kept: caller misclassified, honest output stands.
+// psi untouched); membership decides there, not ||a psi||^2: Strang squeezing
+// lifts that to ((omega dt)^2 / 8)^2 while psi is still |0>. If psi is NOT the
+// claimed eigenstate (oracle overlap < kMajorityWeight), the raw result is
+// kept: caller misclassified, honest output stands.
 inline double ladder_rung_stable(Field1D& psi, double omega, int n_from,
-                                 Rung rung, double vanish_eps = 1e-6) {
+                                 Rung rung,
+                                 double vanish_eps = kLadderVanishEps) {
     const bool up = rung == Rung::Raise;
     const Grid1D& g = psi.grid();
+    if (!up && n_from == 0 &&
+        std::norm(inner_product(ho_eigenstate(g, omega, 0), psi)) >=
+            ladder_detail::kMajorityWeight) {
+        return 0.0;
+    }
     Field1D raw = psi;
     double norm2 = 0.0;
     if (up) {
@@ -508,7 +545,7 @@ inline double ladder_rung_stable(Field1D& psi, double omega, int n_from,
     }
     const Field1D oracle = ho_eigenstate(g, omega, target);
     const std::complex<double> ov = inner_product(oracle, raw);
-    if (std::norm(ov) < 0.5) {
+    if (std::norm(ov) < ladder_detail::kMajorityWeight) {
         psi = std::move(raw);  // misclassified input: keep the raw output
         return norm2;
     }

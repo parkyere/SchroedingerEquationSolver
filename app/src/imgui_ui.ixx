@@ -6,11 +6,13 @@ module;
 #include <cstdio>
 #include <initializer_list>
 #include <numbers>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 export module app.imgui_ui;
 export import ses.scenario;
+import ses.scenario.panel_model;
 import ses.view_state;
 
 
@@ -25,8 +27,7 @@ constexpr const char* kBAxisNames[3] = {"Bx", "By", "Bz"};
 
 struct UiState {
     float rotor_dj = 1.0f;  // hbar per kick button
-    float efield = 0.0f;    // au; 0 = off
-    float bfield = 0.0f;    // au; 0 = off
+    bool kick_refused = false;
     int time_scale = 1;     // steps-per-frame multiplier (dt untouched)
     // Cross-section planes (Cloud view). axis 0/1/2 = x/y/z normal.
     bool clip_on = false;
@@ -37,24 +38,21 @@ struct UiState {
     int slice_axis = 2;
     float slice_offset = 0.0f;
     int slice_map = 0;       // 0 density, 1 Re(psi), 2 phase
-    // matches kHo1dOmega at boot (UiState resets per scene -> slider agrees).
-    float ho_omega = 0.25f;
-    // matches kDw1dBarrier at boot.
-    float dw_barrier = 0.12f;
-    // boot values match the director's.
-    float ds_sep = 8.0f;
-    float ds_width = 2.0f;
-    float ds_flux_pi = 0.0f;
-    float la_b = 0.4f;
-    float la_k0 = 1.5f;
-    float cr_r = 10.0f;
-    float qd_w0 = 0.5f;
-    float qd_b = 0.6f;
-    float bl_v0 = 1.5f;
-    float bl_f = 0.05f;
-    float ru_e = 25.0f;
-    float ru_z = 79.0f;
+    ses_shell::SliderHold held;
 };
+
+// Button on the current row, or on the next one when the window is too narrow.
+inline bool row_button(const char* label) {
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float width = ImGui::CalcTextSize(label, nullptr, true).x +
+                        2.0f * style.FramePadding.x;
+    const float right =
+        ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+    if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + width <= right) {
+        ImGui::SameLine();
+    }
+    return ImGui::Button(label);
+}
 
 inline void draw_axis_cycle(const char* id, int& axis) {
     const char* name = kAxisNames[axis];
@@ -63,6 +61,39 @@ inline void draw_axis_cycle(const char* id, int& axis) {
         axis = (axis + 1) % 3;
     }
     ImGui::PopID();
+}
+
+// Slider over a value the panel owns.
+inline void panel_slider(const char* label, float& value, float lo, float hi,
+                         const char* fmt) {
+    const float before = value;
+    ImGui::SliderFloat(label, &value, lo, hi, fmt,
+                       ImGuiSliderFlags_AlwaysClamp);
+    value = ses_shell::keep_finite(value, before);
+}
+
+// Slider over a value the director owns; the result is the edit to apply.
+inline std::optional<double> director_slider(
+    UiState& ui, const char* label, double truth, float lo, float hi,
+    const char* fmt, ImGuiSliderFlags flags = 0,
+    ses_shell::SliderApply apply = ses_shell::SliderApply::Live) {
+    const ImGuiID id = ImGui::GetID(label);
+    const float now = static_cast<float>(truth);
+    float shown = ui.held.seed(id, now);
+    ImGui::SliderFloat(label, &shown, lo, hi, fmt,
+                       flags | ImGuiSliderFlags_AlwaysClamp);
+    return ui.held.settle(apply, id, now, shown, ImGui::IsItemActive(),
+                          ImGui::IsItemDeactivatedAfterEdit());
+}
+
+// The same over an energy: Ha in and out, eV on screen.
+inline std::optional<double> ev_slider(UiState& ui, const char* label,
+                                       double truth_ha, float lo_ha,
+                                       float hi_ha, const char* fmt) {
+    const float ev = static_cast<float>(kHaToEv);
+    const auto v = director_slider(ui, label, static_cast<float>(truth_ha) * ev,
+                                   lo_ha * ev, hi_ha * ev, fmt);
+    return v ? std::optional<double>{static_cast<float>(*v) / ev} : v;
 }
 
 template <typename ShellT>
@@ -84,8 +115,7 @@ void draw_cross_section(ShellT& shell, UiState& ui) {
         ImGui::SetNextItemWidth(140.0f);
         const float fbox = static_cast<float>(box);
         ui.clip_offset = std::clamp(ui.clip_offset, -fbox, fbox);
-        ImGui::SliderFloat("clip @", &ui.clip_offset, -fbox, fbox, "%.0f a0",
-                           ImGuiSliderFlags_AlwaysClamp);
+        panel_slider("clip @", ui.clip_offset, -fbox, fbox, "%.0f a0");
     }
     ImGui::Checkbox("Slice", &ui.slice_on);
     if (ImGui::IsItemHovered()) {
@@ -102,8 +132,7 @@ void draw_cross_section(ShellT& shell, UiState& ui) {
         ImGui::SetNextItemWidth(220.0f);
         const float fbox = static_cast<float>(box);
         ui.slice_offset = std::clamp(ui.slice_offset, -fbox, fbox);
-        ImGui::SliderFloat("slice @", &ui.slice_offset, -fbox, fbox, "%.0f a0",
-                           ImGuiSliderFlags_AlwaysClamp);
+        panel_slider("slice @", ui.slice_offset, -fbox, fbox, "%.0f a0");
     }
 }
 
@@ -181,7 +210,7 @@ void end_panel(ShellT& shell, UiState& ui) {
 
 // Shell-wide view controls mirroring the global hotkeys F and [ ].
 template <typename ShellT>
-void draw_view_controls(ShellT& shell) {
+void draw_view_controls(ShellT& shell, UiState& ui) {
     if (ImGui::Button(shell.flow_on() ? "Flow off (F)" : "Flow (F)")) {
         shell.toggle_flow();
     }
@@ -190,14 +219,13 @@ void draw_view_controls(ShellT& shell) {
                           "velocity field) over the cloud view.");
     }
     ImGui::SameLine();
-    float absorb = static_cast<float>(shell.absorbance());
     // Fill the rest of the row; the label rides INSIDE the slider so it can
     // never clip past the window edge.
     ImGui::SetNextItemWidth(-FLT_MIN);
-    if (ImGui::SliderFloat("##fog", &absorb, 0.1f, 50.0f, "Fog ([ ]) %.2f",
-                           ImGuiSliderFlags_Logarithmic |
-                               ImGuiSliderFlags_AlwaysClamp)) {
-        shell.set_absorbance(absorb);
+    if (const auto v =
+            director_slider(ui, "##fog", shell.absorbance(), 0.1f, 50.0f,
+                            "Fog ([ ]) %.2f", ImGuiSliderFlags_Logarithmic)) {
+        shell.set_absorbance(*v);
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Beer-Lambert absorbance of the |psi|^2 fog "
@@ -227,7 +255,10 @@ inline void draw_energy_spectrometer(const char* title, double emax,
     const float bx = origin.x + 4.0f;
     const float bw = 30.0f;
     const float by = origin.y + 12.0f;
-    const float bh = win_h - 70.0f;
+    // The bar takes what the axis margin and the footer line leave.
+    const float axis_margin = 20.0f;
+    const float bh = ImGui::GetContentRegionAvail().y - axis_margin -
+                     ImGui::GetTextLineHeightWithSpacing();
     // Rainbow scale, 7 stops red(bottom) -> violet(top).
     const ImU32 stops[7] = {
         IM_COL32(225, 40, 40, 255),  IM_COL32(235, 140, 35, 255),
@@ -254,7 +285,7 @@ inline void draw_energy_spectrometer(const char* title, double emax,
                     buf);
     }
     plot(dl, bx, bw, by, bh, emax);
-    ImGui::Dummy(ImVec2(win_w - 20.0f, bh + 20.0f));
+    ImGui::Dummy(ImVec2(win_w - 20.0f, bh + axis_margin));
     ImGui::TextDisabled("%s", footer);
     ImGui::End();
 }
@@ -369,11 +400,15 @@ void draw_hydrogen_panel(ShellT& shell, UiState& ui, ses_shell::HydrogenApi& hy)
     ImGui::SameLine();
     if (ImGui::Button("Laser (L)")) hy.toggle_laser();
 
-    draw_view_controls(shell);
+    draw_view_controls(shell, ui);
 
     // Both static fields: SIGNED slider (either direction is a real field)
     // + an axis button. Sliders read director truth first so R / Laser
     // zeroing a field never leaves a stale knob (cf. time scale).
+    // The fields act through the GPU half-potential tables only.
+    const bool cpu_fallback =
+        shell.director().compute_attempted() && !shell.director().gpu_ok();
+    ImGui::BeginDisabled(cpu_fallback);
     ImGui::PushID("efield");
     if (ImGui::Button(kAxisNames[hy.efield_axis()])) {
         hy.toggle_efield_axis();
@@ -382,10 +417,9 @@ void draw_hydrogen_panel(ShellT& shell, UiState& ui, ses_shell::HydrogenApi& hy)
         ImGui::SetTooltip("E-field axis (cycles z -> x -> y).");
     }
     ImGui::SameLine();
-    ui.efield = static_cast<float>(hy.efield_e0());
-    if (ImGui::SliderFloat("E-field (au)", &ui.efield, -0.1f, 0.1f, "%+.3f",
-                           ImGuiSliderFlags_AlwaysClamp)) {
-        hy.set_efield_e0(static_cast<double>(ui.efield));
+    if (const auto v = director_slider(ui, "E-field (au)", hy.efield_e0(),
+                                       -0.1f, 0.1f, "%+.3f")) {
+        hy.set_efield_e0(*v);
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Static uniform E-field along the chosen axis "
@@ -394,9 +428,8 @@ void draw_hydrogen_panel(ShellT& shell, UiState& ui, ses_shell::HydrogenApi& hy)
                           "then field-ionizes.");
     }
     ImGui::PopID();
-    if (ui.efield != 0.0f) {
-        ImGui::SameLine();
-        ImGui::Text("%+.1e V/m", ui.efield * kAuEfieldToVm);
+    if (hy.efield_e0() != 0.0) {
+        ImGui::Text("E = %+.1e V/m", hy.efield_e0() * kAuEfieldToVm);
     }
 
     ImGui::PushID("bfield");
@@ -407,10 +440,9 @@ void draw_hydrogen_panel(ShellT& shell, UiState& ui, ses_shell::HydrogenApi& hy)
         ImGui::SetTooltip("B-field axis (cycles z -> x -> y).");
     }
     ImGui::SameLine();
-    ui.bfield = static_cast<float>(hy.bfield_b());
-    if (ImGui::SliderFloat("B-field (au)", &ui.bfield, -0.2f, 0.2f, "%+.3f",
-                           ImGuiSliderFlags_AlwaysClamp)) {
-        hy.set_bfield_b(static_cast<double>(ui.bfield));
+    if (const auto v = director_slider(ui, "B-field (au)", hy.bfield_b(),
+                                       -0.2f, 0.2f, "%+.3f")) {
+        hy.set_bfield_b(*v);
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Magnetic field along the chosen axis. The cloud "
@@ -419,6 +451,10 @@ void draw_hydrogen_panel(ShellT& shell, UiState& ui, ses_shell::HydrogenApi& hy)
                           "to see it rotate; s and p_z do not precess about z.");
     }
     ImGui::PopID();
+    ImGui::EndDisabled();
+    if (cpu_fallback) {
+        ImGui::TextUnformatted("E / B need the GPU path (now on the CPU)");
+    }
 
     draw_time_scale(shell, ui);
 
@@ -447,26 +483,28 @@ void draw_hydrogen_panel(ShellT& shell, UiState& ui, ses_shell::HydrogenApi& hy)
     draw_spectrometer(hy);
 }
 
+// Curve: the scene draws no cloud and has no position measurement.
+enum class GenericView { Volume, Curve };
+
 template <typename ShellT>
 void draw_generic_panel(ShellT& shell, UiState& ui,
                         std::initializer_list<std::pair<const char*, char>>
-                            scene_keys) {
+                            scene_keys,
+                        GenericView view = GenericView::Volume) {
+    const bool volume = view == GenericView::Volume;
     begin_panel(shell);
     if (ImGui::Button("Real time (1)")) shell.set_real_time();
-    ImGui::SameLine();
     for (const auto& k : scene_keys) {
-        if (ImGui::Button(k.first)) shell.press(k.second);
-        ImGui::SameLine();
+        if (row_button(k.first)) shell.press(k.second);
     }
-    if (ImGui::Button("Measure (M)")) shell.measure_now();
+    if (volume && row_button("Measure (M)")) shell.measure_now();
     if (ImGui::Button("Reset (R)")) shell.reset_simulation();
-    ImGui::SameLine();
-    if (ImGui::Button("Cloud/Surface (Tab)")) shell.toggle_view_mode();
-    ImGui::SameLine();
-    if (ImGui::Button("Pause (Space)")) shell.toggle_pause();
-    ImGui::SameLine();
-    if (ImGui::Button("Face z (Z)")) shell.snap_camera_z();
-    draw_view_controls(shell);
+    if (volume && row_button("Cloud/Surface (Tab)")) shell.toggle_view_mode();
+    if (row_button("Pause (Space)")) shell.toggle_pause();
+    if (row_button("Face z (Z)")) shell.snap_camera_z();
+    if (volume) {
+        draw_view_controls(shell, ui);
+    }
     end_panel(shell, ui);
 }
 
@@ -475,34 +513,25 @@ void draw_generic_panel(ShellT& shell, UiState& ui,
 // -> top. brightness = sqrt(weight): faint components still read.
 inline constexpr double kStateSpectrumMaxEv = 200.0;
 template <typename ApiT>
-void draw_state_spectrometer(ApiT& api) {
-    char footer[40];
-    std::snprintf(footer, sizeof(footer), "0-%.0f eV  levels: %d",
-                  kStateSpectrumMaxEv, api.spectrum_count());
+ses_shell::StripLevels state_levels(ApiT& api) {
+    ses_shell::StripLevels levels;
+    const int n = api.spectrum_count();
+    levels.reserve(static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        levels.emplace_back(api.spectrum_ev(i), api.spectrum_weight(i));
+    }
+    return levels;
+}
+
+inline void draw_state_spectrometer(const ses_shell::StripLevels& levels) {
+    const std::string footer =
+        ses_shell::strip_footer(levels, kStateSpectrumMaxEv);
     draw_energy_spectrometer(
-        "State spectrum", kStateSpectrumMaxEv, footer,
-        [&api](ImDrawList* dl, float bx, float bw, float by, float bh,
-               double emax_ev) {
-            const int n = api.spectrum_count();
-            double wmax = 1e-12;
-            for (int i = 0; i < n; ++i) {
-                const double w = api.spectrum_weight(i);
-                if (std::isfinite(w) && w > wmax) {
-                    wmax = w;
-                }
-            }
-            for (int i = 0; i < n; ++i) {
-                const double ev = api.spectrum_ev(i);
-                const double w = api.spectrum_weight(i);
-                if (!std::isfinite(ev) || ev < 0.0 || ev > emax_ev ||
-                    !(std::isfinite(w) && w > 0.0)) {
-                    continue;
-                }
-                const float b = std::clamp(
-                    static_cast<float>(std::sqrt(w / wmax)), 0.0f, 1.0f);
-                if (b < 0.02f) {
-                    continue;
-                }
+        "State spectrum", kStateSpectrumMaxEv, footer.c_str(),
+        [&levels](ImDrawList* dl, float bx, float bw, float by, float bh,
+                  double emax_ev) {
+            for (const auto& [ev, b] :
+                 ses_shell::strip_lines(levels, emax_ev)) {
                 const float y =
                     by + bh * static_cast<float>(1.0 - ev / emax_ev);
                 dl->AddRectFilled(
@@ -517,25 +546,21 @@ template <typename ShellT>
 void draw_ladder1d_panel(ShellT& shell, UiState& ui, ses_shell::Ladder1dApi& ld) {
     begin_panel(shell);
     if (ImGui::Button("Ladder up (U)")) shell.press('U');
-    ImGui::SameLine();
-    if (ImGui::Button("Ladder down (D)")) shell.press('D');
-    ImGui::SameLine();
-    if (ImGui::Button("Random mix (S)")) shell.press('S');
+    if (row_button("Ladder down (D)")) shell.press('D');
+    if (row_button("Random mix (S)")) shell.press('S');
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Random coherent superposition over n = 0..5 (a "
                           "pure state).\nThe phasor curve sloshes -- watch "
                           "the ladder act on EVERY component.");
     }
-    ImGui::SameLine();
-    if (ImGui::Button("Ground (2)")) shell.press('2');
+    if (row_button("Ground (2)")) shell.press('2');
     if (ImGui::Button("Cat (C)")) shell.press('C');
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Schrodinger cat |a> + |-a>: two coherent lobes.\n"
                           "Interference fringes appear when they cross the\n"
                           "trap center.");
     }
-    ImGui::SameLine();
-    if (ImGui::Button(ld.loss_on() ? "Loss off (X)" : "Photon loss (X)")) {
+    if (row_button(ld.loss_on() ? "Loss off (X)" : "Photon loss (X)")) {
         shell.press('X');
     }
     if (ImGui::IsItemHovered()) {
@@ -549,10 +574,8 @@ void draw_ladder1d_panel(ShellT& shell, UiState& ui, ses_shell::Ladder1dApi& ld)
         ImGui::Text("photons lost: %lld", ld.jump_count());
     }
     if (ImGui::Button("Reset (R)")) shell.reset_simulation();
-    ImGui::SameLine();
-    if (ImGui::Button("Pause (Space)")) shell.toggle_pause();
-    ImGui::SameLine();
-    if (ImGui::Button("Face z (Z)")) shell.snap_camera_z();
+    if (row_button("Pause (Space)")) shell.toggle_pause();
+    if (row_button("Face z (Z)")) shell.snap_camera_z();
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Snap the camera onto the +z axis: the textbook "
                           "straight-on view\n(x right, y up; the phasor "
@@ -560,12 +583,10 @@ void draw_ladder1d_panel(ShellT& shell, UiState& ui, ses_shell::Ladder1dApi& ld)
     }
     // Apply on release, not per drag frame: each omega re-sweeps the whole
     // Hermite chain (~19000 levels at the stiff stop) -- too costly at 60 Hz.
-    ImGui::SliderFloat("Well omega (au)", &ui.ho_omega, 0.05f, 4.0f, "%.2f",
-                       ImGuiSliderFlags_AlwaysClamp);
-    if (ImGui::IsItemDeactivatedAfterEdit()) {
-        ld.set_omega(static_cast<double>(ui.ho_omega));
-    } else if (!ImGui::IsItemActive()) {
-        ui.ho_omega = static_cast<float>(ld.omega());
+    if (const auto v = director_slider(ui, "Well omega (au)", ld.omega(), 0.05f,
+                                       4.0f, "%.2f", 0,
+                                       ses_shell::SliderApply::OnRelease)) {
+        ld.set_omega(*v);
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Well stiffness w (width ~ 1/sqrt(w)); applies "
@@ -577,7 +598,7 @@ void draw_ladder1d_panel(ShellT& shell, UiState& ui, ses_shell::Ladder1dApi& ld)
                           ld.max_level());
     }
     end_panel(shell, ui);
-    draw_state_spectrometer(ld);  // right-side vertical strip (own window)
+    draw_state_spectrometer(state_levels(ld));  // right-side strip (own window)
 }
 
 template <typename ShellT>
@@ -589,14 +610,9 @@ void draw_doublewell_panel(ShellT& shell, UiState& ui,
     if (ImGui::Button("Pause (Space)")) shell.toggle_pause();
     ImGui::SameLine();
     if (ImGui::Button("Face z (Z)")) shell.snap_camera_z();
-    ui.dw_barrier = static_cast<float>(dw.barrier());
-    float vb_ev = ui.dw_barrier * static_cast<float>(kHaToEv);
-    if (ImGui::SliderFloat("Barrier Vb (eV)", &vb_ev,
-                           0.04f * static_cast<float>(kHaToEv),
-                           0.30f * static_cast<float>(kHaToEv), "%.2f",
-                           ImGuiSliderFlags_AlwaysClamp)) {
-        ui.dw_barrier = vb_ev / static_cast<float>(kHaToEv);
-        dw.set_barrier(static_cast<double>(ui.dw_barrier));
+    if (const auto v = ev_slider(ui, "Barrier Vb (eV)", dw.barrier(), 0.04f,
+                                 0.30f, "%.2f")) {
+        dw.set_barrier(*v);
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("dE is exponential in the barrier: raising it "
@@ -650,6 +666,7 @@ void draw_h2plus_panel(ShellT& shell, UiState& ui, ses_shell::MoleculeApi& ml,
                     (ml.energy(0) + ml.nuclear_repulsion()) * kHaToEv);
     }
     ImGui::Separator();
+    ImGui::PushTextWrapPos(0.0f);
     ImGui::TextUnformatted("Rigid rotation (Ehrenfest nuclei, real proton mass; "
                            "the electron follows in the moving potential)");
     const int jm = ro.j_max();
@@ -671,26 +688,34 @@ void draw_h2plus_panel(ShellT& shell, UiState& ui, ses_shell::MoleculeApi& ml,
     // Keys X/Y add ONE hbar; the slider scales the buttons only.
     const float dj_max = static_cast<float>(std::max(1, jm));
     ui.rotor_dj = std::clamp(ui.rotor_dj, 1.0f, dj_max);
-    ImGui::SliderFloat("hbar per kick button", &ui.rotor_dj, 1.0f, dj_max,
-                       "%.0f", ImGuiSliderFlags_AlwaysClamp);
+    panel_slider("hbar per kick", ui.rotor_dj, 1.0f, dj_max, "%.0f");
     const double dj = static_cast<double>(ui.rotor_dj);
-    if (ImGui::Button("+Lx")) ro.kick(0, dj);
-    ImGui::SameLine();
-    if (ImGui::Button("-Lx")) ro.kick(0, -dj);
-    ImGui::SameLine();
-    if (ImGui::Button("+Ly")) ro.kick(1, dj);
-    ImGui::SameLine();
-    if (ImGui::Button("-Ly")) ro.kick(1, -dj);
-    ImGui::SameLine();
+    const auto kick_button = [&](const char* label, int axis, double dJ) {
+        if (ImGui::Button(label)) {
+            ui.kick_refused = !ro.kick(axis, dJ);
+        }
+        ImGui::SameLine();
+    };
+    ImGui::BeginDisabled(jm <= 0);  // every kick is refused until the cap is known
+    kick_button("+Lx", 0, dj);
+    kick_button("-Lx", 0, -dj);
+    kick_button("+Ly", 1, dj);
+    kick_button("-Ly", 1, -dj);
+    ImGui::EndDisabled();
     ImGui::TextUnformatted("(X / Y keys: +1 hbar)");
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Add nuclear angular momentum about the lab x / y "
                           "axis.\nA linear molecule carries none along its own "
                           "axis (that is the electron's Lambda).");
     }
+    if (ui.kick_refused) {
+        ImGui::TextUnformatted("last button kick refused: |L| would pass J_max, "
+                               "or the ion is not in real time on the GPU");
+    }
     ImGui::TextUnformatted("residual grid egg-box (h = 0.31): <H_el> wobbles "
                            "~0.3 mHa; J conserved to 0.2% per quarter turn "
                            "(arc contract)");
+    ImGui::PopTextWrapPos();
     end_panel(shell, ui);
 }
 
@@ -785,14 +810,13 @@ void draw_benzene_panel(ShellT& shell, UiState& ui, ses_shell::MoleculeApi& ml) 
     if (ImGui::Button("Pause (Space)")) shell.toggle_pause();
     ImGui::SameLine();
     if (ImGui::Button("Face z (Z)")) shell.snap_camera_z();
-    draw_view_controls(shell);
-    float atoms = static_cast<float>(ml.marker_opacity());
+    draw_view_controls(shell, ui);
     ImGui::SetNextItemWidth(-FLT_MIN);
-    if (ImGui::SliderFloat("##atoms", &atoms,
-                           static_cast<float>(ses::kMarkerOpacityMin), 1.0f,
-                           "Atoms opacity %.2f",
-                           ImGuiSliderFlags_AlwaysClamp)) {
-        ml.set_marker_opacity(atoms);
+    if (const auto v =
+            director_slider(ui, "##atoms", ml.marker_opacity(),
+                            static_cast<float>(ses::kMarkerOpacityMin), 1.0f,
+                            "Atoms opacity %.2f")) {
+        ml.set_marker_opacity(*v);
     }
     end_panel(shell, ui);
 }
@@ -801,37 +825,35 @@ template <typename ShellT>
 void draw_doubleslit_panel(ShellT& shell, UiState& ui,
                            ses_shell::SlitApi& sl) {
     begin_panel(shell);
-    if (ImGui::Button("Fire electron (2)")) shell.press('2');
+    if (ImGui::Button("Fire electron (2)")) sl.refire();
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("One electron per shot; the screen keeps\n"
                           "accumulating arrivals shot after shot.\n"
                           "Electrons don't interact -- a new shot replaces\n"
-                          "the one in flight.");
+                          "the one in flight. R or a slider clears the screen.");
     }
     ImGui::SameLine();
     if (ImGui::Button("Pause (Space)")) shell.toggle_pause();
     ImGui::SameLine();
     if (ImGui::Button("Face z (Z)")) shell.snap_camera_z();
-    ui.ds_sep = static_cast<float>(sl.separation());
-    if (ImGui::SliderFloat("Slit separation d", &ui.ds_sep, 4.0f, 16.0f,
-                           "%.1f", ImGuiSliderFlags_AlwaysClamp)) {
-        sl.set_separation(static_cast<double>(ui.ds_sep));
+    if (const auto v = director_slider(ui, "Slit separation d", sl.separation(),
+                                       4.0f, 16.0f, "%.1f")) {
+        sl.set_separation(*v);
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Fringe spacing on the screen goes as 1/d.");
     }
-    ui.ds_width = static_cast<float>(sl.width());
-    if (ImGui::SliderFloat("Slit width w", &ui.ds_width, 1.0f, 4.0f, "%.1f",
-                           ImGuiSliderFlags_AlwaysClamp)) {
-        sl.set_width(static_cast<double>(ui.ds_width));
+    if (const auto v = director_slider(ui, "Slit width w", sl.width(),
+                                       1.0f, 4.0f, "%.1f")) {
+        sl.set_width(*v);
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Single-slit envelope width goes as 1/w.");
     }
-    ui.ds_flux_pi = static_cast<float>(sl.flux() / std::numbers::pi);
-    if (ImGui::SliderFloat("Solenoid flux (pi)", &ui.ds_flux_pi, -2.0f, 2.0f,
-                           "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-        sl.set_flux(static_cast<double>(ui.ds_flux_pi) * std::numbers::pi);
+    if (const auto v = director_slider(ui, "Solenoid flux (pi)",
+                                       sl.flux() / std::numbers::pi,
+                                       -2.0f, 2.0f, "%.2f")) {
+        sl.set_flux(*v * std::numbers::pi);
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Aharonov-Bohm: a solenoid behind the wall "
@@ -847,33 +869,28 @@ template <typename ShellT>
 void draw_landau_panel(ShellT& shell, UiState& ui, ses_shell::LandauApi& la) {
     begin_panel(shell);
     if (ImGui::Button("Refire (2)")) shell.press('2');
-    ImGui::SameLine();
-    if (ImGui::Button("Ladder +B (3)")) shell.press('3');
-    ImGui::SameLine();
-    if (ImGui::Button("Ladder -B (4)")) shell.press('4');
+    if (row_button("Ladder +B (3)")) shell.press('3');
+    if (row_button("Ladder -B (4)")) shell.press('4');
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip(
             "a-dag / a: one cyclotron quantum (E_n = B(n + 1/2)).\n"
-            "Up refuses past the lattice band ceiling; down refuses on the\n"
-            "coherent orbit (a|alpha> = alpha|alpha>: no quantum to remove).");
+            "Up refuses past the lattice band ceiling or when the orbit would\n"
+            "reach the absorber frame; down refuses on the coherent orbit\n"
+            "(a|alpha> = alpha|alpha>: no quantum to remove).");
     }
-    ImGui::SameLine();
-    if (ImGui::Button("Pause (Space)")) shell.toggle_pause();
-    ImGui::SameLine();
-    if (ImGui::Button("Face z (Z)")) shell.snap_camera_z();
-    ui.la_b = static_cast<float>(la.field());
-    if (ImGui::SliderFloat("Field B (au)", &ui.la_b, 0.15f, 1.2f, "%.2f",
-                           ImGuiSliderFlags_AlwaysClamp)) {
-        la.set_field(static_cast<double>(ui.la_b));
+    if (row_button("Pause (Space)")) shell.toggle_pause();
+    if (row_button("Face z (Z)")) shell.snap_camera_z();
+    if (const auto v = director_slider(ui, "Field B (au)", la.field(),
+                                       0.15f, 1.2f, "%.2f")) {
+        la.set_field(*v);
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Uniform B along z (exact plaquette flux).\n"
                           "omega_c = B; Landau levels E_n = B(n + 1/2).");
     }
-    ui.la_k0 = static_cast<float>(la.k0());
-    if (ImGui::SliderFloat("Launch k0 (au)", &ui.la_k0, 0.5f, 2.5f, "%.2f",
-                           ImGuiSliderFlags_AlwaysClamp)) {
-        la.set_k0(static_cast<double>(ui.la_k0));
+    if (const auto v = director_slider(ui, "Launch k0 (au)", la.k0(),
+                                       0.5f, 2.5f, "%.2f")) {
+        la.set_k0(*v);
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Cyclotron radius r = k0 / B: the amber circle "
@@ -893,10 +910,9 @@ void draw_bloch_panel(ShellT& shell, UiState& ui, ses_shell::BlochApi& bl) {
     if (ImGui::Button("Pause (Space)")) shell.toggle_pause();
     ImGui::SameLine();
     if (ImGui::Button("Face z (Z)")) shell.snap_camera_z();
-    ui.bl_v0 = static_cast<float>(bl.depth());
-    if (ImGui::SliderFloat("Lattice depth V0", &ui.bl_v0, 0.0f, 4.0f, "%.2f",
-                           ImGuiSliderFlags_AlwaysClamp)) {
-        bl.set_depth(static_cast<double>(ui.bl_v0));
+    if (const auto v = ev_slider(ui, "Lattice V0 (eV)", bl.depth(), 0.0f,
+                                 4.0f, "%.2f")) {
+        bl.set_depth(*v);
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("V0 sin^2(kL x) -- smooth (spectral accuracy; a "
@@ -904,10 +920,9 @@ void draw_bloch_panel(ShellT& shell, UiState& ui, ses_shell::BlochApi& bl) {
                           "basis). Deeper -> flatter bands,\nwider gaps "
                           "(first gap ~ V0/2 when weak).");
     }
-    ui.bl_f = static_cast<float>(bl.force());
-    if (ImGui::SliderFloat("Tilt force F", &ui.bl_f, 0.0f, 0.15f, "%.3f",
-                           ImGuiSliderFlags_AlwaysClamp)) {
-        bl.set_force(static_cast<double>(ui.bl_f));
+    if (const auto v = director_slider(ui, "Tilt force F", bl.force(),
+                                       0.0f, 0.15f, "%.3f")) {
+        bl.set_force(*v);
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Uniform force (comoving gauge, exact): q sweeps "
@@ -929,32 +944,26 @@ template <typename ShellT>
 void draw_corral_panel(ShellT& shell, UiState& ui, ses_shell::CorralApi& cr) {
     begin_panel(shell);
     if (ImGui::Button("Ground (2)")) shell.press('2');
-    ImGui::SameLine();
-    if (ImGui::Button("Next state (3)")) shell.press('3');
+    if (row_button("Next state (3)")) shell.press('3');
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Relax the next standing-wave mode (deflated "
                           "against the captured\nones): the higher ripple "
                           "patterns of the STM image.");
     }
-    ImGui::SameLine();
-    if (ImGui::Button("Fermi wave (5)")) shell.press('5');
+    if (row_button("Fermi wave (5)")) shell.press('5');
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip(
             "The state the STM actually images: the standing wave AT the\n"
-            "Fermi energy (k_F R ~ j0_10: ~10 radial nodes), not the ground.");
+            "Fermi energy (k_F R = 8.65, the 3rd zero of J0: a node on the\n"
+            "fence), not the ground.");
     }
-    ImGui::SameLine();
-    if (ImGui::Button("Packet (F)")) shell.press('F');
-    ImGui::SameLine();
-    if (ImGui::Button("Pause (Space)")) shell.toggle_pause();
-    ImGui::SameLine();
-    if (ImGui::Button("Face z (Z)")) shell.snap_camera_z();
-    ImGui::SliderFloat("Ring radius (Bohr)", &ui.cr_r, 6.0f, 12.0f, "%.1f",
-                       ImGuiSliderFlags_AlwaysClamp);
-    if (ImGui::IsItemDeactivatedAfterEdit()) {
-        cr.set_radius(static_cast<double>(ui.cr_r));
-    } else if (!ImGui::IsItemActive()) {
-        ui.cr_r = static_cast<float>(cr.radius());
+    if (row_button("Packet (F)")) shell.press('F');
+    if (row_button("Pause (Space)")) shell.toggle_pause();
+    if (row_button("Face z (Z)")) shell.snap_camera_z();
+    if (const auto v = director_slider(ui, "Ring radius (Bohr)", cr.radius(),
+                                       6.0f, 12.0f, "%.1f", 0,
+                                       ses_shell::SliderApply::OnRelease)) {
+        cr.set_radius(*v);
     }
     ImGui::Text("States %d%s, P(inside) = %.2f", cr.captured(),
                 cr.relaxing() ? " (relaxing...)" : "", cr.confinement());
@@ -992,18 +1001,16 @@ void draw_spin_panel(ShellT& shell, UiState& ui, ses_shell::SpinApi& sp) {
     ImGui::SameLine();
     if (ImGui::Button("Pause (Space)")) shell.toggle_pause();
     for (int a = 0; a < 3; ++a) {
-        float v = static_cast<float>(sp.b(a));
-        if (ImGui::SliderFloat(kBAxisNames[a], &v, -1.0f, 1.0f, "%.2f",
-                               ImGuiSliderFlags_AlwaysClamp)) {
-            sp.set_b(a, static_cast<double>(v));
+        if (const auto v = director_slider(ui, kBAxisNames[a], sp.b(a), -1.0f,
+                                           1.0f, "%.2f")) {
+            sp.set_b(a, *v);
         }
     }
     const char* eaxes[3] = {"Ex", "Ey", "Ez"};
     for (int a = 0; a < 3; ++a) {
-        float v = static_cast<float>(sp.e(a));
-        if (ImGui::SliderFloat(eaxes[a], &v, -1.0f, 1.0f, "%.2f",
-                               ImGuiSliderFlags_AlwaysClamp)) {
-            sp.set_e(a, static_cast<double>(v));
+        if (const auto v = director_slider(ui, eaxes[a], sp.e(a), -1.0f, 1.0f,
+                                           "%.2f")) {
+            sp.set_e(a, *v);
         }
     }
     if (ImGui::IsItemHovered()) {
@@ -1043,19 +1050,17 @@ void draw_spins_panel(ShellT& shell, UiState& ui, ses_shell::SpinsApi& sn) {
     ImGui::SameLine();
     ImGui::TextUnformatted(sn.exact_mode() ? "[EXACT 2^16]"
                                            : "[mean-field]");
-    float j = static_cast<float>(sn.j());
-    if (ImGui::SliderFloat("Exchange J", &j, -1.0f, 1.0f, "%.2f",
-                           ImGuiSliderFlags_AlwaysClamp)) {
-        sn.set_j(static_cast<double>(j));
+    if (const auto v = director_slider(ui, "Exchange J", sn.j(),
+                                       -1.0f, 1.0f, "%.2f")) {
+        sn.set_j(*v);
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("J > 0: neighbors align (ferromagnet).\n"
                           "J < 0: they anti-align (Neel checkerboard).");
     }
-    float al = static_cast<float>(sn.alpha());
-    if (ImGui::SliderFloat("Damping alpha", &al, 0.0f, 0.3f, "%.2f",
-                           ImGuiSliderFlags_AlwaysClamp)) {
-        sn.set_alpha(static_cast<double>(al));
+    if (const auto v = director_slider(ui, "Damping alpha", sn.alpha(),
+                                       0.0f, 0.3f, "%.2f")) {
+        sn.set_alpha(*v);
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Gilbert damping: 0 = spin waves ripple "
@@ -1063,10 +1068,9 @@ void draw_spins_panel(ShellT& shell, UiState& ui, ses_shell::SpinsApi& sn) {
                           "ordered ground.");
     }
     for (int a = 0; a < 3; ++a) {
-        float v = static_cast<float>(sn.b(a));
-        if (ImGui::SliderFloat(kBAxisNames[a], &v, -1.0f, 1.0f, "%.2f",
-                               ImGuiSliderFlags_AlwaysClamp)) {
-            sn.set_b(a, static_cast<double>(v));
+        if (const auto v = director_slider(ui, kBAxisNames[a], sn.b(a), -1.0f,
+                                           1.0f, "%.2f")) {
+            sn.set_b(a, *v);
         }
     }
     ImGui::Text("|M| = %.2f   Neel = %.2f   mean |<s>| = %.2f",
@@ -1087,10 +1091,9 @@ void draw_anderson_panel(ShellT& shell, UiState& ui,
     if (ImGui::Button("New landscape (5)")) an.reroll();
     ImGui::SameLine();
     if (ImGui::Button("Pause (Space)")) shell.toggle_pause();
-    float w = static_cast<float>(an.disorder());
-    if (ImGui::SliderFloat("Disorder W", &w, 0.0f, 2.0f, "%.2f",
-                           ImGuiSliderFlags_AlwaysClamp)) {
-        an.set_disorder(static_cast<double>(w));
+    if (const auto v = ev_slider(ui, "Disorder W (eV)", an.disorder(), 0.0f,
+                                 2.0f, "%.2f")) {
+        an.set_disorder(*v);
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Speckle strength. W = 0: the wire conducts\n"
@@ -1109,10 +1112,9 @@ void draw_qpc_panel(ShellT& shell, UiState& ui, ses_shell::QpcApi& qp) {
     if (ImGui::Button("Fire (2)")) qp.fire();
     ImGui::SameLine();
     if (ImGui::Button("Pause (Space)")) shell.toggle_pause();
-    float w = static_cast<float>(qp.gap());
-    if (ImGui::SliderFloat("Gap width", &w, 1.0f, 10.0f, "%.1f",
-                           ImGuiSliderFlags_AlwaysClamp)) {
-        qp.set_gap(static_cast<double>(w));
+    if (const auto v = director_slider(ui, "Gap width", qp.gap(),
+                                       1.0f, 10.0f, "%.1f")) {
+        qp.set_gap(*v);
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("A transverse channel opens every lambda/2 =\n"
@@ -1132,24 +1134,18 @@ void draw_rutherford_panel(ShellT& shell, UiState& ui,
     if (ImGui::Button("Fire alpha (2)")) rf.refire();
     ImGui::SameLine();
     if (ImGui::Button("Pause (Space)")) shell.toggle_pause();
-    ui.ru_e = static_cast<float>(rf.energy());
-    float e_ev = ui.ru_e * static_cast<float>(kHaToEv);
-    if (ImGui::SliderFloat("Incident E (eV)", &e_ev,
-                           5.0f * static_cast<float>(kHaToEv),
-                           80.0f * static_cast<float>(kHaToEv), "%.0f",
-                           ImGuiSliderFlags_AlwaysClamp)) {
-        ui.ru_e = e_ev / static_cast<float>(kHaToEv);
-        rf.set_energy(static_cast<double>(ui.ru_e));
+    if (const auto v = ev_slider(ui, "Incident E (eV)", rf.energy(), 5.0f,
+                                 80.0f, "%.0f")) {
+        rf.set_energy(*v);
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Kinetic energy of the incoming packet. Lower E "
                           "turns around FARTHER out\n(r_min = 2Z/E) -- the "
                           "closest approach grows as the alpha slows.");
     }
-    ui.ru_z = static_cast<float>(rf.z());
-    if (ImGui::SliderFloat("Target Z (repulsion)", &ui.ru_z, 5.0f, 100.0f,
-                           "%.0f", ImGuiSliderFlags_AlwaysClamp)) {
-        rf.set_z(static_cast<double>(ui.ru_z));
+    if (const auto v = director_slider(ui, "Target Z (repulsion)", rf.z(),
+                                       5.0f, 100.0f, "%.0f")) {
+        rf.set_z(*v);
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Nuclear charge of the target (default 79 = gold). "
@@ -1184,7 +1180,8 @@ void draw_billiard_panel(ShellT& shell, UiState& ui,
         ImGui::SetTooltip("Time-averaged density: the caustic ring in the\n"
                           "circle, ergodic fill (with scars) in the stadium.");
     }
-    ImGui::Text("center/interior avg: %.2f", bl.avg_center_fraction());
+    ImGui::Text("center/interior avg: %s",
+                ses_shell::center_ratio_text(bl.avg_center_fraction()).c_str());
     ImGui::SameLine();
     if (ImGui::Button("Pause (Space)")) shell.toggle_pause();
     end_panel(shell, ui);
@@ -1214,21 +1211,20 @@ void draw_qdot_panel(ShellT& shell, UiState& ui, ses_shell::QdotApi& qd) {
     if (ImGui::Button("Ladder -w (4)")) shell.press('4');
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Circular a_R: -one w0 quantum, -1 L_z (refused on\n"
-                          "the ground, a|0> = 0). Needs B = 0, like +w.");
+                          "the ground, a|0> = 0, and on a coherent packet:\n"
+                          "no quantum to remove). Needs B = 0, like +w.");
     }
     ImGui::SameLine();
     if (ImGui::Button("Pause (Space)")) shell.toggle_pause();
     ImGui::SameLine();
     if (ImGui::Button("Face z (Z)")) shell.snap_camera_z();
-    ui.qd_w0 = static_cast<float>(qd.omega0());
-    if (ImGui::SliderFloat("Dot stiffness w0", &ui.qd_w0, 0.2f, 1.0f, "%.2f",
-                           ImGuiSliderFlags_AlwaysClamp)) {
-        qd.set_omega0(static_cast<double>(ui.qd_w0));
+    if (const auto v = director_slider(ui, "Dot stiffness w0", qd.omega0(),
+                                       0.2f, 1.0f, "%.2f")) {
+        qd.set_omega0(*v);
     }
-    ui.qd_b = static_cast<float>(qd.field());
-    if (ImGui::SliderFloat("Field B", &ui.qd_b, 0.0f, 1.2f, "%.2f",
-                           ImGuiSliderFlags_AlwaysClamp)) {
-        qd.set_field(static_cast<double>(ui.qd_b));
+    if (const auto v = director_slider(ui, "Field B", qd.field(),
+                                       0.0f, 1.2f, "%.2f")) {
+        qd.set_field(*v);
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Uniform B along z: the ground energy must land "
@@ -1238,7 +1234,10 @@ void draw_qdot_panel(ShellT& shell, UiState& ui, ses_shell::QdotApi& qd) {
                 qd.energy_meas() * kHaToEv, qd.energy_pred() * kHaToEv,
                 qd.relaxing() ? " (relaxing...)" : "");
     end_panel(shell, ui);
-    draw_state_spectrometer(qd);  // right-side vertical strip (own window)
+    // Mid-relax and mid-grab the director still holds the previous lines.
+    const bool settling = qd.relaxing() || qd.grabbing();
+    draw_state_spectrometer(settling ? ses_shell::StripLevels{}
+                                     : state_levels(qd));
 }
 
 }  // namespace app

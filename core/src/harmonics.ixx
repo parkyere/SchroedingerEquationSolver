@@ -1,9 +1,11 @@
 module;
 #include <numbers>
 #include <algorithm>
+#include <cassert>
 #include <complex>
 #include <cmath>
 #include <cstddef>
+#include <span>
 #include <vector>
 export module ses.harmonics;
 export import ses.radial;
@@ -12,11 +14,13 @@ export import ses.grid;
 import ses.parallel;
 
 
-// Real tesseral Y_lm (l <= 5) + orbital synthesis; Cartesian polynomial
+// Real tesseral Y_lm (l <= kMaxTesseralL) + orbital synthesis; Cartesian polynomial
 // forms keep the nodal planes exact on the grid.
 
 
 export namespace ses {
+
+inline constexpr int kMaxTesseralL = 5;
 
 // Y_lm norms hoisted: MSVC /fp:precise won't constant-fold sqrt(literal),
 // so inlining would cost one libm call per grid point.
@@ -44,6 +48,7 @@ inline const double s11_pi = std::sqrt(11.0 / kPi);
 // Real tesseral Y_lm at (x,y,z)/r: m<0 sin sector, m>0 cos sector
 // (l=1 anchor: -1 -> y, 0 -> z, +1 -> x).
 inline double real_spherical_harmonic(int l, int m, double x, double y, double z) noexcept {
+    assert(l >= 0 && l <= kMaxTesseralL && m >= -l && m <= l);
     const double r2 = x * x + y * y + z * z;
     if (r2 == 0.0) {
         // l > 0 vanishes as r^l
@@ -101,7 +106,7 @@ inline double real_spherical_harmonic(int l, int m, double x, double y, double z
             }
         }
         default: {
-            // l == 5; orthonormality pinned by tests.
+            static_assert(kMaxTesseralL == 5);
             const double r5 = r2 * r2 * std::sqrt(r2);
             const double x2 = x * x;
             const double y2 = y * y;
@@ -144,8 +149,7 @@ inline double real_spherical_harmonic(int l, int m, double x, double y, double z
     }
 }
 
-// psi = (u(r)/r) Y_lm, u linearly interpolated (u/r -> u[0]/h as r -> 0).
-// CONTRACT: ses.projection deposit (core/src/projection.ixx) mirrors this interpolation.
+// psi = (u(r)/r) Y_lm, u linearly interpolated.
 inline void fill_orbital(Field3D& psi, const Grid3D& g, const RadialGrid& rg,
                          const std::vector<double>& u, int l, int m) {
     const int nr = std::min(rg.n, static_cast<int>(u.size()));
@@ -154,6 +158,8 @@ inline void fill_orbital(Field3D& psi, const Grid3D& g, const RadialGrid& rg,
         return;
     }
     const double h = rg.h();
+    const std::span<const double> nodes =
+        std::span{u}.first(static_cast<std::size_t>(nr));
     // z-slabs via ses.parallel (bitwise-deterministic). NOT OpenMP: MSVC
     // miscompiles #pragma omp in an exported module fn (zero field).
     parallel_for(g.z.n, [&](int k) {
@@ -163,22 +169,11 @@ inline void fill_orbital(Field3D& psi, const Grid3D& g, const RadialGrid& rg,
                 const double y = g.y.coord(j);
                 const double z = g.z.coord(k);
                 const double r = std::sqrt(x * x + y * y + z * z);
-                double u_over_r = 0.0;
-                if (r < h) {
-                    u_over_r = u[0] / h;
-                } else if (r < rg.rmax) {
-                    const double t = r / h - 1.0;  // r_i = (i+1) h
-                    const int i0 = static_cast<int>(t);
-                    if (i0 < nr) {
-                        const double frac = t - static_cast<double>(i0);
-                        const std::size_t idx = static_cast<std::size_t>(i0);
-                        const double ui =
-                            (i0 + 1 < nr)
-                                ? (1.0 - frac) * u[idx] + frac * u[idx + 1]
-                                : (1.0 - frac) * u[idx];  // outermost: u(rmax) = 0
-                        u_over_r = ui / r;
-                    }
-                }
+                const RadialBin b = radial_bin(r, h);
+                const double u_over_r =
+                    b.origin      ? nodes[0] / h
+                    : r < rg.rmax ? radial_interpolate(nodes, b) / r
+                                  : 0.0;
                 const double value =
                     u_over_r * real_spherical_harmonic(l, m, x, y, z);
                 psi(i, j, k) = std::complex<double>{value, 0.0};

@@ -44,6 +44,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <vector>
 import ses.vk.engine;
@@ -1509,6 +1510,186 @@ bool check_spin_mf(ses_vk::DeviceContext& ctx) {
     std::printf("spin mean-field %d steps (raw Vulkan, %d sites): max |gpu - "
                 "cpu| = %.3e  [%s]\n",
                 nsteps, ns, max_err, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// Batches of one submit each: a long run must not hit the fence timeout.
+bool mf_step_batched(ses_vk::SpinMeanFieldEngine& eng, int nsteps) {
+    constexpr int kBatch = 1000;
+    for (int done = 0; done < nsteps; done += kBatch) {
+        if (!eng.step(std::min(kBatch, nsteps - done))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// std::max(worst, NaN) keeps worst: a max-error verdict needs this too.
+bool bloch_finite(const float* b) {
+    return std::all_of(b, b + 3 * ses::kExactSites,
+                       [](float v) { return std::isfinite(v); });
+}
+
+// alpha = 0: no damping branch to renormalize the spinor, so fp32 rotation
+// round-off (c^2 + s^2 != 1) must not accumulate in |<sigma>|. Free Larmor
+// precession (azimuth phi0 + B t) and the coupled lattice, scene time step.
+bool check_spin_mf_undamped(ses_vk::DeviceContext& ctx) {
+    const int ns = ses::kExactSites;
+    const int nsteps = 5000;
+    const double bz = 0.2, dt = 0.002;
+    std::vector<std::complex<double>> up(static_cast<std::size_t>(ns)),
+        dn(static_cast<std::size_t>(ns));
+    for (int i = 0; i < ns; ++i) {
+        const double th = 0.3 + 0.16 * i;
+        const double ph = 0.7 * i;
+        up[static_cast<std::size_t>(i)] = std::cos(0.5 * th);
+        dn[static_cast<std::size_t>(i)] = std::polar(std::sin(0.5 * th), ph);
+    }
+    ses_vk::SpinMeanFieldEngine eng;
+    if (!eng.initialize(ctx)) {
+        std::printf("spin mf undamped: init FAIL\n");
+        return false;
+    }
+    bool all_pass = true;
+    for (const double jj : {0.0, 0.5}) {
+        eng.set_params(0.0, 0.0, bz, jj, 0.0, dt);
+        const bool ran = eng.upload(up, dn) && mf_step_batched(eng, nsteps);
+        const float* b = eng.bloch();
+        const bool finite = bloch_finite(b);
+        double worst = 0.0;
+        double lag = 0.0;  // free Larmor phase error (J = 0)
+        for (int i = 0; i < ns; ++i) {
+            const double x = b[3 * i], y = b[3 * i + 1], z = b[3 * i + 2];
+            worst = std::max(worst,
+                             std::abs(std::sqrt(x * x + y * y + z * z) - 1.0));
+            if (jj == 0.0) {
+                lag = std::max(lag, std::abs(std::remainder(
+                                        std::atan2(y, x) - 0.7 * i -
+                                            bz * nsteps * dt,
+                                        2.0 * 3.141592653589793)));
+            }
+        }
+        const bool pass = ran && finite && worst < 2e-6 && lag < 5e-4;
+        std::printf("spin mf undamped %d steps (J=%.1f): ran %d, finite %d, "
+                    "max ||<sigma>| - 1| = %.3e, azimuth error %.3e rad  [%s]\n",
+                    nsteps, jj, ran, finite, worst, lag, pass ? "PASS" : "FAIL");
+        all_pass = all_pass && pass;
+    }
+    eng.destroy();
+    return all_pass;
+}
+
+// Damped spins NEAR the poles, J = 0, B || z: the polar angle has the closed
+// form tan(theta/2) = tan(theta0/2) e^{alpha B t} (growth off +z, decay onto
+// -z). A spinor rebuilt from acos(n.z) loses the transverse part below
+// theta ~ 3e-4 and stalls the decay near -z at any angle of this ladder.
+bool check_spin_mf_poles(ses_vk::DeviceContext& ctx) {
+    const int ns = ses::kExactSites;
+    const int nsteps = 5000;
+    const double bz = 0.2, alpha = 0.2, dt = 0.002;
+    const double theta[8] = {1e-5, 1e-4, 3e-4, 1e-3, 3e-3, 6e-3, 1e-2, 5e-2};
+    std::vector<std::complex<double>> up(static_cast<std::size_t>(ns)),
+        dn(static_cast<std::size_t>(ns));
+    double expect[16];
+    const double grow = std::exp(alpha * bz * nsteps * dt);
+    for (int i = 0; i < ns; ++i) {
+        const double half = 0.5 * theta[i / 2];
+        const bool north = (i & 1) == 0;
+        const double u0 = north ? std::cos(half) : std::sin(half);
+        const double d0 = north ? std::sin(half) : std::cos(half);
+        up[static_cast<std::size_t>(i)] = u0;
+        dn[static_cast<std::size_t>(i)] = std::polar(d0, 0.7 * i);
+        const double t = d0 / u0 * grow;
+        expect[i] = 2.0 * t / (1.0 + t * t);  // sin(theta)
+    }
+    ses_vk::SpinMeanFieldEngine eng;
+    if (!eng.initialize(ctx)) {
+        std::printf("spin mf poles: init FAIL\n");
+        return false;
+    }
+    eng.set_params(0.0, 0.0, bz, 0.0, alpha, dt);
+    const bool ran = eng.upload(up, dn) && mf_step_batched(eng, nsteps);
+    const float* b = eng.bloch();
+    const bool finite = bloch_finite(b);
+    double worst[2] = {0.0, 0.0};  // relative transverse error, +z / -z
+    for (int i = 0; i < ns; ++i) {
+        const double perp = std::hypot(static_cast<double>(b[3 * i]),
+                                       static_cast<double>(b[3 * i + 1]));
+        worst[i & 1] =
+            std::max(worst[i & 1], std::abs(perp / expect[i] - 1.0));
+    }
+    eng.destroy();
+    const bool pass = ran && finite && worst[0] < 1e-2 && worst[1] < 1e-2;
+    std::printf("spin mf poles %d damped steps: ran %d, finite %d, transverse "
+                "rel. error +z %.3e, -z %.3e  [%s]\n",
+                nsteps, ran, finite, worst[0], worst[1], pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// The fp32 recurrence may stop where 2|J_k| leaves fp32 (one matvec per term),
+// but the dropped tail must stay below fp32 round-off at every alpha = R dt.
+bool check_spin_chebyshev_order(ses_vk::DeviceContext&) {
+    bool all_pass = true;
+    for (const double alpha : {1e-9, 0.6, 2.4, 9.6, 40.0, 200.0}) {
+        const int full =
+            static_cast<int>(std::ceil(alpha)) + ses::kChebTailPad;
+        const std::vector<double> j = ses::chebyshev_bessel_j(full, alpha);
+        const int k = ses_vk::chebyshev_fp32_order(j);
+        double tail = 0.0;
+        for (int m = k + 1; m <= full; ++m) {
+            tail += 2.0 * std::abs(j[static_cast<std::size_t>(m)]);
+        }
+        const bool tight =
+            k == 2 || 2.0 * std::abs(j[static_cast<std::size_t>(k)]) > 1e-10;
+        const bool pass = k >= 2 && k <= full && tail < 0x1p-28 && tight;
+        std::printf("spin chebyshev order (alpha=%.1e): %d of %d terms, "
+                    "dropped tail %.3e  [%s]\n",
+                    alpha, k, full, tail, pass ? "PASS" : "FAIL");
+        all_pass = all_pass && pass;
+    }
+    return all_pass;
+}
+
+// Exact mode on a long run: the fp32-rounded Chebyshev coefficients are the
+// same every frame, so the register norm drifts one way; <sigma> is an
+// expectation value and must not. The +x ferromagnet (B = 0) is an
+// eigenstate: every |<sigma_i>| stays exactly 1.
+bool check_spin_chebyshev_long_run(ses_vk::DeviceContext& ctx) {
+    const int frames = 400;
+    ses::SpinLattice lat;
+    lat.nx = ses::kExactSide;
+    lat.ny = ses::kExactSide;
+    lat.s.assign(ses::kExactSites, ses::spinor_from_bloch(1.0, 0.0, 0.0));
+    ses_vk::SpinEngine eng;
+    if (!eng.initialize(ctx)) {
+        std::printf("spin chebyshev long run: init FAIL\n");
+        return false;
+    }
+    const double dt = 0.016;  // one x1 frame
+    eng.set_params(0.0, 0.0, 0.0, 0.5, dt);
+    bool ran = eng.upload(ses::exact_from_product(lat).c);
+    for (int k = 0; k < frames; ++k) {
+        ran = ran && eng.chebyshev_step(dt);
+    }
+    const bool finite = bloch_finite(eng.bloch());
+    double worst = 0.0;
+    for (int i = 0; i < ses::kExactSites; ++i) {
+        const float* b = eng.bloch() + 3 * i;
+        const double x = b[0], y = b[1], z = b[2];
+        worst = std::max(worst,
+                         std::abs(std::sqrt(x * x + y * y + z * z) - 1.0));
+    }
+    ran = ran && eng.download_state();
+    double norm = 0.0;
+    for (std::size_t m = 0; m < 2 * eng.dim(); ++m) {
+        norm += static_cast<double>(eng.state()[m]) * eng.state()[m];
+    }
+    eng.destroy();
+    const bool pass = ran && finite && worst < 2e-6;
+    std::printf("spin chebyshev %d frames (ferro eigenstate): ran %d, finite "
+                "%d, max ||<sigma>| - 1| = %.3e (register norm^2 - 1 = %.3e)  "
+                "[%s]\n",
+                frames, ran, finite, worst, norm - 1.0, pass ? "PASS" : "FAIL");
     return pass;
 }
 
@@ -4117,6 +4298,111 @@ bool check_fault_spin_measure(ses_vk::DeviceContext& ctx) {
     return pass;
 }
 
+// A batch entry point must REPORT a batch that never ran: a refused begin
+// latches nothing, so the return value is the caller's only signal.
+template <typename Op>
+bool reports_faults(ses_vk::DeviceContext& ctx, const char* what, Op&& op) {
+    ctx.fault.begin = true;
+    const bool begin_refused = !op();
+    const bool begin_ok =
+        begin_refused && !ctx.fault.begin && !take_latch(ctx);
+    ctx.fault.begin = false;
+    ctx.fault.submit_fail_after = 0;
+    const bool submit_refused = !op();
+    const bool submit_consumed = ctx.fault.submit_fail_after < 0;
+    ctx.fault.submit_fail_after = -1;
+    const bool submit_ok = submit_refused && submit_consumed && take_latch(ctx);
+    const bool runs = op();
+    const bool pass = begin_ok && submit_ok && runs;
+    std::printf("fault %s (raw Vulkan): begin reported %d, submit reported %d, "
+                "healthy call %d  [%s]\n",
+                what, begin_ok, submit_ok, runs, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+bool check_fault_lattice2d_batch(ses_vk::DeviceContext& ctx) {
+    const ses::Grid1D axis{-10.0, 10.0, 64};
+    const ses::Grid3D g{axis, axis, ses::Grid1D{0.0, 2.0, 1}};
+    const ses::Field3D psi0 = ses::gaussian_wavepacket(
+        g, ses::Vec3d{1.5, 0.0, 0.0}, ses::Vec3d{2.0, 2.0, 2.0},
+        ses::Vec3d{0.0, 0.3, 0.0});
+    ses_vk::Lattice2DEngine eng;
+    if (!eng.initialize(ctx) ||
+        !eng.set_lattice(g, planar_bowl_potential(g), 0.01) ||
+        !eng.upload(psi0.data())) {
+        std::printf("fault lattice2d batch: setup FAIL\n");
+        return false;
+    }
+    const bool step = reports_faults(ctx, "lattice2d step",
+                                     [&] { return eng.step(2); });
+    const bool relax = reports_faults(ctx, "lattice2d relax",
+                                      [&] { return eng.relax(2); });
+    eng.destroy();
+    return step && relax;
+}
+
+// No lattice built: step/relax must refuse BEFORE recording, or they dispatch
+// through sets that were never wired (after a failed resize: freed buffers).
+// The armed begin fault keeps a missing guard off the device and shows it.
+bool check_lattice2d_unprepared(ses_vk::DeviceContext& ctx) {
+    ses_vk::Lattice2DEngine eng;
+    if (!eng.initialize(ctx)) {
+        std::printf("lattice2d unprepared: init FAIL\n");
+        return false;
+    }
+    ctx.fault.begin = true;
+    const bool step_refused = !eng.step(1) && ctx.fault.begin;
+    ctx.fault.begin = true;
+    const bool relax_refused = !eng.relax(1) && ctx.fault.begin;
+    ctx.fault.begin = false;
+    eng.destroy();
+    const bool pass = step_refused && relax_refused;
+    std::printf("lattice2d unprepared (raw Vulkan): refused before recording: "
+                "step %d, relax %d  [%s]\n",
+                step_refused, relax_refused, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+bool check_fault_spin_batch(ses_vk::DeviceContext& ctx) {
+    const ses::SpinState16 st = ses::exact_from_product(neel_lattice());
+    ses_vk::SpinEngine ex;
+    ses_vk::SpinMeanFieldEngine mf;
+    if (!ex.initialize(ctx) || !mf.initialize(ctx)) {
+        std::printf("fault spin batch: init FAIL\n");
+        return false;
+    }
+    ex.set_params(0.1, -0.05, 0.2, 0.5, 0.016);
+    mf.set_params(0.1, -0.05, 0.2, 0.5, 0.05, 0.002);
+    const std::vector<std::complex<double>> up(ses::kExactSites, 0.6);
+    const std::vector<std::complex<double>> dn(ses::kExactSites, 0.8);
+    const std::vector<float> u(ses::kExactSites, 0.5f);
+    bool pass = reports_faults(ctx, "spin upload",
+                               [&] { return ex.upload(st.c); });
+    pass = reports_faults(ctx, "spin step", [&] { return ex.step(1); }) && pass;
+    pass = reports_faults(ctx, "spin chebyshev_step",
+                          [&] { return ex.chebyshev_step(0.016); }) &&
+           pass;
+    pass = reports_faults(ctx, "spin download_state",
+                          [&] { return ex.download_state(); }) &&
+           pass;
+    pass = reports_faults(ctx, "spin mf upload",
+                          [&] { return mf.upload(up, dn); }) &&
+           pass;
+    pass = reports_faults(ctx, "spin mf step", [&] { return mf.step(2); }) &&
+           pass;
+    pass = reports_faults(ctx, "spin mf measure",
+                          [&] { return mf.measure(0.0, 0.0, 1.0, u.data()); }) &&
+           pass;
+    const std::vector<std::complex<double>> short_state(3);
+    const bool sized = !ex.upload(short_state) && !mf.upload(short_state, dn);
+    ex.destroy();
+    mf.destroy();
+    if (!sized) {
+        std::printf("fault spin batch: short state accepted  [FAIL]\n");
+    }
+    return pass && sized;
+}
+
 // project_psi: a failed deposit reports false and leaves no amplitude to read
 // (NaN, never the previous deposit's): no index, a refused begin (no latch),
 // the project seam (waits through other one-shots for the deposit's begin),
@@ -4635,6 +4921,540 @@ bool check_engine_weighted_tally(ses_vk::DeviceContext& ctx) {
     return pass;
 }
 
+// Fixed-size reductions read back more bytes than a tiny grid's field: they
+// must fit the staging buffer, or they overwrite its neighbours (the engine's
+// own UBOs), and the next step propagates garbage.
+bool check_engine_small_grid_readback(ses_vk::DeviceContext& ctx) {
+    const char* name = "engine small-grid readback";
+    const ses::Grid1D axis{-4.0, 4.0, 8};
+    const double dt = 0.02;
+    const auto step_err = [&](const ses::Grid3D& g, auto&& reduce) {
+        const std::vector<double> v =
+            ses::harmonic_potential(g, 1.0, ses::Vec3d{});
+        ses::Field3D cpu = ses::gaussian_wavepacket(
+            g, ses::Vec3d{1.0, 0.0, 0.0}, ses::Vec3d{1.2, 1.2, 1.2},
+            ses::Vec3d{0.0, 0.5, 0.0});
+        ses_vk::Engine e;
+        std::vector<float> gpu;
+        if (!e.initialize(ctx, g, engine_blobs_8(), v, dt, cpu.data()) ||
+            !reduce(e)) {
+            return 1e9;
+        }
+        e.step(20);
+        if (!e.readback(gpu)) {
+            return 1e9;
+        }
+        ses::SplitOperator3D{g, v, dt}.step(cpu, 20);
+        return compare_interleaved(gpu, cpu.data()).max_err;
+    };
+    const double planar = step_err(
+        ses::Grid3D{axis, axis, ses::Grid1D{-1.0, 1.0, 1}},
+        [](ses_vk::Engine& e) { return e.norm_and_peak().ok; });
+    const double cubic = step_err(
+        ses::Grid3D{axis, axis, axis}, [](ses_vk::Engine& e) {
+            return e.two_center_forces(2.0, ses::Vec3d{0.0, 0.0, 1.0}).ok;
+        });
+    const bool pass = planar < 1e-4 && cubic < 1e-4;
+    std::printf("%s (raw Vulkan): 20 steps after the reduction, 8x8x1 err "
+                "%.3e, 8^3 err %.3e  [%s]\n",
+                name, planar, cubic, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// A refused staging regrow must leave the old staging buffer usable: the
+// fixed-size reductions do not regrow it themselves.
+bool check_fault_staging_regrow(ses_vk::DeviceContext& ctx) {
+    const char* name = "fault staging regrow";
+    if (ctx.validation_active) {
+        std::printf("%s: the refused allocation is itself a validation error "
+                    "-- skipped\n", name);
+        return true;
+    }
+    FaultRig rig;
+    ses_vk::Engine e;
+    if (!rig.boot(ctx, e, name, false) || !e.mc_prepare(16)) {
+        std::printf("%s: setup FAIL\n", name);
+        return false;
+    }
+    const double before = e.norm_and_peak().sum;
+    std::vector<float> sink;
+    // 108 B per triangle x 2^31: no host heap holds it.
+    const bool refused =
+        !e.mc_read_vertices(sink, std::numeric_limits<int>::max());
+    std::printf("%s: regrow refused %d\n", name, refused);
+    std::fflush(stdout);
+    const ses_vk::Engine::NormPeak np = e.norm_and_peak();
+    const bool pass = refused && np.ok && np.sum == before;
+    std::printf("%s (raw Vulkan): norm %.6f -> %.6f  [%s]\n", name, before,
+                np.sum, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// dV belongs to the grid: the fused renormalization (baked at initialize) and
+// every host readout must agree whatever the relax-table caller passes.
+bool check_engine_relax_cell_volume(ses_vk::DeviceContext& ctx) {
+    const char* name = "engine relax cell volume";
+    FaultRig rig;
+    ses_vk::Engine e;
+    if (!rig.boot(ctx, e, name, false)) {
+        return false;
+    }
+    const double before = e.norm_and_peak().sum;
+    const double wrong_dv = 2.0 * rig.g.cell_volume();
+    if (!e.set_relax_tables(rig.relaxer.half_potential_weight(), rig.dtau,
+                            wrong_dv)) {
+        std::printf("%s: set_relax_tables FAIL\n", name);
+        return false;
+    }
+    const double after = e.norm_and_peak().sum;
+    e.relax_step(3);
+    const double relaxed = e.norm_and_peak().sum;
+    const bool pass = after == before && std::abs(relaxed - 1.0) < 1e-5;
+    std::printf("%s (raw Vulkan): norm %.6f -> %.6f, after relax %.6f  [%s]\n",
+                name, before, after, relaxed, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// scale / add_state_into_psi: a refused begin does not latch device_lost, so
+// the return value is the only witness. relax_deflated_step({h}, 1) opens five
+// one-shots (body, <phi|psi>, subtract, norm, scale): whichever is refused,
+// no stats.
+bool check_fault_psi_ops_begin(ses_vk::DeviceContext& ctx) {
+    const char* name = "fault psi ops begin";
+    FaultRig rig;
+    ses_vk::Engine e;
+    if (!rig.boot(ctx, e, name, true)) {
+        return false;
+    }
+    const int h = e.create_state_buffer(rig.psi0.data());
+    if (h < 0) {
+        std::printf("%s: create_state_buffer FAIL\n", name);
+        return false;
+    }
+    ctx.fault.begin = true;
+    const bool scale_failed = !e.scale(2.0f);
+    ctx.fault.begin = true;
+    const bool add_failed = !e.add_state_into_psi(h, 0.5, 0.0);
+    const bool bad_handle = !e.add_state_into_psi(-1, 0.5, 0.0);
+    const bool ran = e.add_state_into_psi(h, 0.5, 0.0) && e.scale(0.5f);
+
+    constexpr int kOneShots = 5;
+    int silent = 0;
+    for (int nth = 0; nth < kOneShots; ++nth) {
+        ctx.fault.begin_fail_after = nth;
+        const ses_vk::Engine::RelaxStats st = e.relax_deflated_step({h}, 1);
+        const bool consumed = ctx.fault.begin_fail_after < 0;
+        ctx.fault.begin_fail_after = -1;
+        if (!consumed || st.energy != 0.0 || st.peak != 0.0) {
+            std::printf("%s: refused one-shot #%d still reports %.3g/%.3g\n",
+                        name, nth, st.energy, st.peak);
+            ++silent;
+        }
+    }
+    const bool latched = take_latch(ctx);
+    const bool pass = scale_failed && add_failed && bad_handle && ran &&
+                      silent == 0 && !latched;
+    std::printf("%s (raw Vulkan): scale %d, add %d, bad handle %d reported; "
+                "clean calls %d; deflated relax silent on %d of %d  [%s]\n",
+                name, scale_failed, add_failed, bad_handle, ran, silent,
+                kOneShots, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// Flow velocity under B: v(B) - v(0) = (B x r)/2 (symmetric gauge about the
+// box origin, ses.magnetic), scaled by 1/m. Differences of two read-backs, so
+// the contract does not depend on the gradient stencil.
+bool check_engine_flow_velocity_b(ses_vk::DeviceContext& ctx) {
+    const char* name = "engine flow velocity B";
+    const ses::Grid3D g{ses::Grid1D{-4.0, 4.0, 8}, ses::Grid1D{-3.0, 5.0, 8},
+                        ses::Grid1D{-6.0, 2.0, 8}};
+    const std::vector<double> v(static_cast<std::size_t>(g.size()), 0.0);
+    const ses::Field3D psi0 = ses::gaussian_wavepacket(
+        g, ses::Vec3d{0.5, 1.0, -2.0}, ses::Vec3d{2.0, 2.0, 2.0},
+        ses::Vec3d{0.3, -0.4, 0.2});
+    constexpr double kB = 0.2;
+    constexpr double kTol = 2e-3;  // two rgba16f quantizations of |v| < 2
+    bool pass = true;
+    for (const double mass : {1.0, 2.0}) {
+        ses_vk::Engine e;
+        if (!e.initialize(ctx, g, engine_blobs_8(), v, 0.02, psi0.data(),
+                          mass)) {
+            std::printf("%s: engine init FAIL\n", name);
+            return false;
+        }
+        const auto read = [&](std::vector<std::uint16_t>& out) {
+            return e.write_psi_to_volume() && e.readback_flow_velocity(out) &&
+                   out.size() == 4 * static_cast<std::size_t>(g.size());
+        };
+        std::vector<std::uint16_t> v0;
+        std::vector<std::uint16_t> vb;
+        if (!read(v0)) {
+            std::printf("%s: readback FAIL\n", name);
+            return false;
+        }
+        const std::size_t center = 4 * static_cast<std::size_t>(g.flat(4, 4, 4));
+        const double carrier = f16_bits_to_f32(v0[center]);  // ~ k_x / m
+        double max_err = 0.0;
+        double max_a = 0.0;
+        for (const ses::Vec3d b : {ses::Vec3d{kB, 0.0, 0.0},
+                                   ses::Vec3d{0.0, kB, 0.0},
+                                   ses::Vec3d{0.0, 0.0, -kB}}) {
+            e.set_flow_magnetic_field(b);
+            if (!read(vb)) {
+                std::printf("%s: readback FAIL\n", name);
+                return false;
+            }
+            for (int k = 0; k < 8; ++k) {
+                for (int j = 0; j < 8; ++j) {
+                    for (int i = 0; i < 8; ++i) {
+                        const ses::Vec3d r{g.x.coord(i), g.y.coord(j),
+                                           g.z.coord(k)};
+                        const ses::Vec3d a = (0.5 / mass) * ses::cross(b, r);
+                        const double want[3] = {a.x, a.y, a.z};
+                        const std::size_t o =
+                            4 * static_cast<std::size_t>(g.flat(i, j, k));
+                        for (std::size_t c = 0; c < 3; ++c) {
+                            const double dv = f16_bits_to_f32(vb[o + c]) -
+                                              f16_bits_to_f32(v0[o + c]);
+                            max_err = std::max(max_err, std::abs(dv - want[c]));
+                            max_a = std::max(max_a, std::abs(want[c]));
+                        }
+                    }
+                }
+            }
+        }
+        e.set_flow_magnetic_field(ses::Vec3d{});
+        const bool restored = read(vb) && vb == v0;
+        const bool ok = max_err < kTol && restored &&
+                        carrier > 0.2 / mass && carrier < 0.31 / mass;
+        std::printf("%s (raw Vulkan): m=%.0f max |dv - (B x r)/2m| = %.3e "
+                    "(|A/m| up to %.3f), B=0 restored %d, v_x(center) %.3f  "
+                    "[%s]\n",
+                    name, mass, max_err, max_a, restored, carrier,
+                    ok ? "PASS" : "FAIL");
+        pass = ok && pass;
+    }
+    return pass;
+}
+
+// The driven batch with the absorber: interior kicks, potential half-kicks and
+// the mask are all position-diagonal, so any merging must reproduce the CPU
+// step sequence, and a batch must equal its one-step pieces.
+bool check_engine_driven_absorb(ses_vk::DeviceContext& ctx) {
+    const char* name = "engine driven absorb";
+    const ses::Grid1D axis{-4.0, 4.0, 8};
+    const ses::Grid3D g{axis, axis, axis};
+    const std::vector<double> v = ses::harmonic_potential(g, 1.0, ses::Vec3d{});
+    const double dt = 0.02;
+    const double t0 = 1.3;
+    constexpr int kSteps = 20;
+    const ses::SplitOperator3D cpu_prop{g, v, dt};
+    const std::vector<double> mask = ses::quadratic_cap_mask(g, 1.5, 3.0, dt);
+    const ses::DipoleDrive drive{ses::Vec3d{0.3, -0.2, 1.0}, 0.5, 0.6};
+    const ses::Field3D psi0 = ses::gaussian_wavepacket(
+        g, ses::Vec3d{1.0, 0.0, 0.0}, ses::Vec3d{1.2, 1.2, 1.2},
+        ses::Vec3d{0.0, 0.5, 0.0});
+    ses::Field3D cpu = psi0;
+    for (int s = 0; s < kSteps; ++s) {
+        ses::driven_step(cpu, cpu_prop, drive, t0 + s * dt, 1);
+        for (std::size_t c = 0; c < mask.size(); ++c) {
+            cpu.data()[c] *= mask[c];
+        }
+    }
+    bool pass = true;
+    for (const int batch : {kSteps, 1}) {
+        ses_vk::Engine e;
+        if (!e.initialize(ctx, g, engine_blobs_8(), v, dt, psi0.data()) ||
+            !e.set_absorber(mask)) {
+            std::printf("%s: setup FAIL\n", name);
+            return false;
+        }
+        for (int s = 0; s < kSteps; s += batch) {
+            e.driven_step(drive, t0 + s * dt, dt, batch, {.absorb = true});
+        }
+        std::vector<float> gpu;
+        if (!e.readback(gpu)) {
+            std::printf("%s: readback FAIL\n", name);
+            return false;
+        }
+        const ErrStats cmp = compare_interleaved(gpu, cpu.data());
+        const bool ok = cmp.max_err < 1e-5;
+        std::printf("%s (raw Vulkan): batches of %d, max |gpu - cpu| = %.3e "
+                    "(tol 1e-5)  [%s]\n",
+                    name, batch, cmp.max_err, ok ? "PASS" : "FAIL");
+        pass = ok && pass;
+    }
+    return pass;
+}
+
+// Flow velocity of a plane wave = k/m at every resolvable k (sin(kh)/h folds
+// back past kh = pi/2); a real state with a node between two cells stays at
+// rest (the pi phase jump across the node is not momentum).
+bool check_engine_flow_velocity_plane_wave(ses_vk::DeviceContext& ctx) {
+    const char* name = "engine flow velocity plane wave";
+    FaultRig rig;  // h = 1
+    const double q = 2.0 * 3.14159265358979323846 / 8.0;
+    const ses::Vec3d k0{3.0 * q, 0.0, -2.0 * q};  // |k| = 2.83 < the 3.0 clamp
+    ses::Field3D wave = rig.psi0;
+    ses::Field3D node = rig.psi0;
+    for (int k = 0; k < 8; ++k) {
+        for (int j = 0; j < 8; ++j) {
+            for (int i = 0; i < 8; ++i) {
+                const ses::Vec3d r{rig.g.x.coord(i), rig.g.y.coord(j),
+                                   rig.g.z.coord(k)};
+                const std::size_t c =
+                    static_cast<std::size_t>(rig.g.flat(i, j, k));
+                wave.data()[c] = 0.05 * std::polar(1.0, ses::dot(k0, r));
+                node.data()[c] = 0.1 * (r.x + 0.5) *
+                                 std::exp(-0.1 * ses::dot(r, r));
+            }
+        }
+    }
+    ses_vk::Engine e;
+    if (!rig.boot(ctx, e, name, false)) {
+        return false;
+    }
+    // Interior cells only: the stencil is one-sided at the box faces.
+    const auto max_err = [&](const ses::Field3D& psi, const ses::Vec3d& want) {
+        std::vector<std::uint16_t> v;
+        if (!e.upload_state(psi.data()) || !e.write_psi_to_volume() ||
+            !e.readback_flow_velocity(v)) {
+            return 1e9;
+        }
+        const double w[3] = {want.x, want.y, want.z};
+        double worst = 0.0;
+        for (int k = 1; k < 7; ++k) {
+            for (int j = 1; j < 7; ++j) {
+                for (int i = 1; i < 7; ++i) {
+                    const std::size_t o =
+                        4 * static_cast<std::size_t>(rig.g.flat(i, j, k));
+                    for (std::size_t c = 0; c < 3; ++c) {
+                        worst = std::max(
+                            worst, std::abs(f16_bits_to_f32(v[o + c]) - w[c]));
+                    }
+                }
+            }
+        }
+        return worst;
+    };
+    const double wave_err = max_err(wave, k0);
+    const double node_err = max_err(node, ses::Vec3d{});
+    const bool pass = wave_err < 2e-3 && node_err < 1e-6;
+    std::printf("%s (raw Vulkan): kh = (2.36, 0, -1.57) max |v - k| = %.3e; "
+                "real state with a node max |v| = %.3e  [%s]\n",
+                name, wave_err, node_err, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// Interfering waves with nodes closer than two cells: the Bohmian velocity of
+// a + b reflected wave, zero for a real state even when both links cross a
+// node, and the carrier k next to an exact zero of the amplitude.
+bool check_engine_flow_velocity_nodes(ses_vk::DeviceContext& ctx) {
+    const char* name = "engine flow velocity nodes";
+    FaultRig rig;  // h = 1
+    ses_vk::Engine e;
+    if (!rig.boot(ctx, e, name, false)) {
+        return false;
+    }
+    const double k = 0.75 * 3.14159265358979323846;
+    constexpr double kR = 0.1;  // every |v| below the 3.0 clamp
+    const std::complex<double> phase = std::polar(0.05, 0.7);
+    // Largest |v - (want(x), 0, 0)| of psi(x) over the interior cells.
+    const auto max_err = [&](const auto& psi, const auto& want) {
+        ses::Field3D f = rig.psi0;
+        for (int c = 0; c < rig.g.size(); ++c) {
+            f.data()[static_cast<std::size_t>(c)] =
+                phase * psi(rig.g.x.coord(c % 8));
+        }
+        std::vector<std::uint16_t> v;
+        if (!e.upload_state(f.data()) || !e.write_psi_to_volume() ||
+            !e.readback_flow_velocity(v)) {
+            return 1e9;
+        }
+        double worst = 0.0;
+        for (int i = 1; i < 7; ++i) {
+            const std::size_t o =
+                4 * static_cast<std::size_t>(rig.g.flat(i, 4, 4));
+            worst = std::max({worst,
+                              std::abs(f16_bits_to_f32(v[o]) -
+                                       want(rig.g.x.coord(i))),
+                              std::abs(double{f16_bits_to_f32(v[o + 1])}),
+                              std::abs(double{f16_bits_to_f32(v[o + 2])})});
+        }
+        return worst;
+    };
+    const double real_err = max_err(
+        [&](double x) { return std::complex<double>{std::cos(k * x + 0.4)}; },
+        [](double) { return 0.0; });
+    const double reflected_err = max_err(
+        [&](double x) {
+            return std::polar(1.0, k * x) + std::polar(kR, -k * x);
+        },
+        [&](double x) {
+            return k * (1.0 - kR * kR) /
+                   (1.0 + kR * kR + 2.0 * kR * std::cos(2.0 * k * x));
+        });
+    const double zero_err = max_err(
+        [](double x) { return 0.3 * x * std::polar(1.0, x); },
+        [](double x) { return x == 0.0 ? 0.0 : 1.0; });
+    const bool pass =
+        real_err < 3e-3 && reflected_err < 3e-3 && zero_err < 3e-3;
+    std::printf("%s (raw Vulkan): max |v - want| real standing wave %.3e, "
+                "0.1 reflected %.3e, beside a zero %.3e  [%s]\n",
+                name, real_err, reflected_err, zero_err,
+                pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// set_relax_tables(half_w, kin_w): the operator relaxed is the one given, a
+// uniform factor included; a table the 1D kernel cannot represent is refused.
+bool check_engine_relax_kin_table(ses_vk::DeviceContext& ctx) {
+    const char* name = "engine relax kinetic table";
+    FaultRig rig;
+    ses_vk::Engine e;
+    if (!rig.boot(ctx, e, name, true)) {
+        return false;
+    }
+    const std::vector<double>& half_w = rig.relaxer.half_potential_weight();
+    const std::vector<double>& kin_w = rig.relaxer.kinetic_weight();
+    const double dv = rig.g.cell_volume();
+    const double e_ref = e.relax_step(5).energy;
+
+    constexpr double kFactor = 0.9;
+    std::vector<double> scaled = kin_w;
+    for (double& w : scaled) {
+        w *= kFactor;
+    }
+    const bool scaled_ok = e.set_relax_tables(half_w, scaled, rig.dtau, dv) &&
+                           e.upload_state(rig.psi0.data());
+    const double shift = e.relax_step(5).energy - e_ref;
+    const double want = -std::log(kFactor) / rig.dtau;
+
+    const std::vector<double> k1 = ses::wavenumbers(rig.g.x);
+    std::vector<double> relativistic(kin_w.size());
+    for (int k = 0; k < 8; ++k) {
+        for (int j = 0; j < 8; ++j) {
+            for (int i = 0; i < 8; ++i) {
+                const ses::Vec3d q{k1[static_cast<std::size_t>(i)],
+                                   k1[static_cast<std::size_t>(j)],
+                                   k1[static_cast<std::size_t>(k)]};
+                relativistic[static_cast<std::size_t>(rig.g.flat(i, j, k))] =
+                    std::exp(-rig.dtau *
+                             (std::sqrt(1.0 + ses::dot(q, q)) - 1.0));
+            }
+        }
+    }
+    const bool refused =
+        !e.set_relax_tables(half_w, relativistic, rig.dtau, dv) &&
+        !e.relax_tables_ready();
+    const bool pass =
+        scaled_ok && std::abs(shift - want) < 1e-4 && refused;
+    std::printf("%s (raw Vulkan): 0.9 x table shifts E by %.5f (want %.5f), "
+                "non-separable table refused %d  [%s]\n",
+                name, shift, want, refused, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// set_projection_index: a CSR that points outside sorted_cell or the grid is
+// refused, and the index already in place keeps working.
+bool check_engine_projection_index_guard(ses_vk::DeviceContext& ctx) {
+    const char* name = "engine projection index guard";
+    FaultRig rig;
+    ses_vk::Engine e;
+    if (!rig.boot(ctx, e, name, false)) {
+        return false;
+    }
+    const ses::RadialGrid rg{8.0, 200};
+    const ses::RadialBinIndex good = ses::build_radial_bin_index(rig.g, rg);
+    const auto accepts = [&](const ses::RadialBinIndex& idx) {
+        return e.set_projection_index(idx.sorted_cell, idx.bin_off, rg.n,
+                                      rg.h(), 1);
+    };
+    const bool accepted = accepts(good);
+    ses::RadialBinIndex first = good;
+    first.bin_off.front() = 1;
+    ses::RadialBinIndex falling = good;
+    falling.bin_off[100] = falling.bin_off[99] - 1;
+    ses::RadialBinIndex beyond = good;
+    beyond.bin_off.back() += 1;
+    ses::RadialBinIndex off_grid = good;
+    off_grid.sorted_cell.back() = static_cast<std::uint32_t>(rig.g.size());
+    const bool refused[] = {!accepts(first), !accepts(falling),
+                            !accepts(beyond), !accepts(off_grid)};
+    const bool kept = e.project_psi();
+    const bool pass = accepted && refused[0] && refused[1] && refused[2] &&
+                      refused[3] && kept;
+    std::printf("%s (raw Vulkan): good index %d; refused: bin_off[0] %d, "
+                "decreasing %d, past sorted_cell %d, cell off the grid %d; "
+                "old index kept %d  [%s]\n",
+                name, accepted, refused[0], refused[1], refused[2], refused[3],
+                kept, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// synthesize_*: a radial table shorter than n_radial, or one without a
+// positive finite norm, yields no state.
+bool check_engine_synth_guard(ses_vk::DeviceContext& ctx) {
+    const char* name = "engine synth guard";
+    FaultRig rig;
+    ses_vk::Engine e;
+    if (!rig.boot(ctx, e, name, false)) {
+        return false;
+    }
+    constexpr int kRadial = 64;
+    const double h = 0.1;
+    std::vector<double> u(kRadial);
+    for (int i = 0; i < kRadial; ++i) {
+        const double r = (i + 1) * h;
+        u[static_cast<std::size_t>(i)] = r * std::exp(-r);
+    }
+    const auto made = [&](const std::vector<double>& table) {
+        const ses_vk::Engine::SynthResult full =
+            e.synthesize_state(table, 0, 0, h, kRadial * h, kRadial);
+        const ses_vk::Engine::SynthResult half =
+            e.synthesize_state_half(table, 0, 0, h, kRadial * h, kRadial);
+        return (full.handle >= 0 ? 1 : 0) + (half.handle >= 0 ? 1 : 0);
+    };
+    const int good = made(u);
+    const int brief = made({u.begin(), u.end() - 1});
+    const int zero = made(std::vector<double>(kRadial, 0.0));
+    const int nan = made(std::vector<double>(
+        kRadial, std::numeric_limits<double>::quiet_NaN()));
+    const bool pass = good == 2 && brief == 0 && zero == 0 && nan == 0;
+    std::printf("%s (raw Vulkan): states made from a good table %d, short %d, "
+                "zero %d, NaN %d  [%s]\n",
+                name, good, brief, zero, nan, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// ensure_volume: a refused begin leaves no half-built volume, and the retry
+// builds and displays a correct one.
+bool check_fault_volume_begin(ses_vk::DeviceContext& ctx) {
+    const char* name = "fault volume begin";
+    FaultRig rig;
+    ses_vk::Engine e;
+    if (!rig.boot(ctx, e, name, false)) {
+        return false;
+    }
+    int refused = 0;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        ctx.fault.begin = true;
+        refused += !e.write_psi_to_volume() &&
+                           e.volume_view() == VK_NULL_HANDLE
+                       ? 1
+                       : 0;
+    }
+    std::vector<float> texels;
+    const bool built = e.bridge_roundtrip(texels);
+    const double err =
+        built ? compare_interleaved(texels, rig.psi0.data()).max_err : 1e9;
+    const bool pass = refused == 3 && err < 1e-3;
+    std::printf("%s (raw Vulkan): refused %d of 3, then max |volume - psi| = "
+                "%.3e  [%s]\n",
+                name, refused, err, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
 }  // namespace
 
 int main() {
@@ -4698,10 +5518,14 @@ int main() {
         {"spin_fused_gate", check_spin_fused_gate},
         {"spin_permute", check_spin_permute},
         {"spin_mf", check_spin_mf},
+        {"spin_mf_undamped", check_spin_mf_undamped},
+        {"spin_mf_poles", check_spin_mf_poles},
         {"spin_mf_measure", check_spin_mf_measure},
         {"spin_measure_exact", check_spin_measure_exact},
         {"spin_hamiltonian", check_spin_hamiltonian},
         {"spin_chebyshev", check_spin_chebyshev},
+        {"spin_chebyshev_order", check_spin_chebyshev_order},
+        {"spin_chebyshev_long_run", check_spin_chebyshev_long_run},
         {"lattice2d_step", check_lattice2d_step},
         {"lattice2d_relax", check_lattice2d_relax},
         {"lattice2d_absorb_solenoid", check_lattice2d_absorb_solenoid},
@@ -4712,18 +5536,27 @@ int main() {
         {"engine_absorber", check_engine_absorber},
         {"engine_weighted_tally", check_engine_weighted_tally},
         {"engine_relax", check_engine_relax},
+        {"engine_relax_cell_volume", check_engine_relax_cell_volume},
+        {"engine_relax_kin_table", check_engine_relax_kin_table},
         {"engine_driven", check_engine_driven},
+        {"engine_driven_absorb", check_engine_driven_absorb},
         {"engine_magnetic", check_engine_magnetic},
         {"engine_deflation", check_engine_deflation},
         {"engine_synth", check_engine_synth},
+        {"engine_synth_guard", check_engine_synth_guard},
         {"engine_force", check_engine_force},
         {"engine_project", check_engine_project},
+        {"engine_projection_index_guard", check_engine_projection_index_guard},
         {"engine_dipole_between", check_engine_dipole_between},
         {"engine_fp16_consumers", check_engine_fp16_consumers},
         {"engine_mcwf_axpy", check_engine_mcwf_axpy},
         {"engine_reinit", check_engine_reinit},
+        {"engine_small_grid_readback", check_engine_small_grid_readback},
         {"engine_marching_cubes", check_engine_marching_cubes},
         {"engine_bridge", check_engine_bridge},
+        {"engine_flow_velocity_b", check_engine_flow_velocity_b},
+        {"engine_flow_velocity_plane_wave", check_engine_flow_velocity_plane_wave},
+        {"engine_flow_velocity_nodes", check_engine_flow_velocity_nodes},
         {"engine_step_async", check_engine_step_async},
         {"engine_collapse_flush", check_engine_collapse_flush},
         {"engine_mirror_project", check_engine_mirror_project},
@@ -4744,12 +5577,18 @@ int main() {
         {"fault_async_begin", check_fault_async_begin},
         {"fault_async_end", check_fault_async_end},
         {"fault_deflation_inner", check_fault_deflation_inner},
+        {"fault_psi_ops_begin", check_fault_psi_ops_begin},
         {"fault_synth_submit", check_fault_synth_submit},
         {"fault_bridge_submit", check_fault_bridge_submit},
+        {"fault_volume_begin", check_fault_volume_begin},
         {"fault_spin_measure", check_fault_spin_measure},
+        {"fault_lattice2d_batch", check_fault_lattice2d_batch},
+        {"lattice2d_unprepared", check_lattice2d_unprepared},
+        {"fault_spin_batch", check_fault_spin_batch},
         {"fault_project_psi", check_fault_project_psi},
         {"project_psi_invalidate", check_project_psi_invalidate},
         {"lattice2d_size_guard", check_lattice2d_size_guard},
+        {"fault_staging_regrow", check_fault_staging_regrow},
     };
 
     int failures = 0;

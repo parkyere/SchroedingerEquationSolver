@@ -18,18 +18,15 @@ export import ses.field;
 import ses.parallel;
 
 
-// Scale-invariant (norm cancels) -> valid on unnormalized fields.
-
-
 export namespace ses {
 
-// Guards: den==0 -> 0 (avoid 0/0 NaN in readouts); clamp negative variance
-// (FP cancellation) before sqrt.
+// Guards: empty field -> 0 (not 0/0); negative variance (FP cancellation) -> 0.
+// NaN passes through both: a broken state must not read as a converged one.
 inline double obs_ratio(double num, double den) noexcept {
-    return den > 0.0 ? num / den : 0.0;
+    return den == 0.0 ? 0.0 : num / den;
 }
 inline double obs_sigma(double second_moment, double mean) noexcept {
-    return std::sqrt(std::max(0.0, second_moment - mean * mean));
+    return std::sqrt(std::max(second_moment - mean * mean, 0.0));
 }
 
 inline double mean_position(const Field1D& f) noexcept {
@@ -122,8 +119,8 @@ inline double energy_variance(const Field1D& f, const std::vector<double>& poten
     return obs_ratio(num_var, den);
 }
 
-// Deliberately NOT scale-invariant (unlike the others): tunneling readout is
-// measured against the initial unit norm, so absorbed flux must reduce it.
+// NOT scale-invariant: the tunneling readout is against the initial unit norm,
+// so absorbed flux must reduce it.
 inline double probability_in_range(const Field1D& f, double a, double b) noexcept {
     double acc = 0.0;
     for (int i = 0; i < f.size(); ++i) {
@@ -470,7 +467,7 @@ inline std::vector<double> derivative_wavenumbers(const Grid1D& g) {
 
 // <a | L_z | b> with L_z = x p_y - y p_x (atomic units, hbar = 1), evaluated
 // slab-by-slab via 1D spectral derivatives along x and y (no 3D scratch copy,
-// bitwise deterministic across worker widths).
+// bitwise deterministic across worker widths). Scales with |a||b|.
 inline std::complex<double> matrix_element_lz(const Field3D& a,
                                               const Field3D& b) {
     assert(a.size() == b.size());
@@ -596,13 +593,13 @@ inline std::complex<double> matrix_element_lz(const Field3D& a,
 // Scale-invariant orbital angular momentum expectation <L_z> in units of hbar.
 inline double mean_lz(const Field3D& f) {
     const double den = norm_sq(f);
-    if (!(den > 0.0)) {
+    if (den == 0.0) {
         return 0.0;
     }
     return obs_ratio(matrix_element_lz(f, f).real(), den);
 }
 
-// Coupling between two orthogonal real standing-wave partners (a, b):
+// Coupling between two orthonormal real standing-wave partners (a, b):
 //   <a | L_z | b> = -i ell,   L_0 = |ell|.
 // Choosing psi_+- = (a + i * phase_sign_for(+-1) * b) / sqrt(2) sign-locks
 // <psi_+ | L_z | psi_+> = +L_0 and <psi_- | L_z | psi_-> = -L_0 regardless of

@@ -114,11 +114,14 @@ public:
         window_extent_ = {w, h};
     }
 
+    // No frame can be shown any more (see stall()).
+    bool stalled() const { return stalled_; }
+
     // Call at loop top, before the frame's compute: the FIFO/vsync backpressure
     // wait overlaps the sim batch + scene render instead of trailing as dead time.
     // Idempotent until present() consumes the image; false when minimized/mid-rebuild.
     bool acquire() {
-        if (ctx_ == nullptr || ctx_->device_lost) {
+        if (ctx_ == nullptr || stalled_) {
             return false;
         }
         if (acquired_) {
@@ -143,7 +146,7 @@ public:
         if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
             std::fprintf(stderr, "vk: acquire image %s\n",
                          ses_vk::vk_result_str(r));
-            ctx_->device_lost = true;
+            stall();
             return false;
         }
         acquired_ = true;
@@ -154,7 +157,7 @@ public:
     // shell did not; one frame in flight, fence-waited. False when skipped.
     bool present(VkImageView scene_view,
                  const std::function<void(VkCommandBuffer)>& record_ui) {
-        if (ctx_ == nullptr || ctx_->device_lost) {
+        if (ctx_ == nullptr || stalled_) {
             return false;
         }
         if (!acquire()) {
@@ -245,7 +248,7 @@ public:
         const VkResult sr = vkQueueSubmit(ctx_->queue, 1, &si, fence_);
         if (sr != VK_SUCCESS) {
             std::fprintf(stderr, "vk: present-blit submit %s\n", ses_vk::vk_result_str(sr));
-            ctx_->device_lost = true;
+            stall();
             return false;
         }
         // The submit now waits on acquire_sem_, so the image is consumed. Any
@@ -257,7 +260,7 @@ public:
         if (wr != VK_SUCCESS) {
             std::fprintf(stderr, "vk: present-blit fence wait %s\n",
                          ses_vk::vk_result_str(wr));
-            ctx_->device_lost = true;
+            stall();
             return false;
         }
 
@@ -273,20 +276,26 @@ public:
             resize_requested_ = true;
         } else if (r != VK_SUCCESS) {
             std::fprintf(stderr, "vk: queue present %s\n", ses_vk::vk_result_str(r));
-            ctx_->device_lost = true;
+            stall();
         }
         return true;
     }
 
 private:
-    // A failed call reports, latches device loss (as the submit and fence-wait
-    // paths do) and returns false.
+    // The frame's cb, fence or acquire semaphore may still be pending: no more
+    // frames from here, and the device is lost to its other users.
+    void stall() {
+        stalled_ = true;
+        ctx_->device_lost = true;
+    }
+
+    // A failed call reports, stalls and returns false.
     bool checked(VkResult r, const char* what) {
         if (r == VK_SUCCESS) {
             return true;
         }
         std::fprintf(stderr, "vk: %s %s\n", what, ses_vk::vk_result_str(r));
-        ctx_->device_lost = true;
+        stall();
         return false;
     }
 
@@ -532,16 +541,9 @@ private:
         const VkResult cr = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
             ctx_->phys_dev, surface_, &caps);
         if (cr != VK_SUCCESS) {
-            // Zeroed caps would read as "minimized" for good; say it (once
-            // per streak) and let the caller retry.
-            if (!caps_failure_reported_) {
-                std::fprintf(stderr, "vk: surface capabilities %s\n",
-                             ses_vk::vk_result_str(cr));
-                caps_failure_reported_ = true;
-            }
-            return false;
+            // Zeroed caps would read as "minimized" for good.
+            return create_failed(cr, "surface capabilities");
         }
-        caps_failure_reported_ = false;
         extent_ = caps.currentExtent;
         if (extent_.width == 0xFFFFFFFFu) {
             // The surface leaves its size to the swapchain (Wayland): take the
@@ -559,6 +561,7 @@ private:
             }
         }
         if (extent_.width == 0 || extent_.height == 0) {
+            create_failure_ = VK_SUCCESS;
             return true;  // minimized: present() skips until resize
         }
         min_images_ = std::max<std::uint32_t>(2, caps.minImageCount);
@@ -580,22 +583,26 @@ private:
         sci.compositeAlpha = pick_composite_alpha(caps.supportedCompositeAlpha);
         sci.presentMode = VK_PRESENT_MODE_FIFO_KHR;  // vsync, always available
         sci.clipped = VK_TRUE;
-        if (vkCreateSwapchainKHR(ctx_->device, &sci, nullptr, &swapchain_) !=
-            VK_SUCCESS) {
-            return false;
+        if (const VkResult r = vkCreateSwapchainKHR(ctx_->device, &sci, nullptr,
+                                                    &swapchain_);
+            r != VK_SUCCESS) {
+            return create_failed(r, "swapchain create");
         }
         // An empty or short image list would let present() index images_
         // past its end with the acquired index.
         std::uint32_t n = 0;
-        if (vkGetSwapchainImagesKHR(ctx_->device, swapchain_, &n, nullptr) !=
-                VK_SUCCESS ||
-            n == 0) {
-            return false;
+        if (const VkResult r = vkGetSwapchainImagesKHR(ctx_->device, swapchain_,
+                                                       &n, nullptr);
+            r != VK_SUCCESS || n == 0) {
+            return create_failed(r != VK_SUCCESS ? r : VK_INCOMPLETE,
+                                 "swapchain image count");
         }
         images_.resize(n);
-        if (vkGetSwapchainImagesKHR(ctx_->device, swapchain_, &n,
-                                    images_.data()) != VK_SUCCESS) {
-            return false;  // VK_INCOMPLETE included: the list must be whole
+        if (const VkResult r = vkGetSwapchainImagesKHR(ctx_->device, swapchain_,
+                                                       &n, images_.data());
+            r != VK_SUCCESS) {
+            // VK_INCOMPLETE included: the list must be whole.
+            return create_failed(r, "swapchain images");
         }
         views_.resize(n, VK_NULL_HANDLE);
         for (std::uint32_t i = 0; i < n; ++i) {
@@ -605,9 +612,10 @@ private:
             vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
             vci.format = format_.format;
             vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            if (vkCreateImageView(ctx_->device, &vci, nullptr, &views_[i]) !=
-                VK_SUCCESS) {
-                return false;
+            if (const VkResult r = vkCreateImageView(ctx_->device, &vci,
+                                                     nullptr, &views_[i]);
+                r != VK_SUCCESS) {
+                return create_failed(r, "swapchain image view");
             }
         }
         // Per-image semaphore: a single reused one races the presentation engine.
@@ -622,13 +630,25 @@ private:
             VkSemaphoreCreateInfo si{};
             si.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
             for (std::uint32_t i = 0; i < n; ++i) {
-                if (vkCreateSemaphore(ctx_->device, &si, nullptr,
-                                      &render_done_[i]) != VK_SUCCESS) {
-                    return false;
+                if (const VkResult r = vkCreateSemaphore(
+                        ctx_->device, &si, nullptr, &render_done_[i]);
+                    r != VK_SUCCESS) {
+                    return create_failed(r, "swapchain semaphore");
                 }
             }
         }
+        create_failure_ = VK_SUCCESS;
         return true;
+    }
+
+    // The shell retries a failed create every frame: say each cause once.
+    bool create_failed(VkResult r, const char* what) {
+        if (r != create_failure_) {
+            std::fprintf(stderr, "vk: %s %s (%d)\n", what,
+                         ses_vk::vk_result_str(r), static_cast<int>(r));
+            create_failure_ = r;
+        }
+        return false;
     }
 
     void destroy_swapchain() {
@@ -679,9 +699,12 @@ private:
     VkCommandBuffer cb_ = VK_NULL_HANDLE;
     std::uint32_t acquired_idx_ = 0;  // valid while acquired_
     bool acquired_ = false;
+    // This presenter's own failure. device_lost alone (an engine's fence
+    // timeout) must not stop the UI; a dead device fails the next acquire.
+    bool stalled_ = false;
     bool resize_requested_ = false;
     VkExtent2D window_extent_{};  // the shell's pixel size (set_window_extent)
-    bool caps_failure_reported_ = false;
+    VkResult create_failure_ = VK_SUCCESS;  // the last one reported
 };
 
 // SceneRenderer image (RGBA8, SHADER_READ_ONLY_OPTIMAL) -> host RGBA8, top

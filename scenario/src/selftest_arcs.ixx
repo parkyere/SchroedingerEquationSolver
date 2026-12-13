@@ -509,6 +509,103 @@ constexpr int kShellSeen = 150;
 
 using ShellFrames = std::vector<std::vector<std::uint8_t>>;
 
+// A still picture averaged for a while, the camera moved, and the new window's
+// first averaged frame lost before its submit: the next frame must start the
+// window over, not blend into the old camera's average. Harmonic: benzene's
+// ring overlay keeps that scene out of the average.
+template <typename ShellT>
+void accumulation_restart_leg(ShellT* shell, const char* name) {
+    shell->toggle_pause();
+    shell->sched().after(400, [shell, name] {
+        auto still = std::make_shared<std::vector<std::uint8_t>>();
+        const bool settled = shell->grab_frame(still.get());
+        shell->debug_set_camera_distance(20.0);
+        shell->sched().after(1, [shell, name, still, settled] {
+            auto moved = std::make_shared<std::vector<std::uint8_t>>();
+            const bool drawn = settled && shell->grab_frame(moved.get());
+            const int shift =
+                drawn ? ses::changed_pixels(*still, *moved, kShellTol) : -1;
+            shell->arm_begin_fault(true);
+            shell->sched().after(1, [shell, name, moved, shift] {
+                const bool tried = !shell->begin_fault_armed();
+                shell->arm_begin_fault(false);
+                shell->sched().after(1, [shell, name, moved, shift, tried] {
+                    std::vector<std::uint8_t> next;
+                    const int off =
+                        shell->grab_frame(&next)
+                            ? ses::changed_pixels(*moved, next, kShellTol)
+                            : -1;
+                    const bool pass = shift >= kShellSeen && tried &&
+                                      off >= 0 && off <= kShellStill;
+                    std::fprintf(stderr,
+                                 "%s: camera moved %d px, first averaged frame "
+                                 "lost %d, the next differs from the moved view "
+                                 "in %d px (<= %d)  [%s]\n",
+                                 name, shift, tried ? 1 : 0, off, kShellStill,
+                                 pass ? "PASS" : "FAIL");
+                    shell->request_exit(pass ? 0 : 1);
+                });
+            });
+        });
+    });
+}
+
+// The scene pushed off the GPU path on a live device: a frame whose fallback
+// volume failed to upload must not read as rendered, the next one must.
+template <typename ShellT>
+void fallback_upload_leg(ShellT* shell, const char* name) {
+    if (!shell->cloud_view()) {
+        shell->toggle_view_mode();
+    }
+    shell->arm_begin_fault(true);
+    shell->reset_simulation();  // the state upload fails: CPU path
+    shell->sched().after(1, [shell, name] {
+        std::vector<std::uint8_t> rgba;
+        const bool on_cpu = !shell->director().gpu_ok() &&
+                            !shell->begin_fault_armed();
+        const bool drawn = shell->grab_frame(&rgba);
+        shell->arm_begin_fault(true);
+        shell->director().mark_display_dirty();
+        // One loop iteration per scheduler poll: exactly one frame in between.
+        shell->sched().after(1, [shell, name, on_cpu, drawn] {
+            const bool tried = !shell->begin_fault_armed();
+            shell->arm_begin_fault(false);
+            std::vector<std::uint8_t> lost;
+            const bool refused = !shell->grab_frame(&lost);
+            shell->director().mark_display_dirty();
+            shell->sched().after(1, [shell, name, on_cpu, drawn, tried,
+                                     refused] {
+                std::vector<std::uint8_t> back;
+                const bool recovered = shell->grab_frame(&back);
+                const bool pass =
+                    on_cpu && drawn && tried && refused && recovered;
+                std::fprintf(stderr,
+                             "%s: CPU path %d, frame drawn %d; volume upload "
+                             "failed %d, frame refused %d, next frame drawn "
+                             "%d  [%s]\n",
+                             name, on_cpu ? 1 : 0, drawn ? 1 : 0,
+                             tried ? 1 : 0, refused ? 1 : 0, recovered ? 1 : 0,
+                             pass ? "PASS" : "FAIL");
+                if (!pass) {
+                    shell->request_exit(1);
+                    return;
+                }
+                shell->request_scene("harmonic");
+                selftest_scene_wait_running(
+                    shell, "harmonic", 0, [shell, name](bool runs) {
+                        if (!runs) {
+                            std::fprintf(stderr, "%s: harmonic STALLED  [FAIL]\n",
+                                         name);
+                            shell->request_exit(1);
+                            return;
+                        }
+                        accumulation_restart_leg(shell, name);
+                    });
+            });
+        });
+    });
+}
+
 template <typename ShellT>
 void benzene_shell_verdict(ShellT* shell, const char* name,
                            const ShellFrames& f) {
@@ -530,7 +627,11 @@ void benzene_shell_verdict(ShellT* shell, const char* name,
                  name, still_full, still_none, still ? "yes" : "NO", full_none,
                  half_none, full_half, fades ? "yes" : "NO",
                  shell->ml()->marker_opacity(), pass ? "PASS" : "FAIL");
-    shell->request_exit(pass ? 0 : 1);
+    if (!pass) {
+        shell->request_exit(1);
+        return;
+    }
+    fallback_upload_leg(shell, name);
 }
 
 template <typename ShellT>
@@ -2581,7 +2682,10 @@ void register_verification_arcs(ShellT* the_shell) {
                         shell->hy()->set_relaxing();
                         const auto finish = [shell, name, z0, z1, pol] {
                             const double z2 = shell->hy()->mean_z();
-                            const bool relax_pol = std::abs(z2 - z0) > 0.03;
+                            // alpha E = 0.09 a0 against the field; the box
+                            // ground of the full tilt is the wall at -80.
+                            const bool relax_pol =
+                                z0 - z2 > 0.03 && z0 - z2 < 0.3;
                             const bool pass = pol && relax_pol;
                             std::fprintf(stderr,
                                          "%s: <z> %.4f -> %.4f -> "
@@ -3766,8 +3870,8 @@ void register_verification_arcs(ShellT* the_shell) {
                         const double r = c->radius();
                         const double e_hard =
                             2.405 * 2.405 / (2.0 * c->mass() * r * r);
-                        const bool pass = conf > 0.85 && e > 0.6 * e_hard &&
-                                          e < 2.0 * e_hard;
+                        const bool pass = conf > 0.85 && e > 0.9 * e_hard &&
+                                          e < 1.15 * e_hard;
                         std::fprintf(stderr,
                                      "%s: E0 = %.4f (J0 scale "
                                      "%.4f), P(inside) = %.2f  [%s]\n",
@@ -4199,7 +4303,7 @@ void register_verification_arcs(ShellT* the_shell) {
                     const double closest = r->closest_approach();
                     const double back = r->backscattered_fraction();
                     const bool approached =
-                        closest > 0.8 * rmin && closest < 28.0;
+                        closest > 0.8 * rmin && closest < 2.0 * rmin;
                     const bool reflected = back > 0.1;
                     const bool pass = approached && reflected;
                     std::fprintf(stderr,
@@ -4215,7 +4319,7 @@ void register_verification_arcs(ShellT* the_shell) {
                         auto* r = shell->director().rutherford();
                         const double rmin = r->turning_point();
                         const double closest = r->closest_approach();
-                        return closest > 0.8 * rmin && closest < 28.0 &&
+                        return closest > 0.8 * rmin && closest < 2.0 * rmin &&
                                r->backscattered_fraction() > 0.1;
                     },
                     finish, finish);

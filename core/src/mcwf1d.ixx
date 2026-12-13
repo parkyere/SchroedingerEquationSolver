@@ -61,7 +61,7 @@ inline bool photon_loss_step(Field1D& psi, double u,
     const double n_bar =
         std::max(0.0, mean_energy(psi, damp.potential()) / damp.omega() - 0.5);
     if (u < damp.kappa() * n_bar * damp.dt()) {
-        if (ladder_lower(psi, damp.omega()) >= 1e-6) {  // a psi / ||.||
+        if (ladder_lower(psi, damp.omega()) >= kLadderVanishEps) {  // a psi / ||.||
             return true;
         }
     }

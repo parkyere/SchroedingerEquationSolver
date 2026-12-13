@@ -154,14 +154,13 @@ public:
         });
         ses::normalize(psi_);
         eng_dirty_ = true;  // packet built on the CPU: re-upload before stepping
-        track_peak();
         mark_fired();
     }
 
     // CONTRACT: tests/corral2d_director_test.cpp FermiWaveIsQuasiStationary.
     void fermi_wave() override {
         // Node count fence-limited: highest J0 zero the fence still quasi-confines.
-        const double j0_n = 10.1734681350627;  // 3rd zero of J0
+        const double j0_n = 8.653727912911013;  // 3rd zero of J0
         const double kf = j0_n / radius_;
         disp_peak_ = 0.0;  // re-snap surface normalizer
         relaxing_ = false;
@@ -183,7 +182,6 @@ public:
         });
         ses::normalize(psi_);
         eng_dirty_ = true;  // wave built on the CPU: re-upload before stepping
-        track_peak();
         mark_fired();
         title_dirty_ = true;
     }
@@ -280,7 +278,9 @@ protected:
         if (relaxing_) {
             // Disc projection between chunks makes prep the closed-corral
             // Dirichlet problem; without it the leaky fence drains relax into
-            // the outside continuum and no plateau forms. Real time (F) is
+            // the outside continuum and no plateau forms. Cut BEFORE each
+            // chunk: the step it leaves at r = R adds ~30% to <T>, so the
+            // polled and captured psi_ must not carry it. Real time (F) is
             // the leaky H, unprojected.
             constexpr int kCr2dRelaxPollSteps = 4 * 8;
             int total_left = 4 * n;
@@ -291,16 +291,15 @@ protected:
                 const int ran = left;
                 bool gpu = eng_ok_ && ensure_gpu_relax_tables() &&
                            sync_gpu_deflation();
-                if (gpu && eng_dirty_) {
-                    if (eng_.upload_state(psi_.data())) {
-                        eng_dirty_ = false;
-                    } else {
-                        gpu = false;
-                        abandon_gpu_engine();
-                    }
-                }
                 while (gpu && left > 0) {
                     const int c = std::min(left, chunk);
+                    project_disc();  // CPU Dirichlet cut + renorm
+                    if (!eng_.upload_state(psi_.data())) {
+                        gpu = false;  // the projected psi_ is the truth
+                        abandon_gpu_engine();
+                        break;
+                    }
+                    eng_dirty_ = false;
                     if (defl_.empty()) {
                         eng_.relax_step(c);
                     } else {
@@ -312,12 +311,7 @@ protected:
                         break;
                     }
                     unpack_interleaved(rb_.data(), psi_.data());
-                    project_disc();  // CPU Dirichlet cut + renorm
                     left -= c;
-                    if (!eng_.upload_state(psi_.data())) {
-                        gpu = false;  // the projected psi_ is the truth
-                        abandon_gpu_engine();
-                    }
                 }
                 if (!gpu) {
                     std::vector<const ses::Field3D*> lower;
@@ -327,9 +321,9 @@ protected:
                     }
                     while (left > 0) {
                         const int c = std::min(left, chunk);
+                        project_disc();
                         (fine_ ? itp_fine_ : itp_coarse_)
                             ->relax_deflated(psi_, lower, c);
-                        project_disc();
                         left -= c;
                     }
                 }
@@ -352,7 +346,6 @@ protected:
                     last_e_ = e;
                 }
             }
-            track_peak();
             return;
         }
         // Damp (fence + open boundary); keep GPU state within a safe fp32 band
@@ -394,7 +387,6 @@ protected:
             ses::normalize(psi_);
         }
         sim_time_ += n * kCr2dDt;
-        track_peak();
     }
 
 private:

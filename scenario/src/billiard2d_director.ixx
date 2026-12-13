@@ -91,7 +91,6 @@ public:
         avg_steps_ = 0;
         disp_peak_ = 0.0;
         eng_dirty_ = true;  // psi_ edited on the CPU: re-upload before stepping
-        track_peak();
         mark_fired();
     }
     void toggle_shape() override {
@@ -245,7 +244,6 @@ protected:
             }
         }
         sim_time_ += n * kBl2dDt;
-        track_peak();
     }
 
 private:

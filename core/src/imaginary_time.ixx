@@ -23,8 +23,8 @@ inline double exp_weight(double th) noexcept { return std::exp(th); }
 
 }  // namespace itp_detail
 
-// Half-step real potential weight exp(-0.5 * V * dtau) without allocating a 3D
-// kinetic table (GPU 1D separable relax_kin_mul computes kinetic axes directly).
+// exp(-0.5 V dtau) alone: no 3D kinetic table (the GPU engine builds the
+// separable per-axis kinetic weights itself).
 inline std::vector<double> half_potential_relax_weight(
     const std::vector<double>& potential, double dtau) {
     return build_half_potential_table(potential, dtau, itp_detail::exp_weight);
@@ -78,7 +78,6 @@ public:
         assert(static_cast<int>(potential.size()) == g.size());
     }
 
-    // GPU relax path consumes these TESTED tables instead of re-deriving.
     const std::vector<double>& half_potential_weight() const noexcept { return half_v_; }
     const std::vector<double>& kinetic_weight() const noexcept { return kinetic_; }
 

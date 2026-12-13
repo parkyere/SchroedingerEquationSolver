@@ -90,7 +90,7 @@ public:
 
     // ---- display ----
     bool cloud() const override { return true; }
-    double peak() const override { return peak_; }
+    double peak() const override { return 1.0; }  // clouds only; see disp_peak_
     VkImageView psi_volume_view() override { return VK_NULL_HANDLE; }
     float next_flash_intensity() override { return 0.0f; }
     bool take_volume_written() override {
@@ -190,22 +190,11 @@ protected:
         title_dirty_ = true;
     }
 
-    void track_peak() {
-        const int n = phys_grid_.x.n;
-        double pk = 0.0;
-        for (int j = 0; j < phys_grid_.y.n; ++j) {
-            for (int i = 0; i < n; ++i) {
-                pk = std::max(pk, std::norm(psi_(i, j, 0)));
-            }
-        }
-        peak_ = std::max(pk, kPeakDecay * peak_);
-    }
-
     void rebuild_staging() { pack_plane_staging(psi_.data(), nz_, staging_); }
 
     // STM surface path: the normalizer snaps to the first observed max then
     // kPeakDecay-decays (decay-only boots ~100x high and blacks the relief
-    // out; the base peak_ decays too slow to reach the ~1e-2 relax scale).
+    // out).
     void rebuild_surface(const ses::Field3D& f, double surf_h, int stride,
                          double amp_eps = 0.0) {
         double cur = 0.0;
@@ -217,11 +206,9 @@ protected:
         disp_peak_ = disp_peak_ <= 0.0
                          ? cur
                          : std::max(cur, kPeakDecay * disp_peak_);
-        if (disp_peak_ > 0.0) {
-            ses::heightfield_surface(f, surf_h, disp_peak_, hf_, hf_scratch_,
-                                     stride, amp_eps);
-            mesh_dirty_ = true;
-        }
+        ses::heightfield_surface(f, surf_h, disp_peak_, hf_, hf_scratch_,
+                                 stride, amp_eps);
+        mesh_dirty_ = true;
     }
 
 
@@ -234,7 +221,6 @@ protected:
     ses::HeightfieldScratch hf_scratch_;
     bool mesh_dirty_ = false;
     double disp_peak_ = 0.0;       // surface height normalizer
-    double peak_ = 1.0;
     double sim_time_ = 0.0;
     int pending_steps_ = 0;
     int time_scale_ = 1;

@@ -1,5 +1,10 @@
 module;
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <vector>
 export module ses.scenario.field_control;
+import ses.grid;
 
 // Static uniform E / B field controls (hydrogen scene): SIGNED magnitude +
 // coordinate axis for each. Sign is physical (E -> -E flips the potential
@@ -35,5 +40,30 @@ struct FieldControl {
         return axis == 0 ? "x" : (axis == 1 ? "y" : "z");
     }
 };
+
+// Saturation radius of the relax tilt: |E| Rc = 0.6 x the target's binding
+// energy. A dressed level is a resonance; under the full tilt imaginary time
+// leaves it for the box-seam wall, |E| x 80 a0 deep. Real time keeps the true
+// field.
+inline double relax_tilt_radius(double e0, double binding) noexcept {
+    return 0.6 * binding / std::abs(e0);
+}
+
+// V + E clamp(r_axis, -Rc, Rc): the potential imaginary time runs in.
+inline std::vector<double> relax_tilted_potential(std::vector<double> v,
+                                                  const ses::Grid3D& g,
+                                                  double e0, int axis,
+                                                  double binding) {
+    if (!field_active(e0)) {
+        return v;
+    }
+    const double rc = relax_tilt_radius(e0, binding);
+    ses::parallel_for_each_cell(g, [&](int i, int j, int k, int flat) {
+        const double r[3] = {g.x.coord(i), g.y.coord(j), g.z.coord(k)};
+        v[static_cast<std::size_t>(flat)] +=
+            FieldControl::e_tilt(e0, std::clamp(r[axis], -rc, rc));
+    });
+    return v;
+}
 
 }  // namespace ses_shell

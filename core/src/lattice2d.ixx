@@ -4,6 +4,7 @@ module;
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <numbers>
 #include <utility>
 #include <vector>
 export module ses.lattice2d;
@@ -107,7 +108,7 @@ public:
 
     // Uniform field B along z, Landau gauge A_x = +B y, A_y = 0: x-links of
     // row j carry e^{-i B hx y_j}. Anchor at y = 0, NOT ymin, or the packet
-    // gets a spurious v_x = -B*ymin. Replaces any solenoid.
+    // gets a spurious v_x = +B*ymin. Replaces any solenoid.
     void set_uniform_field(double b) {
         const double bh = b * g_.x.spacing();
         for (int j = 0; j < ny_; ++j) {
@@ -177,12 +178,6 @@ private:
     std::vector<std::complex<double>> link_x_;
     std::vector<std::complex<double>> link_y_;
 };
-
-
-// Out-of-class ON PURPOSE: members defined outside the class in a module
-// interface are NOT implicitly inline, so they compile once in this TU.
-// In-class, an importer's parallel_for instantiation crashed a pool worker
-// (MSVC modules codegen). Keep one canonical copy. See ses.parallel.
 
 void PeierlsLattice2D::phase(
     std::vector<std::complex<double>>& a,
@@ -356,79 +351,7 @@ enum class Chirality { Right, Left };  // Rung lives in ses.field (re-exported)
 // (dagger adds omega to <H>, +1 to <L_z>). UNNORMALIZED; callers renormalize.
 // CONTRACT: tests/ho2d_test.cpp.
 inline Field3D ho2d_ladder(const Field3D& psi, double omega, Rung rung,
-                           Chirality chi = Chirality::Right);
-
-// Fock-Darwin spectrum of a lattice-gauge state: rotate to symmetric gauge,
-// project onto the circular HO basis at Omega, and enumerate (nr, nl) rungs
-// (capped at 512 per ladder) with energy E <= e_max, returning (E, |c|^2).
-// CONTRACT: tests/ho_spectrum_test.cpp (delta lines + <H> reconstruction).
-inline std::vector<std::pair<double, double>> fock_darwin_spectrum(
-    const Field3D& psi, double omega0, double b, double e_max) {
-    if (!std::isfinite(omega0) || !std::isfinite(b) || !(e_max >= 0.0)) {
-        return {};
-    }
-    const Grid3D& g = psi.grid();
-    const double om = std::sqrt(omega0 * omega0 + 0.25 * b * b);
-    const double w_r = om - 0.5 * b;  // right = CCW cyclotron (slow)
-    const double w_l = om + 0.5 * b;
-    if (!(w_r > 0.0) || !(w_l > 0.0)) {
-        return {};
-    }
-    // Rotate the lattice-gauge state into the symmetric gauge: chi = -B x y/2.
-    Field3D rot{g};
-    for (int j = 0; j < g.y.n; ++j) {
-        const double y = g.y.coord(j);
-        for (int i = 0; i < g.x.n; ++i) {
-            const double th = -0.5 * b * g.x.coord(i) * y;
-            rot(i, j, 0) = psi(i, j, 0) *
-                           std::complex<double>{std::cos(th), std::sin(th)};
-        }
-    }
-    // Circular basis at Omega: two ladder chains from the analytic ground,
-    // each column normalized before the overlap.
-    Field3D ground{g};
-    for (int j = 0; j < g.y.n; ++j) {
-        const double y = g.y.coord(j);
-        for (int i = 0; i < g.x.n; ++i) {
-            const double x = g.x.coord(i);
-            ground(i, j, 0) = std::exp(-0.5 * om * (x * x + y * y));
-        }
-    }
-    normalize(ground);
-    constexpr int kMaxFockDarwinRungs = 512;
-    std::vector<std::pair<double, double>> lines;
-    Field3D right = ground;
-    for (int nr = 0; nr < kMaxFockDarwinRungs; ++nr) {
-        const double e_r = om + nr * w_r;
-        if (e_r > e_max) {
-            break;
-        }
-        Field3D cur = right;
-        for (int nl = 0; nl < kMaxFockDarwinRungs; ++nl) {
-            const double e = e_r + nl * w_l;
-            if (e > e_max) {
-                break;
-            }
-            lines.emplace_back(e, std::norm(inner_product(cur, rot)));
-            Field3D next = ho2d_ladder(cur, om, Rung::Raise, Chirality::Left);
-            if (norm_sq(next) < 1e-12) {
-                break;
-            }
-            normalize(next);
-            cur = std::move(next);
-        }
-        Field3D nxt = ho2d_ladder(right, om, Rung::Raise, Chirality::Right);
-        if (norm_sq(nxt) < 1e-12) {
-            break;
-        }
-        normalize(nxt);
-        right = std::move(nxt);
-    }
-    return lines;
-}
-
-inline Field3D ho2d_ladder(const Field3D& psi, double omega, Rung rung,
-                           Chirality chi) {
+                           Chirality chi = Chirality::Right) {
     if (!(omega > 0.0)) {
         return Field3D{psi.grid()};
     }
@@ -447,6 +370,112 @@ inline Field3D ho2d_ladder(const Field3D& psi, double omega, Rung rung,
             return up ? s * (cx * (x + qI * y) * p - cd * (ddx + qI * ddy))
                       : s * (cx * (x - qI * y) * p + cd * (ddx - qI * ddy));
         });
+}
+
+// Fock-Darwin spectrum of a lattice-gauge state: rotate to the symmetric gauge,
+// project onto the circular states |nr, nl> at Omega and enumerate the rungs
+// (capped at 512 per ladder) with energy E <= e_max. Returns (E, probability)
+// per LEVEL, ascending: a degenerate shell is one line.
+// Basis in closed form (Laguerre recurrence at fixed m = nr - nl, stable in
+// k = min(nr, nl)): repeated ho2d_ladder steps amplify round-off until the
+// rungs above ~20 of a weak trap are noise.
+// CONTRACT: tests/ho_spectrum_test.cpp, tests/ho2d_test.cpp.
+inline std::vector<std::pair<double, double>> fock_darwin_spectrum(
+    const Field3D& psi, double omega0, double b, double e_max) {
+    if (!std::isfinite(omega0) || !std::isfinite(b) || !(e_max >= 0.0)) {
+        return {};
+    }
+    const Grid3D& g = psi.grid();
+    const double om = std::sqrt(omega0 * omega0 + 0.25 * b * b);
+    // H = H_HO(Omega) + (B/2) L_z; a Right quantum carries L_z = +1.
+    const double w_r = om + 0.5 * b;
+    const double w_l = om - 0.5 * b;
+    if (!(w_r > 0.0) || !(w_l > 0.0)) {
+        return {};
+    }
+    constexpr int kMaxFockDarwinRungs = 512;
+    const auto energy = [&](int nr, int nl) { return om + nr * w_r + nl * w_l; };
+    const int nx = g.x.n;
+    const int ny = g.y.n;
+    const double f0 = std::sqrt(om / (std::numbers::pi * g.z.spacing()));
+    std::vector<std::pair<double, double>> lines;
+    // conj(|k = 0, m>) * psi, psi in the symmetric gauge (chi = -B x y / 2).
+    std::vector<std::complex<double>> lead(static_cast<std::size_t>(nx * ny));
+    for (const Chirality chi : {Chirality::Right, Chirality::Left}) {
+        const bool right = chi == Chirality::Right;
+        for (int m = 0; m < kMaxFockDarwinRungs; ++m) {  // |L_z|
+            const auto level = [&](int k) {
+                return right ? energy(k + m, k) : energy(k, k + m);
+            };
+            int nk = 0;
+            while (nk + m < kMaxFockDarwinRungs && level(nk) <= e_max) {
+                ++nk;
+            }
+            if (nk == 0) {
+                break;
+            }
+            // L_k^m three-term recurrence, normalized.
+            std::vector<double> root(static_cast<std::size_t>(nk + 1));
+            for (int k = 0; k <= nk; ++k) {
+                root[static_cast<std::size_t>(k)] =
+                    std::sqrt(static_cast<double>(k) * (k + m));
+            }
+            std::vector<std::complex<double>> row(
+                static_cast<std::size_t>(ny * nk));
+            parallel_for(ny, [&](int j) {
+                const double y = g.y.coord(j);
+                std::complex<double>* const sum =
+                    row.data() + static_cast<std::size_t>(j * nk);
+                for (int i = 0; i < nx; ++i) {
+                    const double x = g.x.coord(i);
+                    const double rho2 = om * (x * x + y * y);
+                    std::complex<double>& c =
+                        lead[static_cast<std::size_t>(j * nx + i)];
+                    c = m == 0 ? std::polar(f0 * std::exp(-0.5 * rho2),
+                                            -0.5 * b * x * y) *
+                                     psi(i, j, 0)
+                               : c * (std::sqrt(om / m) *
+                                      std::complex<double>{x, right ? -y : y});
+                    if (c == std::complex<double>{}) {
+                        continue;  // underflow: cur may overflow there
+                    }
+                    double prev = 0.0;
+                    double cur = 1.0;
+                    for (int k = 0; k < nk; ++k) {
+                        sum[k] += cur * c;
+                        const double next =
+                            ((2 * k + 1 + m - rho2) * cur -
+                             root[static_cast<std::size_t>(k)] * prev) /
+                            root[static_cast<std::size_t>(k + 1)];
+                        prev = cur;
+                        cur = next;
+                    }
+                }
+            });
+            if (m == 0 && !right) {
+                continue;  // nr = nl belongs to the Right pass
+            }
+            for (int k = 0; k < nk; ++k) {
+                std::complex<double> overlap{};
+                for (int j = 0; j < ny; ++j) {
+                    overlap += row[static_cast<std::size_t>(j * nk + k)];
+                }
+                lines.emplace_back(level(k),
+                                   std::norm(overlap * g.cell_volume()));
+            }
+        }
+    }
+    std::sort(lines.begin(), lines.end());
+    constexpr double kDegenerate = 1e-12;  // relative: round-off of nr w_r + nl w_l
+    std::vector<std::pair<double, double>> levels;
+    for (const auto& [e, w] : lines) {
+        if (!levels.empty() && e - levels.back().first <= kDegenerate * e) {
+            levels.back().second += w;
+        } else {
+            levels.emplace_back(e, w);
+        }
+    }
+    return levels;
 }
 
 }  // namespace ses

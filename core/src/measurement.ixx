@@ -73,10 +73,20 @@ inline int invert_cdf(const std::vector<T>& d, double u, Density&& density) noex
 
 }  // namespace measurement_detail
 
+// Post-collapse flush: imaginary-time burst that burns off the sampled radial
+// eigenstate's cusp junk. Excited targets get a short one (longer drains them
+// downward); the ground is the ITP fixed point. CONTRACT: eigenstate_flush_test.
+inline constexpr double kFlushDtau = 0.05;
+inline constexpr int kFlushSteps = 6;
+inline constexpr int kFlushStepsGround = 24;
+
 inline int sample_collapse_index(const Field3D& psi, double u) noexcept {
     return measurement_detail::invert_cdf(
         psi.data(), u, [](const std::complex<double>& z) { return std::norm(z); });
 }
+
+inline constexpr double kPovmKernelReach = 4.0;     // sigmas; two-sided tail 6.3e-5
+inline constexpr double kPovmUniformRadius = 16.0;  // axis lengths; past it the blur is the axis mean
 
 // Per-axis Gaussian (std sigma_m) convolution of |psi|^2; periodic wrap
 // matches the grid FFT topology.
@@ -104,11 +114,14 @@ inline std::vector<double> povm_outcome_density(const Field3D& psi,
         }
         const int stride = strides[a];
         const int lines = nx * ny * nz / n;
-        const double radius_d = std::ceil(4.0 * sigma_m / h);
-        if (!(radius_d <= 16.0 * static_cast<double>(n))) {
+        const auto line_base = [stride, n](int line) {
+            return line % stride + (line / stride) * stride * n;
+        };
+        const double radius_d = std::ceil(kPovmKernelReach * sigma_m / h);
+        if (!(radius_d <= kPovmUniformRadius * static_cast<double>(n))) {
             const double inv_n = 1.0 / static_cast<double>(n);
             parallel_for(lines, [&](int line) {
-                const int base = line % stride + (line / stride) * stride * n;
+                const int base = line_base(line);
                 double acc = 0.0;
                 for (int p = 0; p < n; ++p) {
                     acc += d[static_cast<std::size_t>(base + p * stride)];
@@ -134,8 +147,7 @@ inline std::vector<double> povm_outcome_density(const Field3D& psi,
             v /= sum;
         }
         parallel_for(lines, [&](int line) {
-            // reinsert axis-a into the flattened remaining-dims counter
-            const int base = line % stride + (line / stride) * stride * n;
+            const int base = line_base(line);
             for (int p = 0; p < n; ++p) {
                 double acc = 0.0;
                 for (int t = -radius; t <= radius; ++t) {
@@ -184,16 +196,21 @@ inline int sample_povm_index(const Field3D& psi, double sigma_m, double u) {
 }
 
 // Same amplitude convention as gaussian_wavepacket (4 sigma^2, not 2), so
-// Gaussian x Gaussian posteriors stay analytic. Not noexcept: the mask is
-// applied on the worker pool, and a pool region can throw.
+// Gaussian x Gaussian posteriors stay analytic. Minimum-image distance: same
+// topology as povm_outcome_density. Not noexcept: the mask is applied on the
+// worker pool, and a pool region can throw.
 inline void collapse_wavepacket(Field3D& psi, Vec3d center, double sigma_m) {
     const Grid3D& g = psi.grid();
     const bool positive_width = sigma_m > 0.0;
     const double inv4s2 = positive_width ? 1.0 / (4.0 * sigma_m * sigma_m) : 0.0;
+    const auto min_image = [](const Grid1D& ax, double d) {
+        const double period = ax.xmax - ax.xmin;
+        return period > 0.0 ? d - period * std::round(d / period) : d;
+    };
     parallel_for_each_cell(g, [&](int i, int j, int k) {
-        const double dx = g.x.coord(i) - center.x;
-        const double dy = g.y.coord(j) - center.y;
-        const double dz = g.z.coord(k) - center.z;
+        const double dx = min_image(g.x, g.x.coord(i) - center.x);
+        const double dy = min_image(g.y, g.y.coord(j) - center.y);
+        const double dz = min_image(g.z, g.z.coord(k) - center.z);
         const double r2 = dx * dx + dy * dy + dz * dz;
         const double mask =
             r2 == 0.0 ? 1.0 : (positive_width ? std::exp(-r2 * inv4s2) : 0.0);

@@ -1,6 +1,5 @@
 module;
 #include <numbers>
-#include <algorithm>
 #include <cmath>
 #include <complex>
 export module ses.spin;
@@ -20,18 +19,24 @@ struct Spinor {
     std::complex<double> dn{0.0, 0.0};
 };
 
-// Rotate by `angle` about UNIT axis n: exp(-i angle/2 n.sigma) = cos - i sin n.sigma.
-inline void spin_rotate(Spinor& s, double nx, double ny, double nz,
-                        double angle) {
+// exp(-i angle/2 n.sigma) = cos - i sin n.sigma about UNIT axis n. Single source
+// for spin_rotate, the exact 4x4 lattice, the GPU kernel UBO and vkcheck.
+struct SiteGate {
+    std::complex<double> a00, a01, a10, a11;
+};
+inline SiteGate site_gate_matrix(double nx, double ny, double nz,
+                                 double angle) {
     const double c = std::cos(0.5 * angle);
     const double sn = std::sin(0.5 * angle);
     const std::complex<double> i{0.0, 1.0};
-    const std::complex<double> up =
-        (c - i * sn * nz) * s.up - i * sn * (nx - i * ny) * s.dn;
-    const std::complex<double> dn =
-        -i * sn * (nx + i * ny) * s.up + (c + i * sn * nz) * s.dn;
-    s.up = up;
-    s.dn = dn;
+    return SiteGate{c - i * sn * nz, -i * sn * (nx - i * ny),
+                    -i * sn * (nx + i * ny), c + i * sn * nz};
+}
+
+inline void spin_rotate(Spinor& s, double nx, double ny, double nz,
+                        double angle) {
+    const SiteGate g = site_gate_matrix(nx, ny, nz, angle);
+    s = Spinor{g.a00 * s.up + g.a01 * s.dn, g.a10 * s.up + g.a11 * s.dn};
 }
 
 inline void spin_step(Spinor& s, double bx, double by, double bz,
@@ -49,18 +54,32 @@ inline Vec3d bloch_vector(const Spinor& s) {
                  std::norm(s.up) - std::norm(s.dn)};
 }
 
-// |+n> for Bloch (x,y,z): |up> rotated onto the axis (pole fallback at -z).
+// |+n>, n unit: cos(theta/2) |up> + e^{i phi} sin(theta/2) |dn> by half-angle
+// algebra (an angle quantizes pi - theta near -z). phi = -pi/2 at -z itself.
 inline Spinor spinor_from_bloch(double x, double y, double z) {
-    Spinor s;
-    const double cz = std::clamp(z, -1.0, 1.0);
-    const double axn = std::hypot(-y, x);  // z x n
-    if (axn > 1e-12) {
-        spin_rotate(s, -y / axn, x / axn, 0.0, std::acos(cz));
-    } else if (cz < 0.0) {
-        s.up = {0.0, 0.0};
-        s.dn = {0.0, -1.0};
+    const std::complex<double> xy{x, y};
+    const double major = std::sqrt(0.5 * (1.0 + std::abs(z)));
+    if (z >= 0.0) {
+        return Spinor{major, xy / (2.0 * major)};
     }
-    return s;
+    const double axn = std::hypot(x, y);
+    if (axn <= 1e-12) {
+        return Spinor{0.0, {0.0, -1.0}};
+    }
+    return Spinor{axn / (2.0 * major), xy * (major / axn)};
+}
+
+// exp(-i angle/2 axis.sigma) carries +z onto unit n: axis = z x n (x at the
+// poles). atan2, not acos: acos drops tilts below ~1e-8.
+struct AxisAngle {
+    Vec3d axis;
+    double angle;
+};
+inline AxisAngle z_to_axis(const Vec3d& n) {
+    const double axn = std::hypot(n.x, n.y);
+    const Vec3d axis = axn > 1e-12 ? Vec3d{-n.y / axn, n.x / axn, 0.0}
+                                   : Vec3d{1.0, 0.0, 0.0};
+    return {axis, std::atan2(axn, n.z)};
 }
 
 // Born measurement along UNIT axis n: return +1 (|+n>) if u<p_plus else -1;

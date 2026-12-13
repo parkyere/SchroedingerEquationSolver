@@ -113,6 +113,7 @@ public:
         if (on == exact_mode_) {
             return;
         }
+        note_ = on ? "EXACT 2^16 Hamiltonian" : "mean-field (product)";
         if (on) {
             // The GPU mean-field state lives on the device (gpu_mf_ never
             // writes lat_ back): pull it into lat_ before building the
@@ -127,7 +128,6 @@ public:
             upload_mf_to_gpu();  // product state -> mean-field GPU engine
         }
         exact_mode_ = on;
-        note_ = on ? "EXACT 2^16 Hamiltonian" : "mean-field (product)";
         title_dirty_ = true;
     }
     bool exact_mode() const override { return exact_mode_; }
@@ -220,12 +220,13 @@ public:
         const double ny = nv.y;
         const double nz = nv.z;
         std::uniform_real_distribution<double> uni(0.0, 1.0);
+        bool measured = true;
         // Delegate the Born measurement to the quantum core (GPU engine or CPU
         // oracle fallback); the orchestrator only chooses the axis and draws u.
         if (exact_mode_ && gpu_ready_) {
             // Engine self-restores its field site UBOs; outcome bitstring unused
             // here (HUD tally reads bloch()).
-            gpu_.measure_exact(nx, ny, nz, uni(rng_));
+            measured = gpu_.measure_exact(nx, ny, nz, uni(rng_)).has_value();
         } else if (exact_mode_) {
             const double th = std::acos(std::clamp(nz, -1.0, 1.0));
             const double axn = std::hypot(-ny, nx);
@@ -250,6 +251,11 @@ public:
             for (auto& s : lat_.s) {
                 ses::spin_measure(s, nx, ny, nz, uni(rng_));
             }
+        }
+        if (!measured) {
+            note_ = "measurement failed: nothing collapsed";
+            title_dirty_ = true;
+            return;
         }
         refresh_bloch();
         // HUD tally: how many collapsed arrows point along +n. Pure geometry on
@@ -391,6 +397,7 @@ private:
     }
 
     void after_seed(const char* what) {
+        note_ = what;
         if (exact_mode_) {
             exact_ = ses::exact_from_product(lat_);
             push_exact_to_gpu();
@@ -398,9 +405,9 @@ private:
             upload_mf_to_gpu();
         }
         refresh_bloch();
+        rebuild_arrows();
         sim_time_ = 0.0;
         pending_steps_ = 0;
-        note_ = what;
         display_changed_ = true;
         title_dirty_ = true;
     }
@@ -430,9 +437,18 @@ private:
         title_dirty_ = true;
     }
 
+    // bloch() never saw a lost upload: lat_/exact_ stay the truth.
+    void leave_gpu_if_upload_lost() {
+        if (gpu_.device_lost()) {  // one context behind both engines
+            gpu_ready_ = false;
+            note_ = "GPU lost: continuing on the CPU";
+        }
+    }
+
     void push_exact_to_gpu() {
         if (gpu_ready_) {
             gpu_.upload(exact_.c);
+            leave_gpu_if_upload_lost();
         }
     }
     void upload_mf_to_gpu() {
@@ -445,6 +461,7 @@ private:
             dn[static_cast<std::size_t>(i)] = lat_.s[static_cast<std::size_t>(i)].dn;
         }
         gpu_mf_.upload(up, dn);
+        leave_gpu_if_upload_lost();
     }
     void sync_gpu_params() {
         if (!gpu_ready_) {

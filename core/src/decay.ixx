@@ -16,6 +16,7 @@ import ses.parallel;
 export namespace ses {
 
 inline constexpr double kFineStructureConstant = 7.2973525693e-3;
+inline constexpr double kAuToSec = 2.4188843265857e-17;  // atomic unit of time
 
 struct DipoleMatrixElement {
     std::complex<double> x;
@@ -27,35 +28,27 @@ struct DipoleMatrixElement {
 inline DipoleMatrixElement dipole_matrix_element(const Field3D& f, const Field3D& i) {
     const Grid3D& g = f.grid();
     const int nz = g.z.n;
-    std::vector<std::complex<double>> px(static_cast<std::size_t>(nz));
-    std::vector<std::complex<double>> py(static_cast<std::size_t>(nz));
-    std::vector<std::complex<double>> pz(static_cast<std::size_t>(nz));
+    std::vector<DipoleMatrixElement> part(static_cast<std::size_t>(nz));
     parallel_for(nz, [&](int k) {
-        std::complex<double> dx{};
-        std::complex<double> dy{};
-        std::complex<double> dz{};
+        DipoleMatrixElement d;
         for (int j = 0; j < g.y.n; ++j) {
             for (int ii = 0; ii < g.x.n; ++ii) {
                 const std::complex<double> t = std::conj(f(ii, j, k)) * i(ii, j, k);
-                dx += g.x.coord(ii) * t;
-                dy += g.y.coord(j) * t;
-                dz += g.z.coord(k) * t;
+                d.x += g.x.coord(ii) * t;
+                d.y += g.y.coord(j) * t;
+                d.z += g.z.coord(k) * t;
             }
         }
-        px[static_cast<std::size_t>(k)] = dx;
-        py[static_cast<std::size_t>(k)] = dy;
-        pz[static_cast<std::size_t>(k)] = dz;
+        part[static_cast<std::size_t>(k)] = d;
     });
-    std::complex<double> dx{};
-    std::complex<double> dy{};
-    std::complex<double> dz{};
-    for (int k = 0; k < nz; ++k) {
-        dx += px[static_cast<std::size_t>(k)];
-        dy += py[static_cast<std::size_t>(k)];
-        dz += pz[static_cast<std::size_t>(k)];
+    DipoleMatrixElement sum;
+    for (const DipoleMatrixElement& d : part) {
+        sum.x += d.x;
+        sum.y += d.y;
+        sum.z += d.z;
     }
     const double dv = g.cell_volume();
-    return DipoleMatrixElement{dv * dx, dv * dy, dv * dz};
+    return DipoleMatrixElement{dv * sum.x, dv * sum.y, dv * sum.z};
 }
 
 inline constexpr double dipole_strength_sq(const DipoleMatrixElement& d) noexcept {
@@ -85,7 +78,8 @@ inline JumpResult quantum_jump(Field3D& psi, const Field3D& excited, const Field
     return JumpResult{false, p};
 }
 
-// GPU apply_mcwf_damping mirrors this in the {|n>} basis (single source of truth).
+// CPU oracle for the no-jump H_eff damping; HydrogenDirector::apply_mcwf_damping
+// re-derives it on the grid state.
 inline std::vector<std::complex<double>> nojump_damped_amplitudes(
     const std::vector<std::complex<double>>& c, const std::vector<double>& gamma,
     double dt) {

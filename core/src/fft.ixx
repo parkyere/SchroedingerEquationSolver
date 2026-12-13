@@ -1,4 +1,5 @@
 module;
+#include <algorithm>
 #include <complex>
 #include <cmath>
 #include <cstddef>
@@ -116,35 +117,48 @@ inline void ifft(std::vector<std::complex<double>>& a) {
 
 namespace fft_detail {
 
-// Strided-line pass: gather line m (start base_of(m), step `stride`, length
-// `len`) into per-worker scratch, FFT, scatter back. Each line owned by one
+// Lines gathered together. Their elements sit 2^k apart, so a lone line evicts
+// the cache lines its x-neighbours share before they are read.
+constexpr int kLineBlock = 32;
+
+// Strided-line pass (step `stride`, length `len`): line m starts at base_of(m),
+// and the nx lines of an x-row start at consecutive cells. Gather a run of them
+// into per-worker scratch, FFT each, scatter back. Each line owned by one
 // worker -> bitwise identical to serial.
 template <class BaseOf>
 inline void strided_line_pass(std::vector<std::complex<double>>& a,
                               std::vector<std::vector<std::complex<double>>>& scratch,
-                              int lines, int len, int stride, BaseOf&& base_of) {
+                              int lines, int len, int stride, int nx,
+                              BaseOf&& base_of) {
     if (len < 2) {
         return;  // a unit axis is its own transform (the 2D scenes' nz = 1)
     }
-    const std::vector<std::complex<double>> w =
-        fft_twiddles(static_cast<std::size_t>(len));
+    const std::size_t ulen = static_cast<std::size_t>(len);
+    const std::size_t step = static_cast<std::size_t>(stride);
+    const std::vector<std::complex<double>> w = fft_twiddles(ulen);
     parallel_ranges(lines, [&](int worker, int begin, int end) {
-        std::vector<std::complex<double>>& line =
+        std::vector<std::complex<double>>& block =
             scratch[static_cast<std::size_t>(worker)];
-        line.resize(static_cast<std::size_t>(len));
-        for (int m = begin; m < end; ++m) {
-            const std::size_t base = static_cast<std::size_t>(base_of(m));
-            for (int p = 0; p < len; ++p) {
-                line[static_cast<std::size_t>(p)] =
-                    a[base + static_cast<std::size_t>(p) *
-                                 static_cast<std::size_t>(stride)];
+        block.resize(static_cast<std::size_t>(kLineBlock) * ulen);
+        int m = begin;
+        while (m < end) {
+            const std::size_t run = static_cast<std::size_t>(
+                std::min({kLineBlock, end - m, nx - m % nx}));
+            std::complex<double>* first = a.data() + base_of(m);
+            for (std::size_t p = 0; p < ulen; ++p) {
+                for (std::size_t q = 0; q < run; ++q) {
+                    block[q * ulen + p] = first[p * step + q];
+                }
             }
-            fft(line.data(), line.size(), w.data());
-            for (int p = 0; p < len; ++p) {
-                a[base + static_cast<std::size_t>(p) *
-                             static_cast<std::size_t>(stride)] =
-                    line[static_cast<std::size_t>(p)];
+            for (std::size_t q = 0; q < run; ++q) {
+                fft(block.data() + q * ulen, ulen, w.data());
             }
+            for (std::size_t p = 0; p < ulen; ++p) {
+                for (std::size_t q = 0; q < run; ++q) {
+                    first[p * step + q] = block[q * ulen + p];
+                }
+            }
+            m += static_cast<int>(run);
         }
     });
 }
@@ -175,14 +189,14 @@ inline void fft(Field3D& f) {
         });
     }
 
-    // Scratch line per worker, reused across the y and z passes.
+    // Scratch block per worker, reused across the y and z passes.
     std::vector<std::vector<std::complex<double>>> scratch(
         static_cast<std::size_t>(parallel_workers()));
 
-    fft_detail::strided_line_pass(a, scratch, nz * nx, ny, nx, [&](int m) {
+    fft_detail::strided_line_pass(a, scratch, nz * nx, ny, nx, nx, [&](int m) {
         return g.flat(m % nx, 0, m / nx);
     });
-    fft_detail::strided_line_pass(a, scratch, ny * nx, nz, nx * ny, [&](int m) {
+    fft_detail::strided_line_pass(a, scratch, ny * nx, nz, nx * ny, nx, [&](int m) {
         return g.flat(m % nx, m / nx, 0);
     });
 }

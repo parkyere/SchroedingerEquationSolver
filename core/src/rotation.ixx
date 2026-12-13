@@ -1,7 +1,9 @@
 module;
+#include <cassert>
 #include <complex>
 #include <cmath>
 #include <cstddef>
+#include <numbers>
 #include <stdexcept>
 #include <vector>
 export module ses.rotation;
@@ -24,8 +26,9 @@ inline constexpr const Grid1D& axis_grid(const Grid3D& g, int a) noexcept {
     return a == 0 ? g.x : (a == 1 ? g.y : g.z);
 }
 
-// Fourier-shift each freq_axis line; requires freq_axis != coord_axis (rotation plane).
+// Fourier-shift each freq_axis line by coeff * (its coord_axis coordinate).
 inline void axis_shear(Field3D& f, int freq_axis, int coord_axis, double coeff) {
+    assert(freq_axis != coord_axis);
     const Grid3D& g = f.grid();
     const int n[3] = {g.x.n, g.y.n, g.z.n};
     const int s[3] = {1, g.x.n, g.x.n * g.y.n};  // x-fastest strides
@@ -101,19 +104,14 @@ inline void axis_shear(Field3D& f, int freq_axis, int coord_axis, double coeff) 
     });
 }
 
-// In-plane axes for rotation about `axis`, right-handed: b x c = axis.
-inline constexpr void plane_axes(int axis, int& b, int& c) noexcept {
-    b = (axis + 1) % 3;
-    c = (axis + 2) % 3;
-}
-
 }  // namespace rotation_detail
 
-// Rotate about `axis` (0=x,1=y,2=z) by theta, active right-handed. |theta| < pi.
+// Active right-handed rotation by theta about `axis` (0=x, 1=y, 2=z).
 inline void rotate_axis(Field3D& f, int axis, double theta) {
-    int b = 0;
-    int c = 0;
-    rotation_detail::plane_axes(axis, b, c);
+    assert(axis >= 0 && axis < 3);
+    assert(std::abs(theta) < std::numbers::pi);
+    const int b = (axis + 1) % 3;  // b x c = axis
+    const int c = (axis + 2) % 3;
     const double t = std::tan(0.5 * theta);
     const double s = std::sin(theta);
     rotation_detail::axis_shear(f, b, c, -t);

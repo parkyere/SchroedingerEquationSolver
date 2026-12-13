@@ -17,7 +17,7 @@ struct Ubo {
 float4 main(FSIn input) : SV_Target {
     float3 n = normalize(input.v_normal);
     float3 vdir = normalize(ubo.eye.xyz - input.v_pos);
-    float facing = abs(dot(n, vdir));
+    float facing = min(abs(dot(n, vdir)), 1.0);  // fp32 |dot| can pass 1: pow(<0)
     float fres = pow(1.0 - facing, 3.0);
     float spec = pow(facing, 48.0);
     float alpha = 0.06 + 0.50 * fres;

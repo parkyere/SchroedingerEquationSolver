@@ -270,24 +270,25 @@ public:
             case Phase::Seed:
             case Phase::BlockDeflate:
             case Phase::FinalDeflate:
-                return {KrylovAction::Deflate, 0, column_};
+                return {.action = KrylovAction::Deflate, .column = column_};
             case Phase::Store:
-                return {KrylovAction::Store, 0, column_};
+                return {.action = KrylovAction::Store, .column = column_};
             case Phase::Steps: {
                 const int until_deflate =
                     plan_.deflate_every - steps_in_block_ % plan_.deflate_every;
                 const int left = plan_.block_steps - steps_in_block_;
-                return {KrylovAction::Steps,
-                        std::min({budget, until_deflate, left}), column_};
+                return {.action = KrylovAction::Steps,
+                        .count = std::min({budget, until_deflate, left}),
+                        .column = column_};
             }
             case Phase::Reduce:
             case Phase::Reduce2:
-                return {KrylovAction::Reduce, 0, column_};
+                return {.action = KrylovAction::Reduce, .column = column_};
             case Phase::Combine:
-                return {KrylovAction::Combine, 0, column_};
+                return {.action = KrylovAction::Combine, .column = column_};
             case Phase::Purify:
             case Phase::FinalPurify:
-                return {KrylovAction::Purify, 0, column_};
+                return {.action = KrylovAction::Purify, .column = column_};
             case Phase::Done:
                 break;
         }

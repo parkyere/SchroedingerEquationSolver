@@ -208,6 +208,18 @@ inline int chunk_count(int n) noexcept {
         static_cast<std::int64_t>(cs));
 }
 
+struct ChunkRange {
+    int begin;
+    int end;
+};
+// Chunk c of [0, n).
+inline ChunkRange chunk_range(int c, int n) noexcept {
+    const std::int64_t cs = chunk_size(n);
+    const std::int64_t next = static_cast<std::int64_t>(c + 1) * cs;
+    return {static_cast<int>(static_cast<std::int64_t>(c) * cs),
+            static_cast<int>(next < n ? next : n)};
+}
+
 }  // namespace ses::par_detail
 
 export namespace ses {
@@ -221,12 +233,8 @@ void parallel_for(int n, Body&& body) {
     if (n <= 0) {
         return;
     }
-    const std::int64_t cs = par_detail::chunk_size(n);
-    const std::int64_t nl = n;
     par_detail::pool().run(par_detail::chunk_count(n), [&](int c, int) {
-        const int begin = static_cast<int>(static_cast<std::int64_t>(c) * cs);
-        const std::int64_t next = static_cast<std::int64_t>(c + 1) * cs;
-        const int end = static_cast<int>(next < nl ? next : nl);
+        const auto [begin, end] = par_detail::chunk_range(c, n);
         for (int i = begin; i < end; ++i) {
             body(i);
         }
@@ -240,14 +248,10 @@ T parallel_sum(int n, T init, Body&& body) {
     if (n <= 0) {
         return init;
     }
-    const std::int64_t cs = par_detail::chunk_size(n);
-    const std::int64_t nl = n;
     const int chunks = par_detail::chunk_count(n);
     std::vector<T> partials(static_cast<std::size_t>(chunks), T{});
     par_detail::pool().run(chunks, [&](int c, int) {
-        const int begin = static_cast<int>(static_cast<std::int64_t>(c) * cs);
-        const std::int64_t next = static_cast<std::int64_t>(c + 1) * cs;
-        const int end = static_cast<int>(next < nl ? next : nl);
+        const auto [begin, end] = par_detail::chunk_range(c, n);
         T acc{};
         for (int i = begin; i < end; ++i) {
             acc += body(i);
@@ -269,12 +273,8 @@ void parallel_ranges(int n, Body&& body) {
     if (n <= 0) {
         return;
     }
-    const std::int64_t cs = par_detail::chunk_size(n);
-    const std::int64_t nl = n;
     par_detail::pool().run(par_detail::chunk_count(n), [&](int c, int worker) {
-        const int begin = static_cast<int>(static_cast<std::int64_t>(c) * cs);
-        const std::int64_t next = static_cast<std::int64_t>(c + 1) * cs;
-        const int end = static_cast<int>(next < nl ? next : nl);
+        const auto [begin, end] = par_detail::chunk_range(c, n);
         body(worker, begin, end);
     });
 }

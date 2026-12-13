@@ -78,34 +78,38 @@ ses::Field3D random_molecular_seed(const ses::Grid3D& g, std::uint64_t seed) {
                                                  2.0 * std::numbers::pi);
     std::uniform_real_distribution<double> amp(0.5, 1.0);
 
+    // The Gaussian factorizes: one table per axis and blob.
+    const auto axis_table = [s2](const ses::Grid1D& ax, double c) {
+        std::vector<double> t(static_cast<std::size_t>(ax.n));
+        for (int i = 0; i < ax.n; ++i) {
+            const double d = ax.coord(i) - c;
+            t[static_cast<std::size_t>(i)] = std::exp(-d * d / s2);
+        }
+        return t;
+    };
     struct Blob {
-        double cx, cy, cz;
+        std::vector<double> ex, ey, ez;
         std::complex<double> w;
     };
     std::vector<Blob> blobs(kBlobs);
     for (Blob& b : blobs) {
-        b.cx = kReach * bx * pos(rng);
-        b.cy = kReach * by * pos(rng);
-        b.cz = kReach * bz * pos(rng);
+        b.ex = axis_table(g.x, kReach * bx * pos(rng));
+        b.ey = axis_table(g.y, kReach * by * pos(rng));
+        b.ez = axis_table(g.z, kReach * bz * pos(rng));
         const double ph = phase(rng);
         b.w = amp(rng) * std::complex<double>{std::cos(ph), std::sin(ph)};
     }
 
     ses::Field3D f{g};
     for (int k = 0; k < g.z.n; ++k) {
-        const double z = g.z.coord(k);
         for (int j = 0; j < g.y.n; ++j) {
-            const double y = g.y.coord(j);
-            for (int i = 0; i < g.x.n; ++i) {
-                const double x = g.x.coord(i);
-                std::complex<double> acc{};
-                for (const Blob& b : blobs) {
-                    const double dx = x - b.cx;
-                    const double dy = y - b.cy;
-                    const double dz = z - b.cz;
-                    acc += b.w * std::exp(-(dx * dx + dy * dy + dz * dz) / s2);
+            for (const Blob& b : blobs) {
+                const std::complex<double> wyz =
+                    b.w * (b.ey[static_cast<std::size_t>(j)] *
+                           b.ez[static_cast<std::size_t>(k)]);
+                for (int i = 0; i < g.x.n; ++i) {
+                    f(i, j, k) += wyz * b.ex[static_cast<std::size_t>(i)];
                 }
-                f(i, j, k) = acc;
             }
         }
     }

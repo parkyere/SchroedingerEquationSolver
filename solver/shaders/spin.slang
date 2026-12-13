@@ -45,16 +45,19 @@ public float3 bloch_of(Spinor s) {
     return float3(2.0 * cr.re, 2.0 * cr.im, norm2(s.up) - norm2(s.dn));
 }
 
+// |+n>, n unit. Half-angle algebra, no trig: acos/atan2 quantize the angle near
+// a pole (pi - theta at -z) and a damped spin stalls there.
 public Spinor spinor_from_bloch(float3 n) {
     Spinor s;
-    s.up = Complex(1.0, 0.0);
-    s.dn = Complex(0.0, 0.0);
-    float th = acos(clamp(n.z, -1.0, 1.0));
-    float axn = length(float2(-n.y, n.x));
-    if (axn > 1e-12) {
-        s = spin_rotate(s, -n.y / axn, n.x / axn, 0.0, th);
-    } else if (n.z < 0.0) {
-        s = spin_rotate(s, 1.0, 0.0, 0.0, kPi);
+    float major = sqrt(0.5 * (1.0 + abs(n.z)));  // |amplitude| of the near pole
+    if (n.z >= 0.0) {
+        s.up = Complex(major, 0.0);
+        s.dn = Complex(n.x, n.y) / (2.0 * major);
+        return s;
     }
+    float axn = length(n.xy);
+    s.up = Complex(axn / (2.0 * major), 0.0);
+    s.dn = (axn > 1e-12) ? Complex(n.x, n.y) * (major / axn)
+                         : Complex(0.0, -1.0);
     return s;
 }

@@ -9,7 +9,8 @@ target_sources(ses_scenario_core
         src/field_control.ixx
         src/kepler_seed.ixx
         src/molecular_seed.ixx
-        src/state_ladder.ixx)
+        src/state_ladder.ixx
+        src/panel_model.ixx)
 target_compile_features(ses_scenario_core PUBLIC cxx_std_20)
 target_link_libraries(ses_scenario_core
     PUBLIC

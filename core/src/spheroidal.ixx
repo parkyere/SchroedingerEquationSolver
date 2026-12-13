@@ -1,15 +1,18 @@
 module;
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <complex>
 #include <cstddef>
 #include <span>
+#include <utility>
 #include <vector>
 export module ses.spheroidal;
 export import ses.grid;
 export import ses.field;
 export import ses.vec;
 import ses.parallel;
+import ses.radial;
 
 
 // Exact prolate-spheroidal separation of the H2+ electronic Schrodinger
@@ -20,6 +23,11 @@ import ses.parallel;
 // Turbiner arXiv:1401.8009):
 //   angular: d/deta[(1-eta^2)M'] + [ -A + p^2 eta^2 - m^2/(1-eta^2) ] M = 0
 //   radial : d/dxi [(xi^2-1)L'] + [  A + 2R xi - p^2 xi^2 - m^2/(xi^2-1) ] L = 0
+// Differenced for the smooth part, L = w^(m/2) f, w = xi^2-1 or 1-eta^2 (the
+// centrifugal pole costs O(h) at m = 1):
+//   (w^(m+1) g')' + w^m [ -A + p^2 eta^2 - m(m+1) ] g = 0
+//   (w^(m+1) f')' + w^m [  A + 2R xi - p^2 xi^2 + m(m+1) ] f = 0
+// Symmetrized by w^(m/2): the eigenvectors are M and L themselves.
 
 
 export namespace ses {
@@ -39,55 +47,64 @@ struct H2plusOrbital {
     std::vector<double> lambda;
 };
 
+// Node i of n, END-INCLUSIVE, over [lo, hi]: where the baked atlas samples its
+// profiles (eta over [-1, 1], xi over [1, the live grid's edge]).
+constexpr double baked_node(double lo, double hi, int i, int n) noexcept {
+    return lo + i * ((hi - lo) / (n - 1));
+}
+
+// A profile sampled on uniform xs, read linearly: the first value below the
+// range; above it 0 (high_zero: xi decays) or the last value (eta is compact).
+class UniformProfile {
+public:
+    UniformProfile(const std::vector<double>& xs, std::vector<double> ys,
+                   bool high_zero)
+        : y_(std::move(ys)) {
+        assert(xs.size() >= 2 && xs.size() == y_.size());
+        lo_ = xs.front();
+        hi_ = xs.back();
+        dx_ = xs[1] - xs[0];
+        above_ = high_zero ? 0.0 : y_.back();
+    }
+
+    double at(double x) const noexcept {
+        if (x <= lo_) {
+            return y_.front();
+        }
+        if (x >= hi_) {
+            return above_;
+        }
+        const double t = (x - lo_) / dx_;
+        const int i = std::min(static_cast<int>(t), static_cast<int>(y_.size()) - 2);
+        const double frac = t - i;
+        return y_[static_cast<std::size_t>(i)] * (1.0 - frac) +
+               y_[static_cast<std::size_t>(i + 1)] * frac;
+    }
+
+private:
+    double lo_ = 0.0;
+    double hi_ = 0.0;
+    double dx_ = 1.0;
+    double above_ = 0.0;
+    std::vector<double> y_;
+};
+
 namespace spheroidal_detail {
 
 constexpr int kNeta = 400;
 constexpr int kNxi = 1200;       // covers the wide box + high MOs
 constexpr double kXiReach = 40.0;  // radial reach (bohr)
 
-// Sturm count for symmetric tridiagonal (d=diag, b=off): eigenvalues strictly
-// below e, via LDL^T pivot signs.
-inline int sturm_below(const std::vector<double>& d,
-                       const std::vector<double>& b, double e) noexcept {
-    int count = 0;
-    double q = 1.0;
-    for (std::size_t i = 0; i < d.size(); ++i) {
-        const double off2 = i == 0 ? 0.0 : b[i - 1] * b[i - 1];
-        q = (d[i] - e) - (i == 0 ? 0.0 : off2 / q);
-        if (q == 0.0) {
-            q = -1e-300;
-        }
-        if (q < 0.0) {
-            ++count;
-        }
-    }
-    return count;
-}
-
-// k-th eigenvalue from the top (k=0 largest), by Sturm bisection.
+// k-th eigenvalue from the top (k=0 largest). Own bisection: the stop rule scales
+// with |hi|, ses::bisect_kth_eigenvalue's with |lo| (other last bits in the atlas).
 inline double eig_from_top(const std::vector<double>& d,
                            const std::vector<double>& b, int k) {
-    const int n = static_cast<int>(d.size());
-    double lo = d[0];
-    double hi = d[0];
-    for (std::size_t i = 0; i < d.size(); ++i) {
-        double radius = 0.0;
-        if (i > 0) {
-            radius += std::abs(b[i - 1]);
-        }
-        if (i + 1 < d.size()) {
-            radius += std::abs(b[i]);
-        }
-        lo = std::min(lo, d[i] - radius);
-        hi = std::max(hi, d[i] + radius);
-    }
-    // k-th from top = (n-1-k)-th from bottom; want the largest e with
-    // sturm_below <= n-1-k.
-    const int target = n - 1 - k;
+    auto [lo, hi] = gershgorin_bracket(d, b);
+    const int target = static_cast<int>(d.size()) - 1 - k;  // k from the bottom
     for (int it = 0; it < 200 && (hi - lo) > 1e-12 * (1.0 + std::abs(hi));
          ++it) {
         const double mid = 0.5 * (lo + hi);
-        if (sturm_below(d, b, mid) <= target) {
+        if (sturm_count_below(d, b, mid) <= target) {
             lo = mid;
         } else {
             hi = mid;
@@ -96,43 +113,31 @@ inline double eig_from_top(const std::vector<double>& d,
     return 0.5 * (lo + hi);
 }
 
-// Eigenvector for e by shifted inverse iteration (Thomas solves of the
-// near-singular T - e).
-inline std::vector<double> eigvec(const std::vector<double>& d,
-                                  const std::vector<double>& b, double e) {
-    const std::size_t n = d.size();
-    std::vector<double> x(n, 1.0);
+// x <- l2-normalized project((T - e)^-1 x), `iterations` times.
+template <class Project>
+inline void inverse_iterate(const std::vector<double>& d,
+                            const std::vector<double>& b, double e,
+                            int iterations, std::vector<double>& x,
+                            Project&& project) {
     const double sigma = e + 1e-8 * (1.0 + std::abs(e));
-    std::vector<double> c(n), rhs(n);
-    for (int iter = 0; iter < 3; ++iter) {
-        // Thomas solve (T - sigma) y = x.
-        double piv = d[0] - sigma;
-        if (std::abs(piv) < 1e-300) {
-            piv = 1e-300;
-        }
-        c[0] = (n > 1 ? b[0] : 0.0) / piv;
-        rhs[0] = x[0] / piv;
-        for (std::size_t i = 1; i < n; ++i) {
-            piv = (d[i] - sigma) - b[i - 1] * c[i - 1];
-            if (std::abs(piv) < 1e-300) {
-                piv = 1e-300;
-            }
-            c[i] = (i + 1 < n ? b[i] : 0.0) / piv;
-            rhs[i] = (x[i] - b[i - 1] * rhs[i - 1]) / piv;
-        }
-        x[n - 1] = rhs[n - 1];
-        for (std::size_t i = n - 1; i-- > 0;) {
-            x[i] = rhs[i] - c[i] * x[i + 1];
-        }
+    for (int iter = 0; iter < iterations; ++iter) {
+        radial_detail::shifted_thomas_solve(d, b, sigma, x);
+        project(x);
         double s = 0.0;
         for (double v : x) {
             s += v * v;
         }
-        const double inv = 1.0 / std::sqrt(s);
+        const double inv = s > 0.0 ? 1.0 / std::sqrt(s) : 0.0;
         for (double& v : x) {
             v *= inv;
         }
     }
+}
+
+inline std::vector<double> eigvec(const std::vector<double>& d,
+                                  const std::vector<double>& b, double e) {
+    std::vector<double> x(d.size(), 1.0);
+    inverse_iterate(d, b, e, 3, x, [](std::vector<double>&) {});
     return x;
 }
 
@@ -153,55 +158,19 @@ inline std::vector<double> angular_eigvec(const std::vector<double>& d,
     if (peak > 0.0 && asym_err <= 1e-6 * peak) {
         return x;
     }
-
-    const auto enforce_parity = [&]() {
-        for (std::size_t i = 0; i < n / 2; ++i) {
-            const double avg = 0.5 * (x[i] + p * x[n - 1 - i]);
-            x[i] = avg;
-            x[n - 1 - i] = p * avg;
-        }
-        if ((n & 1u) != 0u && parity_sign < 0) {
-            x[n / 2] = 0.0;
-        }
-    };
-    const double nd = static_cast<double>(n);
-    for (std::size_t i = 0; i < n; ++i) {
-        const double ramp = (2.0 * static_cast<double>(i) + 1.0 - nd) / nd;
-        x[i] = parity_sign > 0 ? 1.0 : ramp;
-    }
-    enforce_parity();
-    const double sigma = e + 1e-8 * (1.0 + std::abs(e));
-    std::vector<double> c(n), rhs(n);
-    for (int iter = 0; iter < 4; ++iter) {
-        double piv = d[0] - sigma;
-        if (std::abs(piv) < 1e-300) {
-            piv = 1e-300;
-        }
-        c[0] = (n > 1 ? b[0] : 0.0) / piv;
-        rhs[0] = x[0] / piv;
-        for (std::size_t i = 1; i < n; ++i) {
-            piv = (d[i] - sigma) - b[i - 1] * c[i - 1];
-            if (std::abs(piv) < 1e-300) {
-                piv = 1e-300;
-            }
-            c[i] = (i + 1 < n ? b[i] : 0.0) / piv;
-            rhs[i] = (x[i] - b[i - 1] * rhs[i - 1]) / piv;
-        }
-        x[n - 1] = rhs[n - 1];
-        for (std::size_t i = n - 1; i-- > 0;) {
-            x[i] = rhs[i] - c[i] * x[i + 1];
-        }
-        enforce_parity();
-        double s = 0.0;
-        for (double v : x) {
-            s += v * v;
-        }
-        const double inv = s > 0.0 ? 1.0 / std::sqrt(s) : 0.0;
-        for (double& v : x) {
-            v *= inv;
-        }
-    }
+    x = radial_detail::parity_seed(n, p);
+    inverse_iterate(d, b, e, 4, x, [p](std::vector<double>& u) {
+        radial_detail::enforce_parity(u, p);
+    });
     return x;
+}
+
+constexpr double int_pow(double x, int n) noexcept {
+    double r = 1.0;
+    for (int i = 0; i < n; ++i) {
+        r *= x;
+    }
+    return r;
 }
 
 // Angular operator (diag/off) for trial p^2; eigenvalue = A.
@@ -215,15 +184,18 @@ inline void angular_operator(double p2, int m, std::vector<double>& eta,
         eta[i] = -1.0 + (i + 0.5) * deta;
     }
     const double inv2 = 1.0 / (deta * deta);
+    const auto weight = [&](int i) {
+        return int_pow(1.0 - eta[i] * eta[i], m);
+    };
     for (int i = 0; i < kNeta; ++i) {
         const double etl = -1.0 + i * deta;
         const double eth = -1.0 + (i + 1) * deta;
-        const double cl = (1.0 - etl * etl) * inv2;
-        const double ch = (1.0 - eth * eth) * inv2;
+        const double cl = int_pow(1.0 - etl * etl, m + 1) * inv2;
+        const double ch = int_pow(1.0 - eth * eth, m + 1) * inv2;
         const double e2 = eta[i] * eta[i];
-        d[i] = -(cl + ch) + p2 * e2 - m * m / (1.0 - e2);
+        d[i] = -(cl + ch) / weight(i) + p2 * e2 - m * (m + 1);
         if (i + 1 < kNeta) {
-            b[i] = ch;
+            b[i] = ch / std::sqrt(weight(i) * weight(i + 1));
         }
     }
 }
@@ -248,15 +220,17 @@ inline double radial_p2(double A, int m, double R, int n_xi, double xi_max,
         xi[i] = 1.0 + (i + 0.5) * dxi;
         s[i] = xi[i];  // sqrt(weight xi^2)
     }
+    const auto weight = [&](int i) { return int_pow(xi[i] * xi[i] - 1.0, m); };
     for (int i = 0; i < kNxi; ++i) {
         const double xl = 1.0 + i * dxi;
         const double xh = 1.0 + (i + 1) * dxi;
-        const double cl = (xl * xl - 1.0) * inv2;
-        const double ch = (xh * xh - 1.0) * inv2;  // top face = Dirichlet
+        const double cl = int_pow(xl * xl - 1.0, m + 1) * inv2;
+        // top face = Dirichlet
+        const double ch = int_pow(xh * xh - 1.0, m + 1) * inv2;
         const double x = xi[i];
-        ld[i] = -(cl + ch) + A + 2.0 * R * x - m * m / (x * x - 1.0);
+        ld[i] = -(cl + ch) / weight(i) + A + 2.0 * R * x + m * (m + 1);
         if (i + 1 < kNxi) {
-            lb[i] = ch;
+            lb[i] = ch / std::sqrt(weight(i) * weight(i + 1));
         }
     }
     // Symmetrize M = S^-1 L S^-1; eigenvalues = p^2.
@@ -282,16 +256,9 @@ inline double radial_p2(double A, int m, double R, int n_xi, double xi_max,
 // ys / w(xs)^(m/2) with w = xi^2 - 1 (radial) or 1 - eta^2: the part of an
 // m > 0 profile that stays smooth at its axis end, where the profile itself
 // goes like w^(m/2) (a square root for m = 1). A node ON the end (w = 0: the
-// baked tables are end-inclusive) is rebuilt from its neighbours -- whatever
-// the table holds there is not used:
-//  - the cubic through four of them on the xi table (its nodes are 0.17
-//    apart and the smooth part of 1pi_u falls by a fifth over the first
-//    interval: a line read 6 % low at xi = 1) and on the eta table of even m;
-//  - the nearest one on the eta table of ODD m. There the neighbours carry
-//    the boundary layer of the finite-difference solve the table was baked
-//    from (M / sqrt(1 - eta^2) of 1pi_u runs 8.6 % high at the first node,
-//    4.4 % at the second), and an extrapolating stencil amplifies it: the
-//    cubic read 17.5 % high at the end, the nearest node its own 8.5 %.
+// baked tables are end-inclusive) is rebuilt by the cubic through its four
+// neighbours -- whatever the table holds there is not used (xi nodes are 0.17
+// apart: a line read 1pi_u 6 % low at xi = 1).
 inline std::vector<double> smooth_part(const std::vector<double>& xs,
                                        const std::vector<double>& ys, int m,
                                        bool radial) {
@@ -308,18 +275,84 @@ inline std::vector<double> smooth_part(const std::vector<double>& xs,
         }
     }
     if (n >= 5) {
-        const bool hold = !radial && m % 2 == 1;
         if (!(weight(xs[0]) > kOnTheEnd)) {
-            s[0] = hold ? s[1]
-                        : 4.0 * s[1] - 6.0 * s[2] + 4.0 * s[3] - s[4];
+            s[0] = 4.0 * s[1] - 6.0 * s[2] + 4.0 * s[3] - s[4];
         }
         if (!(weight(xs[n - 1]) > kOnTheEnd)) {
-            s[n - 1] = hold ? s[n - 2]
-                            : 4.0 * s[n - 2] - 6.0 * s[n - 3] +
-                                  4.0 * s[n - 4] - s[n - 5];
+            s[n - 1] = 4.0 * s[n - 2] - 6.0 * s[n - 3] + 4.0 * s[n - 4] -
+                       s[n - 5];
         }
     }
     return s;
+}
+
+// One orbital's lookup tables. m > 0: the orbital is rho^m e^{i m phi} times a
+// smooth function, (xi^2 - 1)(1 - eta^2) = (2 rho / R)^2, and the profiles
+// themselves cannot be interpolated across their axis ends (a square root for
+// m = 1): the tables carry the smooth parts and the factor comes back per cell
+// as Re / Im of ((2/R)(u + i v))^m -- exactly zero ON the axis, no atan2.
+struct CellTables {
+    double R;
+    int m;
+    bool sine;  // partner 1 (m = 0 ignores it)
+    UniformProfile lambda;
+    UniformProfile M;
+
+    CellTables(const H2plusOrbital& o, int partner)
+        : R(o.R),
+          m(o.m),
+          sine(o.m > 0 && partner != 0),
+          lambda(o.xi, m > 0 ? smooth_part(o.xi, o.lambda, m, true) : o.lambda, true),
+          M(o.eta, m > 0 ? smooth_part(o.eta, o.M, m, false) : o.M, false) {}
+
+    // axial[q] = ((2/R)(u + i v))^q
+    double at(double xi, double eta,
+              std::span<const std::complex<double>> axial) const noexcept {
+        const std::complex<double>& a = axial[static_cast<std::size_t>(m)];
+        return lambda.at(xi) * M.at(eta) * (sine ? a.imag() : a.real());
+    }
+};
+
+// visit(i, j, k, values): every orbital's unnormalized real value in the cell.
+// All share one R; z-slabs run on the pool.
+template <class Visit>
+inline void scan_cells(const Grid3D& g, std::span<const CellTables> tables,
+                       Vec3d n, Vec3d e1, Visit&& visit) {
+    const double R = tables.front().R;
+    const double half = 0.5 * R;
+    const Vec3d e2 = cross(n, e1);
+    const Vec3d na = (-half) * n;  // nucleus A
+    const Vec3d nb = half * n;     // nucleus B
+    const double two_over_r = 2.0 / R;
+    int max_m = 0;
+    for (const CellTables& t : tables) {
+        max_m = std::max(max_m, t.m);
+    }
+    parallel_for(g.z.n, [&](int k) {
+        std::vector<double> values(tables.size());
+        std::vector<std::complex<double>> axial(static_cast<std::size_t>(max_m) + 1,
+                                                {1.0, 0.0});
+        for (int j = 0; j < g.y.n; ++j) {
+            for (int i = 0; i < g.x.n; ++i) {
+                const Vec3d r{g.x.coord(i), g.y.coord(j), g.z.coord(k)};
+                const double rA = length(r - na);
+                const double rB = length(r - nb);
+                const double xi = std::max(1.0, (rA + rB) / R);
+                const double eta = std::clamp((rA - rB) / R, -1.0, 1.0);
+                const double u = two_over_r * dot(r, e1);
+                const double v = two_over_r * dot(r, e2);
+                for (std::size_t q = 1; q < axial.size(); ++q) {
+                    const double re = axial[q - 1].real();
+                    const double im = axial[q - 1].imag();
+                    axial[q] = {re * u - im * v, re * v + im * u};
+                }
+                for (std::size_t t = 0; t < tables.size(); ++t) {
+                    values[t] = tables[t].at(xi, eta, axial);
+                }
+                visit(i, j, k, std::span<const double>{values});
+            }
+        }
+    });
 }
 
 }  // namespace spheroidal_detail
@@ -339,29 +372,30 @@ inline H2plusOrbital h2plus_orbital(double R, int m, int n_eta, int n_xi) {
     };
 
     // Bracket: g'(p^2) = <xi^-2> <eta^2> - 1 in (-1, 0), so g is strictly
-    // decreasing everywhere. Binary-search the 0.05*k grid to land on the
-    // exact same 0.05 sub-interval [lo, hi] as a linear 0.05 scan in O(log N)
-    // Sturm solves instead of O(N).
-    double lo = 1e-4;
+    // decreasing: binary search of the grid p2_at(k), O(log N) Sturm solves.
+    constexpr double kP2Step = 0.05;
+    constexpr double kP2Floor = 1e-4;
+    const auto p2_at = [](int k) { return k == 0 ? kP2Floor : kP2Step * k; };
+    double lo = kP2Floor;
     double glo = g(lo);
     double hi = lo;
     const double p2_ceiling = R * R + 8.0;  // bound branch crosses below this
-    const int n_grid = static_cast<int>(std::floor(p2_ceiling / 0.05));
+    const int n_grid = static_cast<int>(std::floor(p2_ceiling / kP2Step));
     bool bracketed = false;
     if (n_grid >= 1) {
         if (glo == 0.0) {
-            hi = 0.05;
+            hi = p2_at(1);
             bracketed = true;
         } else {
             const double g_sign = glo > 0.0 ? 1.0 : -1.0;
-            const double g_top = g(0.05 * static_cast<double>(n_grid));
+            const double g_top = g(p2_at(n_grid));
             if (g_sign * g_top <= 0.0) {
-                int k_lo = 0;  // k = 0 -> p2 = 1e-4, g = glo
+                int k_lo = 0;
                 int k_hi = n_grid;
                 double g_klo = glo;
                 while (k_hi - k_lo > 1) {
                     const int k_mid = k_lo + (k_hi - k_lo) / 2;
-                    const double gm = g(0.05 * static_cast<double>(k_mid));
+                    const double gm = g(p2_at(k_mid));
                     if (g_sign * gm <= 0.0) {
                         k_hi = k_mid;
                     } else {
@@ -369,9 +403,9 @@ inline H2plusOrbital h2plus_orbital(double R, int m, int n_eta, int n_xi) {
                         g_klo = gm;
                     }
                 }
-                lo = (k_lo == 0) ? 1e-4 : 0.05 * static_cast<double>(k_lo);
+                lo = p2_at(k_lo);
                 glo = g_klo;
-                hi = 0.05 * static_cast<double>(k_hi);
+                hi = p2_at(k_hi);
                 bracketed = true;
             }
         }
@@ -408,17 +442,18 @@ inline H2plusOrbital h2plus_orbital(double R, int m, int n_eta, int n_xi) {
     o.M = angular_eigvec(ad, ab, A, (n_eta % 2 == 0) ? +1 : -1);
     radial_p2(A, m, R, n_xi, xi_max, &o.xi, &o.lambda);
 
-    // Sign: make the peak positive for reproducible display.
+    // Sign: the first peak is positive (odd M peaks equally at +-eta, so the
+    // tie needs a margin above round-off).
     auto fix_sign = [](std::vector<double>& f) {
+        constexpr double kTie = 1e-6;
         double mx = 0.0;
-        double val = 0.0;
         for (double v : f) {
-            if (std::abs(v) > mx) {
-                mx = std::abs(v);
-                val = v;
-            }
+            mx = std::max(mx, std::abs(v));
         }
-        if (val < 0.0) {
+        const auto peak = std::find_if(f.begin(), f.end(), [&](double v) {
+            return std::abs(v) >= (1.0 - kTie) * mx;
+        });
+        if (peak != f.end() && *peak < 0.0) {
             for (double& v : f) {
                 v = -v;
             }
@@ -469,85 +504,13 @@ inline std::vector<H2plusOrbital> h2plus_atlas(double R, int max_states) {
 inline Field3D synthesize_h2plus(const Grid3D& g, const H2plusOrbital& o,
                                  int partner, Vec3d n, Vec3d e1) {
     Field3D f{g};
-    const double R = o.R;
-    const double half = 0.5 * R;
-    const Vec3d e2 = cross(n, e1);
-    const Vec3d na = (-half) * n;  // nucleus A
-    const Vec3d nb = half * n;     // nucleus B
-    // high_zero: xi (semi-infinite) decays to 0 past xi_max; eta (compact)
-    // holds its edge value.
-    auto interp = [](const std::vector<double>& xs,
-                     const std::vector<double>& ys, double x, bool high_zero) {
-        const int n = static_cast<int>(xs.size());
-        if (n == 0) {
-            return 0.0;
-        }
-        if (x <= xs.front()) {
-            return ys.front();
-        }
-        if (x >= xs.back()) {
-            return high_zero ? 0.0 : ys.back();
-        }
-        const double dx = xs[1] - xs[0];
-        const double t = (x - xs[0]) / dx;
-        const int i = std::clamp(static_cast<int>(t), 0, n - 2);
-        const double frac = t - i;
-        return ys[static_cast<std::size_t>(i)] * (1.0 - frac) +
-               ys[static_cast<std::size_t>(i + 1)] * frac;
-    };
-    // m > 0: the orbital is rho^m e^{i m phi} times a smooth function, and
-    //     (xi^2 - 1)(1 - eta^2) = (2 rho / R)^2.
-    // Lambda and M themselves cannot be interpolated across their axis ends
-    // (a square root for m = 1, and the end value is zero, not what a table
-    // of cell centres clamps to), so the tables carry their smooth parts and
-    // the factor comes back per cell as Re / Im of ((2/R)(u + i v))^m, with
-    // (u, v) the coordinates across the axis: exactly zero ON the axis for
-    // both partners, and no atan2. m = 0 reads the tables as they are.
-    std::vector<double> lam_smooth;
-    std::vector<double> m_smooth;
-    if (o.m > 0) {
-        lam_smooth = spheroidal_detail::smooth_part(o.xi, o.lambda, o.m, true);
-        m_smooth = spheroidal_detail::smooth_part(o.eta, o.M, o.m, false);
-    }
-    const std::vector<double>& lam_tab = o.m > 0 ? lam_smooth : o.lambda;
-    const std::vector<double>& m_tab = o.m > 0 ? m_smooth : o.M;
-    const double two_over_r = 2.0 / R;
-    // Each cell on its own (the scene samples up to 24 members per orbital
-    // selection at 256^3): rows run on the pool, values as in a serial scan.
-    parallel_for_each_cell(g, [&](int i, int j, int k) {
-        const Vec3d r{g.x.coord(i), g.y.coord(j), g.z.coord(k)};
-        const Vec3d da = r - na;
-        const Vec3d db = r - nb;
-        const double rA = std::sqrt(dot(da, da));
-        const double rB = std::sqrt(dot(db, db));
-        double xi = (rA + rB) / R;
-        double eta = (rA - rB) / R;
-        xi = std::max(1.0, xi);
-        eta = std::clamp(eta, -1.0, 1.0);
-        double ang = 1.0;
-        if (o.m > 0) {
-            const double u = two_over_r * dot(r, e1);
-            const double v = two_over_r * dot(r, e2);
-            double re = 1.0;
-            double im = 0.0;
-            for (int q = 0; q < o.m; ++q) {  // (re + i im) *= (u + i v)
-                const double t = re * u - im * v;
-                im = re * v + im * u;
-                re = t;
-            }
-            ang = partner == 0 ? re : im;
-        }
-        const double val = interp(o.xi, lam_tab, xi, true) *
-                           interp(o.eta, m_tab, eta, false) * ang;
-        f(i, j, k) = std::complex<double>{val, 0.0};
-    });
-    const double nrm = norm_sq(f);
-    if (nrm > 0.0) {
-        const double inv = 1.0 / std::sqrt(nrm);
-        for (auto& c : f.data()) {
-            c *= inv;
-        }
-    }
+    const spheroidal_detail::CellTables tables{o, partner};
+    spheroidal_detail::scan_cells(
+        g, {&tables, 1}, n, e1,
+        [&](int i, int j, int k, std::span<const double> value) {
+            f(i, j, k) = value[0];
+        });
+    normalize(f);
     return f;
 }
 
@@ -564,9 +527,8 @@ struct H2plusTerm {
 };
 
 // Accumulate sum_t weight_t * (|orb_t> / ||orb_t||_grid) directly into one
-// Field3D, sharing the two-center (xi, eta, u, v) coordinate transform across
-// all terms on a shared internuclear R (avoids allocating one 268 MB Field3D
-// per atlas member at 256^3).
+// Field3D when all terms share R (one 268 MB Field3D per atlas member at 256^3
+// otherwise).
 inline Field3D synthesize_h2plus_superposition(const Grid3D& g,
                                                std::span<const H2plusTerm> terms,
                                                Vec3d n, Vec3d e1) {
@@ -574,187 +536,63 @@ inline Field3D synthesize_h2plus_superposition(const Grid3D& g,
     if (terms.empty()) {
         return acc;
     }
-    const double R = terms.front().orb->R;
+    const H2plusOrbital* const first = terms.front().orb;
+    const bool shared_r =
+        first != nullptr &&
+        std::all_of(terms.begin(), terms.end(), [&](const H2plusTerm& t) {
+            return t.orb != nullptr && t.orb->R == first->R;
+        });
+    if (!shared_r) {
+        for (const H2plusTerm& s : terms) {
+            if (s.orb == nullptr) {
+                continue;
+            }
+            const Field3D o = synthesize_h2plus(g, *s.orb, s.partner, n, e1);
+            for (int c = 0; c < acc.size(); ++c) {
+                acc.data()[static_cast<std::size_t>(c)] +=
+                    s.weight * o.data()[static_cast<std::size_t>(c)];
+            }
+        }
+        normalize(acc);
+        return acc;
+    }
+
+    std::vector<spheroidal_detail::CellTables> tables;
+    tables.reserve(terms.size());
     for (const H2plusTerm& t : terms) {
-        if (t.orb == nullptr || t.orb->R != R) {
-            for (const H2plusTerm& s : terms) {
-                if (s.orb == nullptr) {
-                    continue;
-                }
-                const Field3D o =
-                    synthesize_h2plus(g, *s.orb, s.partner, n, e1);
-                for (int c = 0; c < acc.size(); ++c) {
-                    acc.data()[static_cast<std::size_t>(c)] +=
-                        s.weight * o.data()[static_cast<std::size_t>(c)];
-                }
-            }
-            normalize(acc);
-            return acc;
-        }
+        tables.emplace_back(*t.orb, t.partner);
     }
-
-    const std::size_t mcount = terms.size();
-    struct Prepared {
-        const H2plusOrbital* orb = nullptr;
-        int partner = 0;
-        int m = 0;
-        std::vector<double> lam_smooth;
-        std::vector<double> m_smooth;
-        const std::vector<double>* lam_tab = nullptr;
-        const std::vector<double>* m_tab = nullptr;
-    };
-    std::vector<Prepared> prep(mcount);
-    int max_m = 0;
-    for (std::size_t idx = 0; idx < mcount; ++idx) {
-        Prepared& p = prep[idx];
-        p.orb = terms[idx].orb;
-        p.partner = terms[idx].partner;
-        p.m = p.orb->m;
-        max_m = std::max(max_m, p.m);
-        if (p.m > 0) {
-            p.lam_smooth = spheroidal_detail::smooth_part(
-                p.orb->xi, p.orb->lambda, p.m, true);
-            p.m_smooth = spheroidal_detail::smooth_part(
-                p.orb->eta, p.orb->M, p.m, false);
-            p.lam_tab = &p.lam_smooth;
-            p.m_tab = &p.m_smooth;
-        } else {
-            p.lam_tab = &p.orb->lambda;
-            p.m_tab = &p.orb->M;
-        }
-    }
-
-    auto interp = [](const std::vector<double>& xs,
-                     const std::vector<double>& ys, double x, bool high_zero) {
-        const int sz = static_cast<int>(xs.size());
-        if (sz == 0) {
-            return 0.0;
-        }
-        if (x <= xs.front()) {
-            return ys.front();
-        }
-        if (x >= xs.back()) {
-            return high_zero ? 0.0 : ys.back();
-        }
-        const double dx = xs[1] - xs[0];
-        const double t = (x - xs[0]) / dx;
-        const int i = std::clamp(static_cast<int>(t), 0, sz - 2);
-        const double frac = t - i;
-        return ys[static_cast<std::size_t>(i)] * (1.0 - frac) +
-               ys[static_cast<std::size_t>(i + 1)] * frac;
-    };
-
-    const double half = 0.5 * R;
-    const Vec3d e2 = cross(n, e1);
-    const Vec3d na = (-half) * n;
-    const Vec3d nb = half * n;
-    const double two_over_r = 2.0 / R;
-    const int nz = g.z.n;
-    const int ny = g.y.n;
-    const int nx = g.x.n;
-
-    std::vector<double> slab_norm2(static_cast<std::size_t>(nz) * mcount, 0.0);
-    parallel_for(nz, [&](int k) {
-        double* row_n2 =
-            slab_norm2.data() + static_cast<std::size_t>(k) * mcount;
-        std::vector<double> pow_re(static_cast<std::size_t>(max_m + 1), 1.0);
-        std::vector<double> pow_im(static_cast<std::size_t>(max_m + 1), 0.0);
-        const double z = g.z.coord(k);
-        for (int j = 0; j < ny; ++j) {
-            const double y = g.y.coord(j);
-            for (int i = 0; i < nx; ++i) {
-                const Vec3d r{g.x.coord(i), y, z};
-                const Vec3d da = r - na;
-                const Vec3d db = r - nb;
-                const double rA = std::sqrt(dot(da, da));
-                const double rB = std::sqrt(dot(db, db));
-                const double xi = std::max(1.0, (rA + rB) / R);
-                const double eta = std::clamp((rA - rB) / R, -1.0, 1.0);
-                if (max_m > 0) {
-                    const double u = two_over_r * dot(r, e1);
-                    const double v = two_over_r * dot(r, e2);
-                    double re = 1.0;
-                    double im = 0.0;
-                    for (int q = 1; q <= max_m; ++q) {
-                        const double t = re * u - im * v;
-                        im = re * v + im * u;
-                        re = t;
-                        pow_re[static_cast<std::size_t>(q)] = re;
-                        pow_im[static_cast<std::size_t>(q)] = im;
-                    }
-                }
-                for (std::size_t idx = 0; idx < mcount; ++idx) {
-                    const Prepared& p = prep[idx];
-                    const double ang =
-                        p.m == 0 ? 1.0
-                                 : (p.partner == 0
-                                        ? pow_re[static_cast<std::size_t>(p.m)]
-                                        : pow_im[static_cast<std::size_t>(p.m)]);
-                    const double val =
-                        interp(p.orb->xi, *p.lam_tab, xi, true) *
-                        interp(p.orb->eta, *p.m_tab, eta, false) * ang;
-                    row_n2[idx] += val * val;
-                }
+    const std::size_t count = tables.size();
+    std::vector<double> slab_norm2(static_cast<std::size_t>(g.z.n) * count, 0.0);
+    spheroidal_detail::scan_cells(
+        g, tables, n, e1, [&](int, int, int k, std::span<const double> value) {
+            double* row = slab_norm2.data() + static_cast<std::size_t>(k) * count;
+            for (std::size_t t = 0; t < count; ++t) {
+                row[t] += value[t] * value[t];
             }
-        }
-    });
+        });
 
     const double dv = g.cell_volume();
-    std::vector<std::complex<double>> scale(mcount);
-    for (std::size_t idx = 0; idx < mcount; ++idx) {
+    std::vector<std::complex<double>> scale(count);
+    for (std::size_t t = 0; t < count; ++t) {
         double sum = 0.0;
-        for (int k = 0; k < nz; ++k) {
-            sum += slab_norm2[static_cast<std::size_t>(k) * mcount + idx];
+        for (int k = 0; k < g.z.n; ++k) {
+            sum += slab_norm2[static_cast<std::size_t>(k) * count + t];
         }
         const double nrm = sum * dv;
-        scale[idx] = nrm > 0.0 ? terms[idx].weight * (1.0 / std::sqrt(nrm))
-                               : std::complex<double>{};
+        scale[t] = nrm > 0.0 ? terms[t].weight * (1.0 / std::sqrt(nrm))
+                             : std::complex<double>{};
     }
 
-    parallel_for(nz, [&](int k) {
-        std::vector<double> pow_re(static_cast<std::size_t>(max_m + 1), 1.0);
-        std::vector<double> pow_im(static_cast<std::size_t>(max_m + 1), 0.0);
-        const double z = g.z.coord(k);
-        for (int j = 0; j < ny; ++j) {
-            const double y = g.y.coord(j);
-            for (int i = 0; i < nx; ++i) {
-                const Vec3d r{g.x.coord(i), y, z};
-                const Vec3d da = r - na;
-                const Vec3d db = r - nb;
-                const double rA = std::sqrt(dot(da, da));
-                const double rB = std::sqrt(dot(db, db));
-                const double xi = std::max(1.0, (rA + rB) / R);
-                const double eta = std::clamp((rA - rB) / R, -1.0, 1.0);
-                if (max_m > 0) {
-                    const double u = two_over_r * dot(r, e1);
-                    const double v = two_over_r * dot(r, e2);
-                    double re = 1.0;
-                    double im = 0.0;
-                    for (int q = 1; q <= max_m; ++q) {
-                        const double t = re * u - im * v;
-                        im = re * v + im * u;
-                        re = t;
-                        pow_re[static_cast<std::size_t>(q)] = re;
-                        pow_im[static_cast<std::size_t>(q)] = im;
-                    }
-                }
-                std::complex<double> sum{};
-                for (std::size_t idx = 0; idx < mcount; ++idx) {
-                    const Prepared& p = prep[idx];
-                    const double ang =
-                        p.m == 0 ? 1.0
-                                 : (p.partner == 0
-                                        ? pow_re[static_cast<std::size_t>(p.m)]
-                                        : pow_im[static_cast<std::size_t>(p.m)]);
-                    const double val =
-                        interp(p.orb->xi, *p.lam_tab, xi, true) *
-                        interp(p.orb->eta, *p.m_tab, eta, false) * ang;
-                    sum += scale[idx] * val;
-                }
-                acc(i, j, k) = sum;
+    spheroidal_detail::scan_cells(
+        g, tables, n, e1,
+        [&](int i, int j, int k, std::span<const double> value) {
+            std::complex<double> sum{};
+            for (std::size_t t = 0; t < count; ++t) {
+                sum += scale[t] * value[t];
             }
-        }
-    });
+            acc(i, j, k) = sum;
+        });
     normalize(acc);
     return acc;
 }

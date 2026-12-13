@@ -273,33 +273,30 @@ inline std::vector<double> regularized_coulomb_potential(const Grid3D& g, double
     return regularized_coulomb_potential(g, Z, std::vector<Vec3d>{c});
 }
 
-// Cap |V| so every split-operator kick e^{-iV dt/2} stays below max_phase
-// rad: a kick past pi ALIASES into a potential of the opposite sign (the
-// Rutherford +2Z/h core at dt = 0.01 read 5.06 rad = a -245 Ha trap). Only
-// for cells the physics never reaches; reachable cells must stay under the
-// budget on their own. CONTRACT: potential_test ClampTrotterPhase.
+// Cap |V| so no split-operator half-kick e^{-iV dt/2} exceeds
+// min(max_phase, pi/2) rad: consecutive half-kicks merge into e^{-iV dt}, so
+// past pi/2 V ALIASES into V -+ 2 pi/dt, the opposite sign (the Rutherford
+// +2Z/h core at dt = 0.01 read 5.06 rad = a -245 Ha trap). Only for cells the
+// physics never reaches; reachable cells must stay under the budget on their
+// own. CONTRACT: potential_test ClampTrotterPhase.
 inline std::vector<double> clamp_trotter_phase(std::vector<double> v, double dt,
                                                double max_phase) {
     const double adt = std::abs(dt);
     if (!(adt > 0.0)) {
         return v;
     }
-    const double cap = 2.0 * std::abs(max_phase) / adt;
+    const double half_kick = std::min(std::abs(max_phase), 0.5 * std::numbers::pi);
+    const double cap = 2.0 * half_kick / adt;
     for (double& x : v) {
         x = std::clamp(x, -cap, cap);
     }
     return v;
 }
 
-// Nearest grid point per axis, clamped to valid coords (xmax is off the
-// periodic grid). Static molecular centers snap here so their on-point
-// energies are reproducible grid to grid.
+// Nearest grid point per axis (nearest_index: clamped). Test fixtures only.
 inline Vec3d snap_to_grid(const Grid3D& g, Vec3d p) {
-    auto axis = [](const Grid1D& ax, double x) {
-        const double h = ax.spacing();
-        double i = std::round((x - ax.xmin) / h);
-        i = std::min(std::max(i, 0.0), static_cast<double>(ax.n - 1));
-        return ax.xmin + i * h;
+    const auto axis = [](const Grid1D& ax, double x) {
+        return ax.coord(nearest_index(ax, x));
     };
     return {axis(g.x, p.x), axis(g.y, p.y), axis(g.z, p.z)};
 }
@@ -314,9 +311,7 @@ inline std::vector<double> absorbing_mask(const Grid1D& g, double width) {
     }
     for (int i = 0; i < g.n; ++i) {
         const double x = g.coord(i);
-        const double d_lo = x - g.xmin;
-        const double d_hi = g.xmax - x;
-        const double d = d_lo < d_hi ? d_lo : d_hi;
+        const double d = std::min(x - g.xmin, g.xmax - x);
         if (d >= width) {
             m[static_cast<std::size_t>(i)] = 1.0;
             continue;
@@ -328,25 +323,42 @@ inline std::vector<double> absorbing_mask(const Grid1D& g, double width) {
     return m;
 }
 
-// Quadratic CAP frame on the x/y box edges (replicated across all z slices):
-// w = w0 (1 - d/width)^2 inside the ramp, mask = exp(-w dt) per step.
-// Quadratic, not cos^2: cos^2 is too stiff for slow packets (~30% reflection
-// at k0 = 1).
+// Quadratic CAP rate w = w0 (1 - d/width)^2 (Ha) at distance d from the nearer
+// wall; the per-step mask is exp(-w dt). Quadratic, not cos^2: cos^2 is too
+// stiff for slow packets (~30% reflection at k0 = 1).
+inline double quadratic_cap_rate(const Grid1D& ax, double x, double width, double w0) {
+    const double d = std::min(x - ax.xmin, ax.xmax - x);
+    if (d >= width) {
+        return 0.0;
+    }
+    const double t = 1.0 - d / width;
+    return w0 * t * t;
+}
+
+// CAP on both walls of the axis. Slowest packet: width >= 1.5 lambda (else it
+// reflects); fastest: exp(-4 w0 width / 3v) of its norm leaks through the
+// periodic seam. CONTRACT: potential_test BoxCapMask.
+inline std::vector<double> box_cap_mask(const Grid1D& g, double width, double w0,
+                                        double dt) {
+    std::vector<double> m(static_cast<std::size_t>(g.n), 1.0);
+    if (g.n == 1) {
+        return m;  // collapsed axis: no walls
+    }
+    for (int i = 0; i < g.n; ++i) {
+        m[static_cast<std::size_t>(i)] =
+            std::exp(-quadratic_cap_rate(g, g.coord(i), width, w0) * dt);
+    }
+    return m;
+}
+
+// Quadratic CAP frame on the x/y box edges (replicated across all z slices).
 inline std::vector<double> quadratic_cap_mask(const Grid3D& g, double width,
                                               double w0, double dt) {
-    auto ramp_w = [&](const Grid1D& ax, double x) {
-        const double d = std::min(x - ax.xmin, ax.xmax - x);
-        if (d >= width) {
-            return 0.0;
-        }
-        const double t = 1.0 - d / width;
-        return w0 * t * t;
-    };
     std::vector<double> m(static_cast<std::size_t>(g.size()));
     for (int j = 0; j < g.y.n; ++j) {
-        const double wy = ramp_w(g.y, g.y.coord(j));
+        const double wy = quadratic_cap_rate(g.y, g.y.coord(j), width, w0);
         for (int i = 0; i < g.x.n; ++i) {
-            const double wx = ramp_w(g.x, g.x.coord(i));
+            const double wx = quadratic_cap_rate(g.x, g.x.coord(i), width, w0);
             const double val = std::exp(-(wx + wy) * dt);
             for (int k = 0; k < g.z.n; ++k) {
                 m[static_cast<std::size_t>(g.flat(i, j, k))] = val;
@@ -356,11 +368,11 @@ inline std::vector<double> quadratic_cap_mask(const Grid3D& g, double width,
     return m;
 }
 
-// Separable: product of per-axis 1D ramps -- 3n sin calls, not 3n^3.
-inline std::vector<double> absorbing_mask(const Grid3D& g, double width) {
-    const std::vector<double> mx = absorbing_mask(g.x, width);
-    const std::vector<double> my = absorbing_mask(g.y, width);
-    const std::vector<double> mz = absorbing_mask(g.z, width);
+namespace potential_detail {
+
+inline std::vector<double> separable_mask(const Grid3D& g, const std::vector<double>& mx,
+                                          const std::vector<double>& my,
+                                          const std::vector<double>& mz) {
     std::vector<double> m(static_cast<std::size_t>(g.size()));
     parallel_for_each_cell(g, [&](int i, int j, int k, int flat) {
         m[static_cast<std::size_t>(flat)] = mx[static_cast<std::size_t>(i)] *
@@ -368,6 +380,23 @@ inline std::vector<double> absorbing_mask(const Grid3D& g, double width) {
                                             mz[static_cast<std::size_t>(k)];
     });
     return m;
+}
+
+}  // namespace potential_detail
+
+// Separable: product of per-axis 1D ramps -- 3n sin calls, not 3n^3.
+inline std::vector<double> absorbing_mask(const Grid3D& g, double width) {
+    return potential_detail::separable_mask(g, absorbing_mask(g.x, width),
+                                            absorbing_mask(g.y, width),
+                                            absorbing_mask(g.z, width));
+}
+
+// CAP on all six faces (quadratic_cap_mask covers x/y only).
+inline std::vector<double> box_cap_mask(const Grid3D& g, double width, double w0,
+                                        double dt) {
+    return potential_detail::separable_mask(g, box_cap_mask(g.x, width, w0, dt),
+                                            box_cap_mask(g.y, width, w0, dt),
+                                            box_cap_mask(g.z, width, w0, dt));
 }
 
 }  // namespace ses

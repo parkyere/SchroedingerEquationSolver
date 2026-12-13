@@ -38,6 +38,17 @@ export import ses.spinexact;
 
 export namespace ses_vk {
 
+// Last term fp32 can still see: the CPU oracle's tail pad reaches double
+// round-off, and every extra term costs one matvec.
+inline int chebyshev_fp32_order(const std::vector<double>& bessel) {
+    constexpr double kCut = 0x1p-30;  // of |psi|; fp32 round-off is 2^-24
+    int k = static_cast<int>(bessel.size()) - 1;
+    while (k > 2 && 2.0 * std::abs(bessel[static_cast<std::size_t>(k)]) < kCut) {
+        --k;
+    }
+    return k;
+}
+
 class SpinEngine {
 public:
     SpinEngine() = default;
@@ -335,7 +346,9 @@ public:
 
     bool ready() const { return ready_; }
     // A failed submit or copy latches this on the shared context; every later
-    // call here is then a silent no-op, so the caller must leave the GPU path.
+    // call here is then a no-op, so the caller must leave the GPU path. A
+    // refused one-shot begin latches nothing: only the call's false says that
+    // the batch never ran and bloch() is still the previous one.
     bool device_lost() const { return ctx_ != nullptr && ctx_->device_lost; }
     std::size_t dim() const { return dim_; }
 
@@ -374,9 +387,9 @@ public:
         }
     }
 
-    void upload(const std::vector<std::complex<double>>& c) {
+    bool upload(const std::vector<std::complex<double>>& c) {
         if (c.size() != static_cast<std::size_t>(dim_)) {
-            return;  // a short vector would be read out of bounds below
+            return false;  // a short vector would be read out of bounds below
         }
         float* dst = static_cast<float*>(staging_.mapped);
         for (std::size_t m = 0; m < dim_; ++m) {
@@ -386,20 +399,20 @@ public:
         vmaFlushAllocation(ctx_->allocator, staging_.alloc, 0, VK_WHOLE_SIZE);
         if (!copy_sync(*ctx_, staging_.buf, state_.buf,
                        dim_ * 2 * sizeof(float), CopyDir::to_device)) {
-            return;
+            return false;
         }
-        reduce_bloch();  // bloch() reflects the uploaded state
+        return reduce_bloch();  // bloch() reflects the uploaded state
     }
 
     // n Strang steps then a per-site Bloch reduction, all in one submit; only
     // 48 floats read back (state stays GPU-resident).
-    void step(int n) {
+    bool step(int n) {
         if (n <= 0) {
-            return;
+            return true;
         }
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
-            return;
+            return false;
         }
         VkCommandBuffer cb = shot.cb();
         bool first = true;
@@ -433,18 +446,21 @@ public:
         }
         barrier_compute_to_compute(cb);  // last gate -> reduce reads state_
         record_reduce_and_copy(cb);
-        shot.submit_and_wait(*ctx_);
+        if (!shot.submit_and_wait(*ctx_)) {
+            return false;
+        }
         vmaInvalidateAllocation(ctx_->allocator, bloch_host_.alloc, 0,
                                 VK_WHOLE_SIZE);
+        return true;
     }
 
     // Exact propagator exp(-iH*dt) via Chebyshev: T_0=state, T_1=(H/R)state,
     // T_k=2(H/R)T_{k-1}-T_{k-2}, result=sum_k c_k T_k with c_k=(2-d0)(-i)^k
     // J_k(R*dt). Spectrally accurate; one submit + a Bloch reduce. Replaces the
     // Trotter step() for exact-mode runtime.
-    void chebyshev_step(double dt) {
+    bool chebyshev_step(double dt) {
         if (dt == 0.0) {
-            return;
+            return true;
         }
         // The CPU oracle's own bound and tail pad (re-typed copies drift).
         const double R =
@@ -453,15 +469,17 @@ public:
         const bool neg = dt < 0.0;
         const int k_want =
             static_cast<int>(std::ceil(alpha)) + ses::kChebTailPad;
-        const int K = std::clamp(k_want, 2, kMaxCheb - 1);
-        if (K < k_want && !cheb_warned_) {
+        const int k_have = std::clamp(k_want, 2, kMaxCheb - 1);
+        if (k_have < k_want && !cheb_warned_) {
             cheb_warned_ = true;
             std::fprintf(stderr,
                          "spin: chebyshev order truncated %d -> %d; series may "
                          "not converge, reduce dt or raise kMaxCheb\n",
-                         k_want, K);
+                         k_want, k_have);
         }
-        const std::vector<double> bessel = ses::chebyshev_bessel_j(K, alpha);
+        const std::vector<double> bessel =
+            ses::chebyshev_bessel_j(k_have, alpha);
+        const int K = chebyshev_fp32_order(bessel);
         auto pow_phase = [neg](int k) -> std::complex<double> {
             switch (k & 3) {
                 case 0: return {1.0, 0.0};
@@ -501,7 +519,7 @@ public:
 
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
-            return;
+            return false;
         }
         VkCommandBuffer cb = shot.cb();
         const std::uint32_t groups = group_count(dim_);
@@ -532,18 +550,24 @@ public:
         vkCmdCopyBuffer(cb, result_.buf, state_.buf, 1, &full);
         barrier_transfer_to_compute(cb);
         record_reduce_and_copy(cb);
-        shot.submit_and_wait(*ctx_);
+        if (!shot.submit_and_wait(*ctx_)) {
+            return false;
+        }
         vmaInvalidateAllocation(ctx_->allocator, bloch_host_.alloc, 0,
                                 VK_WHOLE_SIZE);
+        return true;
     }
 
     // Full 2^16 state -> host staging; vkcheck readback only (measure_exact
     // samples and collapses on the device, no download).
-    void download_state() {
-        copy_sync(*ctx_, state_.buf, staging_.buf, dim_ * 2 * sizeof(float),
-                  CopyDir::to_host);
+    bool download_state() {
+        if (!copy_sync(*ctx_, state_.buf, staging_.buf,
+                       dim_ * 2 * sizeof(float), CopyDir::to_host)) {
+            return false;
+        }
         vmaInvalidateAllocation(ctx_->allocator, staging_.alloc, 0,
                                 VK_WHOLE_SIZE);
+        return true;
     }
 
     // The full fp32 state (interleaved re/im), valid after download_state()/upload.
@@ -692,17 +716,20 @@ private:
         vkCmdCopyBuffer(cb, bloch_dev_.buf, bloch_host_.buf, 1, &r);
         barrier_transfer_to_host(cb);
     }
-    void reduce_bloch() {
+    bool reduce_bloch() {
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
-            return;
+            return false;
         }
         VkCommandBuffer cb = shot.cb();
         barrier_compute_to_compute(cb);  // prior submit's writes -> reduce read
         record_reduce_and_copy(cb);
-        shot.submit_and_wait(*ctx_);
+        if (!shot.submit_and_wait(*ctx_)) {
+            return false;
+        }
         vmaInvalidateAllocation(ctx_->allocator, bloch_host_.alloc, 0,
                                 VK_WHOLE_SIZE);
+        return true;
     }
     // Uniform single-qubit rotation on every site (repurposes the site UBOs;
     // measure_exact restores them via write_field_gates).
@@ -942,7 +969,9 @@ public:
 
     bool ready() const { return ready_; }
     // A failed submit or copy latches this on the shared context; every later
-    // call here is then a silent no-op, so the caller must leave the GPU path.
+    // call here is then a no-op, so the caller must leave the GPU path. A
+    // refused one-shot begin latches nothing: only the call's false says that
+    // the batch never ran and bloch() is still the previous one.
     bool device_lost() const { return ctx_ != nullptr && ctx_->device_lost; }
 
     void set_params(double bx, double by, double bz, double j, double alpha,
@@ -963,11 +992,11 @@ public:
         write_ubo(*ctx_, ubo1_, &p, sizeof(p));
     }
 
-    void upload(const std::vector<std::complex<double>>& up,
+    bool upload(const std::vector<std::complex<double>>& up,
                 const std::vector<std::complex<double>>& dn) {
         if (static_cast<int>(up.size()) < kSites ||
             static_cast<int>(dn.size()) < kSites) {
-            return;
+            return false;
         }
         float* d = static_cast<float*>(sp_staging_.mapped);
         for (int i = 0; i < kSites; ++i) {
@@ -981,29 +1010,32 @@ public:
                            VK_WHOLE_SIZE);
         if (!copy_sync(*ctx_, sp_staging_.buf, spinors_.buf,
                        kSites * 4 * sizeof(float), CopyDir::to_device)) {
-            return;
+            return false;
         }
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
-            return;
+            return false;
         }
         VkCommandBuffer cb = shot.cb();
         snap_k_.bind(cb, snap_set_);
         vkCmdDispatch(cb, site_groups(), 1, 1);
         copy_bloch_to_host(cb);
-        shot.submit_and_wait(*ctx_);
+        if (!shot.submit_and_wait(*ctx_)) {
+            return false;
+        }
         vmaInvalidateAllocation(ctx_->allocator, bloch_host_.alloc, 0,
                                 VK_WHOLE_SIZE);
+        return true;
     }
 
     // n steps; each = snapshot + parity sweeps 0,1,0. Reads back 48 Bloch floats.
-    void step(int n) {
+    bool step(int n) {
         if (n <= 0) {
-            return;
+            return true;
         }
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
-            return;
+            return false;
         }
         VkCommandBuffer cb = shot.cb();
         const std::uint32_t groups = site_groups();
@@ -1024,9 +1056,12 @@ public:
             vkCmdDispatch(cb, groups, 1, 1);
         }
         copy_bloch_to_host(cb);
-        shot.submit_and_wait(*ctx_);
+        if (!shot.submit_and_wait(*ctx_)) {
+            return false;
+        }
         vmaInvalidateAllocation(ctx_->allocator, bloch_host_.alloc, 0,
                                 VK_WHOLE_SIZE);
+        return true;
     }
 
     // 48 floats: [3*site+0..2] = <sigma_site>; valid after step()/upload.
@@ -1036,7 +1071,7 @@ public:
 
     // Born-measure every site along unit axis n with host uniform draws u16
     // (one per site); collapses each spinor and refreshes bloch().
-    void measure(double nx, double ny, double nz, const float* u16) {
+    bool measure(double nx, double ny, double nz, const float* u16) {
         AxisParams ap{};
         ap.nx = static_cast<float>(nx);
         ap.ny = static_cast<float>(ny);
@@ -1047,15 +1082,18 @@ public:
         vmaFlushAllocation(ctx_->allocator, u_buf_.alloc, 0, VK_WHOLE_SIZE);
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
-            return;
+            return false;
         }
         VkCommandBuffer cb = shot.cb();
         meas_k_.bind(cb, meas_set_);
         vkCmdDispatch(cb, site_groups(), 1, 1);
         copy_bloch_to_host(cb);
-        shot.submit_and_wait(*ctx_);
+        if (!shot.submit_and_wait(*ctx_)) {
+            return false;
+        }
         vmaInvalidateAllocation(ctx_->allocator, bloch_host_.alloc, 0,
                                 VK_WHOLE_SIZE);
+        return true;
     }
 
 private:

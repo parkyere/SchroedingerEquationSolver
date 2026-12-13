@@ -38,6 +38,22 @@ constexpr int kBl1dQSamples = 65;
 // band inset frame: x = xmin + kBl1dInsetX0 .. + kBl1dInsetW (see band_x).
 constexpr double kBl1dInsetX0 = 3.0;
 constexpr double kBl1dInsetW = 24.0;
+constexpr double kBl1dRingFull = 0.1;         // |<e^{i k1 x}>| of a filled ring
+
+// <x> of a packet on the ring, from z = <e^{i 2 pi x / box}>: continued to the
+// image nearest the last one, held for good once arg z stops locating it.
+struct RingMean {
+    double x = 0.0;
+    bool held = false;
+
+    void follow(std::complex<double> z, double box) {
+        held = held || std::abs(z) < kBl1dRingFull;
+        if (!held) {
+            x += std::remainder(
+                std::arg(z) * box / (2.0 * std::numbers::pi) - x, box);
+        }
+    }
+};
 
 class Bloch1DDirector final : public Line1DDirector, public BlochApi {
 public:
@@ -77,7 +93,7 @@ public:
         q -= g2 * std::floor(q / g2 + 0.5);
         return q;
     }
-    double mean_x() const override { return mean_x_; }
+    double mean_x() const override { return mean_.x; }
     double excursion() const override { return excursion_; }
 
     bool handle_key(char key) override {
@@ -118,7 +134,10 @@ protected:
             "  V0 = {:.2f} eV (E_R = {:.2f} eV)  F = {:.3f}  q = {:+.2f} kL  <x> = {:+.1f} "
             "(max |dx| {:.1f})",
             v0_ * kHaToEv, 0.5 * kBl1dKl * kBl1dKl * kHaToEv, force_,
-            quasimomentum() / kBl1dKl, mean_x_, excursion_);
+            quasimomentum() / kBl1dKl, mean_.x, excursion_);
+        if (mean_.held) {
+            s += "  <x> held: packet fills the ring";
+        }
         if (force_ > 0.0) {
             s += strf("  T_Bloch = {:.0f} au", bloch_period());
         }
@@ -162,24 +181,24 @@ private:
         sim_time_ = 0.0;
         pending_steps_ = 0;
         excursion_ = 0.0;
+        mean_ = {};
         // broad packet at a well minimum -> ground band, q~0.
         set_state(ses::gaussian_wavepacket(grid1d_, 0.0, kBl1dSigma, 0.0));
         measure();
-        x0_ = mean_x_;
+        x0_ = mean_.x;
         rebuild_q_marker();
         note_dirty();
     }
 
     void measure() {
-        double num = 0.0;
-        double den = 0.0;
+        const double box = grid1d_.xmax - grid1d_.xmin;
+        const double k1 = 2.0 * std::numbers::pi / box;
+        std::complex<double> z{};
         for (int i = 0; i < grid1d_.n; ++i) {
-            const double w = std::norm(psi_[i]);
-            num += grid1d_.coord(i) * w;
-            den += w;
+            z += std::polar(std::norm(psi_[i]), k1 * grid1d_.coord(i));
         }
-        mean_x_ = num / den;
-        excursion_ = std::max(excursion_, std::abs(mean_x_ - x0_));
+        mean_.follow(z * grid1d_.spacing(), box);
+        excursion_ = std::max(excursion_, std::abs(mean_.x - x0_));
     }
 
     // Inset x for q in [-kL, kL]; the ONE band-frame mapping.
@@ -242,7 +261,7 @@ private:
     std::vector<float> q_marker_;
     double v0_ = kBl1dV0;
     double force_ = kBl1dF;
-    double mean_x_ = 0.0;
+    RingMean mean_;
     double x0_ = 0.0;
     double excursion_ = 0.0;
     double y_scale_ = 1.0;

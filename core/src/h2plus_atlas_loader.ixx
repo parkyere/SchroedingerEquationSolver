@@ -14,10 +14,8 @@ export namespace ses {
 
 // The baked exact-atlas at R, or EMPTY when R is not one of the baked grid
 // points (never a neighbour's orbitals relabelled: their nuclei would not
-// sit in the caller's wells). Sample coordinates are END-INCLUSIVE NODES
-// over [-1, 1] (eta) and [1, xi_max] (xi, xi_max = the live grid's edge);
-// the generator (bench/gen_h2plus_atlas.cpp) interpolates the live profiles
-// at exactly these points -- the two conventions MUST stay identical.
+// sit in the caller's wells). Samples sit at baked_node(), the convention
+// bench/gen_h2plus_atlas.cpp writes.
 inline std::vector<H2plusOrbital> h2plus_atlas_baked(double R) {
     using namespace h2p_baked;
     constexpr double kRTol = 1e-9;  // scene R values are exact 2h multiples
@@ -26,7 +24,7 @@ inline std::vector<H2plusOrbital> h2plus_atlas_baked(double R) {
         if (std::abs(kRgrid[i] - R) < std::abs(kRgrid[best] - R)) best = i;
     }
     std::vector<H2plusOrbital> out;
-    if (std::abs(kRgrid[best] - R) > kRTol) {
+    if (!(std::abs(kRgrid[best] - R) <= kRTol)) {  // NaN refused
         return out;
     }
     for (int k = 0; k < kCount[best]; ++k) {
@@ -37,11 +35,9 @@ inline std::vector<H2plusOrbital> h2plus_atlas_baked(double R) {
         o.p = std::sqrt(std::max(0.0, -0.5 * b.energy * o.R * o.R));
         o.eta.resize(kProf); o.M.resize(kProf);
         o.xi.resize(kProf); o.lambda.resize(kProf);
-        const double deta = 2.0 / (kProf - 1);
-        const double dxi = (b.xi_max - 1.0) / (kProf - 1);
         for (int p = 0; p < kProf; ++p) {
-            o.eta[static_cast<std::size_t>(p)] = -1.0 + p * deta;
-            o.xi[static_cast<std::size_t>(p)] = 1.0 + p * dxi;
+            o.eta[static_cast<std::size_t>(p)] = baked_node(-1.0, 1.0, p, kProf);
+            o.xi[static_cast<std::size_t>(p)] = baked_node(1.0, b.xi_max, p, kProf);
             o.M[static_cast<std::size_t>(p)] = kM[best][k][p];
             o.lambda[static_cast<std::size_t>(p)] = kLam[best][k][p];
         }

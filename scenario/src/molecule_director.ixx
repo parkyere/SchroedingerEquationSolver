@@ -11,6 +11,7 @@ module;
 #include <limits>
 #include <random>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <atomic>
 #include <thread>
@@ -451,6 +452,7 @@ protected:
         cursor_.relax_stopped();
         force_cloud_view();  // ahead of the tables: they get the freed VRAM
         if (!ensure_relax_tables()) {
+            abandon_relax();
             return;
         }
         deflate_.clear();
@@ -477,6 +479,18 @@ protected:
         krylov_.emplace(plan);
         basis_.assign(static_cast<std::size_t>(plan.basis), -1);
         stepping_ = BaseStepping::Relaxing;
+        relax_energy_display_ = std::numeric_limits<double>::quiet_NaN();
+        title_dirty_ = true;
+    }
+
+    // The relax asked for did not start, or its state could not be kept.
+    void abandon_relax() {
+        on_relax_cancelled();
+        cursor_.relax_stopped();
+        if (!engine_.device_lost()) {
+            engine_.release_relax_tables();
+        }
+        title_dirty_ = true;
     }
 
     // One frame's share of the restarted-Lanczos relax: the sequencer says
@@ -716,10 +730,7 @@ protected:
             std::fprintf(stderr, "molecule: capture of relaxed state %d "
                                  "failed -- relax chain stopped\n",
                          k + 1);
-            cursor_.relax_stopped();
-            if (!engine_.device_lost()) {
-                engine_.release_relax_tables();
-            }
+            abandon_relax();
             return;
         }
         // <H> of the captured state: the Ritz value carries the dtau^2
@@ -876,19 +887,44 @@ protected:
 constexpr double kH2pBox = 40.0;
 constexpr int kH2pPoints = 256;
 constexpr double kH2pDt = 0.04;
-constexpr double kH2pRDefault = 2.0;  // H2+ equilibrium bond length ~ 2.0 bohr
+constexpr double kH2pRDefault = 2.0;  // snaps to 1.875, the baked atlas R
+constexpr double kH2pREquilibrium = 1.997;  // bohr, for the title only
 constexpr double kH2pRMin = 1.0;
 constexpr double kH2pRMax = 8.0;
 // Ehrenfest rigid rotor (the ion rotates IN this scene): real proton mass,
 // kicks in hbar, capped at the bound-well limit from the exact E(R).
 constexpr double kH2pProtonMassAu = 1836.15267343;  // CODATA m_p / m_e
 constexpr double kH2pMu = 0.5 * kH2pProtonMassAu;   // two protons
-// Coriolis mixing 1s sigma_g -> 2p pi_u (gap ~0.67 Ha) stays < 1% below this.
-constexpr double kH2pAdiabaticOmega = 0.05;  // au
-constexpr double kH2pScheduleMinTurn = 1e-9;  // rad per batch: below, V is static
+// E_1s(n) of the lattice varies by this with the bond direction (max - min
+// about x; 64^3, h = 0.3125, R = 1.875): a rotor with J^2/2I below it librates.
+constexpr double kH2pEggBoxHa = 2.5e-4;
+constexpr double kH2pScheduleMinTurn = 1e-9;  // rad: below, V is static
 constexpr double kH2pScanRMin = 1.0;         // E(R) scan for the cap
 constexpr double kH2pScanRStep = 0.15;
 constexpr int kH2pScanSamples = 61;          // 1.0 .. 10.0 bohr
+
+// Rotating-frame coupling -omega . L (L even under inversion): an orbital
+// mixes only with Lambda +- 1 of its OWN g/u parity (1s sigma_g -> 3d pi_g,
+// not 2p pi_u). Gap (Ha) to the nearest of them in `orbs`; NaN = none there.
+double h2p_coriolis_gap(std::span<const ses::H2plusOrbital> orbs,
+                        const ses::H2plusOrbital& o) {
+    double gap = std::numeric_limits<double>::infinity();
+    for (const ses::H2plusOrbital& q : orbs) {
+        if (q.parity == o.parity && std::abs(q.m - o.m) == 1) {
+            gap = std::min(gap, std::abs(q.energy - o.energy));
+        }
+    }
+    return std::isfinite(gap) ? gap : std::numeric_limits<double>::quiet_NaN();
+}
+
+// Below this |L| (hbar) the rotor is at rest: fp32 torque noise, no rotation.
+constexpr double kH2pRestL = 1e-3;
+
+double h2p_rotor_period(const ses::RigidRotor& r) {
+    return ses::length(r.L) < kH2pRestL
+               ? std::numeric_limits<double>::infinity()
+               : ses::rotor_period(r);
+}
 
 class H2PlusDirector final : public MoleculeDirectorBase, public RotorApi {
 public:
@@ -918,6 +954,10 @@ public:
         if (jm <= 0) {
             return false;
         }
+        settle_rotor();
+        if (!use_gpu_path()) {
+            return false;
+        }
         ses::Vec3d a{};
         switch (axis) {
             case 0: a.x = 1.0; break;
@@ -933,11 +973,19 @@ public:
     ses::Vec3d axis() const override { return rotor_.n; }
     double j() const override { return ses::length(rotor_.L); }
     double omega() const override { return ses::length(ses::rotor_omega(rotor_)); }
-    double period() const override { return ses::rotor_period(rotor_); }
+    double period() const override { return h2p_rotor_period(rotor_); }
+    // h2p_coriolis_gap of the orbital on show; NaN = no single orbital is.
+    double coriolis_gap() const {
+        const int k = shown();
+        return k >= 0 ? atlas_[static_cast<std::size_t>(k)].coriolis_gap
+                      : std::numeric_limits<double>::quiet_NaN();
+    }
     int j_max() const override { return jmax_.load(); }  // 0 = still computing
     // <H_el> in the CURRENT-axis potential, CPU truth (readback + FFT kinetic).
+    // Read back first: a refused read-back leaves the batch to settle later.
     double electronic_energy() override {
         return probe_psi([this](const ses::Field3D& psi) {
+            settle_rotor();
             return ses::mean_energy(psi, current_potential());
         });
     }
@@ -963,6 +1011,7 @@ public:
         if (!ensure_cpu_current()) {
             return;  // nothing will collapse (the base refuses a stale psi)
         }
+        settle_rotor();
         MoleculeDirectorBase::measure_now();
         // A collapsed packet is no atlas orbital: the title must stop naming
         // one, and a later fallback to the CPU must not put it back.
@@ -975,8 +1024,7 @@ public:
     double default_camera_elevation() const override { return 0.28; }
     double default_camera_distance() const override { return 95.0; }
 
-    // R is fixed (rigid BO, equilibrium ~2.0 bohr): no knob -- a slider would
-    // imply R is free.
+    // R is fixed (rigid BO): no knob -- a slider would imply R is free.
     void set_geometry(int /*variant*/) override {}
     void set_parameter(double /*p*/) override {}
 
@@ -1045,6 +1093,7 @@ protected:
         if (k < 0 || k >= static_cast<int>(atlas_.size())) {
             return;
         }
+        settle_rotor();
         showing_random_ = false;
         cur_ = k;
         set_state_field(synth_member(k));
@@ -1057,6 +1106,7 @@ protected:
         if (atlas_.empty()) {
             return;
         }
+        settle_rotor();
         std::mt19937_64 rng{rand_seed_++};
         std::normal_distribution<double> gauss(0.0, 1.0);
         std::vector<ses::H2plusTerm> terms;
@@ -1078,7 +1128,7 @@ protected:
     }
 
     double geometry_parameter(int variant) const override {
-        return variant == 1 ? 6.0 : kH2pRDefault;  // 0 = equilibrium, 1 = stretched
+        return variant == 1 ? 6.0 : kH2pRDefault;  // 1 = stretched
     }
     double clamp_parameter(double p) const override {
         return snap_r(std::clamp(p, kH2pRMin, kH2pRMax));
@@ -1116,28 +1166,67 @@ protected:
         pred_n_ = pred.n;
     }
 
+    // Only note the batch: reading its forces here would wait for it and lose
+    // the overlap with this frame's render.
     void after_step_batch() override {
         if (!use_gpu_path() || stepping_ != BaseStepping::RealTime ||
             pending_gpu_steps_ <= 0) {
             return;
         }
+        batch_ = RotorBatch{pending_gpu_steps_ * sim_.dt(),
+                            scheduled_ ? pred_n_ : v_axis_};
+    }
+    // run_frame, after its wait_async and before the next batch.
+    void service_requests() override { settle_rotor(); }
+
+    // The last batch's torque impulse, then V on the new axis. Whoever kicks
+    // the rotor or replaces psi calls this first; a replaced psi must not
+    // supply the old batch's forces.
+    void settle_rotor() {
+        if (!batch_ || !use_gpu_path()) {
+            return;
+        }
+        const RotorBatch b = *std::exchange(batch_, std::nullopt);
         const double R = snap_r(param_);
-        const double dt = pending_gpu_steps_ * sim_.dt();
-        engine_.wait_async();  // the forces read psi
-        // psi just evolved up to V(pred_n_): forces AND lever arm live on
-        // that axis. Mixing axes (lever n_0, forces at n_N) turns the bond
-        // force 2a n_N into a spurious torque 2a (R/2) sin(omega dt_batch)
-        // ~3e-3 au that bled 1.3% of J per quarter turn (--selftest-rotor).
-        const ses::Vec3d n_f = scheduled_ ? pred_n_ : rotor_.n;
-        const ses_vk::Engine::NuclearForces f = engine_.two_center_forces(R, n_f);
-        const ses::Vec3d tau =
-            f.ok ? ses::rotor_torque_from_forces(R, n_f, f.f1, f.f2)
-                 : ses::Vec3d{};
-        ses::rotor_step(rotor_, tau, dt);
+        v_axis_ = b.n_end;
+        // psi evolved up to V(n_end): forces AND lever arm live on that axis.
+        // Mixing axes (lever n_0, forces at n_N) turns the bond force 2a n_N
+        // into a spurious torque 2a (R/2) sin(omega dt_batch) ~3e-3 au that
+        // bled 1.3% of J per quarter turn (--selftest-rotor).
+        const ses_vk::Engine::NuclearForces f =
+            engine_.two_center_forces(R, b.n_end);
+        if (!f.ok) {
+            lose_rotor("nuclear force read");
+            return;
+        }
+        ses::rotor_step(rotor_,
+                        ses::rotor_torque_from_forces(R, b.n_end, f.f1, f.f2),
+                        b.dt);
         const ses::Vec3d e = e1_ - ses::dot(e1_, rotor_.n) * rotor_.n;
         e1_ = (1.0 / ses::length(e)) * e;
-        engine_.set_two_center_potential(R, rotor_.n);
+        if (ses::length(rotor_.n - v_axis_) >= kH2pScheduleMinTurn &&
+            !place_potential()) {
+            return;
+        }
         rebuild_markers();
+    }
+
+    // Device V <- the current axis; false = refused, the scene is on the CPU.
+    bool place_potential() {
+        if (!engine_.set_two_center_potential(snap_r(param_), rotor_.n)) {
+            lose_rotor("potential rebuild");
+            return false;
+        }
+        v_axis_ = rotor_.n;
+        return true;
+    }
+
+    // The nuclei cannot be followed on the device any more.
+    void lose_rotor(const char* what) {
+        std::fprintf(stderr, "h2+: %s failed -- falling back to CPU stepping\n",
+                     what);
+        ensure_cpu_current();
+        leave_gpu_path();
     }
 
     void after_leaving_gpu(bool device_alive) override {
@@ -1153,6 +1242,7 @@ protected:
         // this one (the caller restages; cur_ is -1 after a measurement, so
         // a collapsed packet is never replaced). A random superposition
         // cannot be redrawn, so its label goes.
+        batch_.reset();
         reset_rotor();
         rebuild_markers();
         const bool orbital = !showing_random_ && cur_ >= 0 &&
@@ -1168,6 +1258,7 @@ protected:
 
     void after_reset() override {
         abort_flush();
+        batch_.reset();
         reset_rotor();
         rebuild_markers();
         // Reset rebuilt only the CPU potential: the device V still holds the
@@ -1175,19 +1266,18 @@ protected:
         // for the boot axis now (the mean force reads the same buffer).
         // Then show what boot shows (on_gpu_ready -> prepare(0)): the title
         // claimed "showing <orbital>" over make()'s Gaussian seed.
-        if (use_gpu_path()) {
-            engine_.set_two_center_potential(snap_r(param_), rotor_.n);
+        cur_ = -1;  // the seed is showing, not an atlas orbital
+        if (use_gpu_path() && place_potential()) {
             prepare(0);
-        } else {
-            cur_ = -1;  // the seed is showing, not an atlas orbital
         }
     }
 
     std::string title_suffix() override {
         const double rep = nuclear_repulsion();
-        std::string s = strf("  R = {:.3f} Bohr (rigid)", snap_r(param_));
+        std::string s = strf("  R = {:.3f} Bohr (rigid; R_e = {:.3f})",
+                             snap_r(param_), kH2pREquilibrium);
         if (!atlas_.empty()) {
-            s += strf("  E_total(1sigma_g) = {:.2f} eV",
+            s += strf("  E_total({}) = {:.2f} eV", atlas_[0].label.c_str(),
                       (atlas_[0].orb.energy + rep) * kHaToEv);
         }
         if (showing_random_) {
@@ -1205,11 +1295,19 @@ protected:
         s += strf("  ({} known orbitals)  keys: 2.. orbitals / S random",
                   static_cast<int>(atlas_.size()));
         const int jm = jmax_.load();
-        s += strf("  rotor: J = {:.1f}/{}  w = {:.4f} au  T = {:.0f} au  "
-                  "adiabatic w/{:.2f} = {:.2f}  [rigid R; J conserved to "
-                  "0.2%/quarter turn]  X/Y = +1 hbar",
+        const double T = period();
+        const double gap = coriolis_gap();
+        s += strf("  rotor: J = {:.1f}/{} (1s sigma_g cap)  w = {:.4f} au  {}  "
+                  "Coriolis w/dE = {}",
                   j(), jm > 0 ? std::to_string(jm) : std::string{"..."}, omega(),
-                  period(), kH2pAdiabaticOmega, omega() / kH2pAdiabaticOmega);
+                  std::isfinite(T) ? strf("T = {:.0f} au", T)
+                                   : std::string{"at rest"},
+                  std::isfinite(gap)
+                      ? strf("{:.3f} (dE = {:.3f} Ha)", omega() / gap, gap)
+                      : std::string{"n/a"});
+        s += strf("  [rigid R; J conserved to 0.2%/quarter turn for J >= 20, "
+                  "J < {:.1f} only librates (grid egg-box)]  X/Y = +1 hbar",
+                  std::sqrt(2.0 * rotor_.inertia * kH2pEggBoxHa));
         return s;
     }
 
@@ -1229,8 +1327,8 @@ private:
         }};
     }
 
-    // Snap the half-distance to a grid point so both regularized nucleus cells
-    // sit on-grid (R in multiples of 2h).
+    // R in multiples of 2h. The band-limited Coulomb does not need it; the
+    // baked atlas does (kH2pRDefault -> 1.875, gen_h2plus_atlas kFixedR).
     static double snap_r(double r) {
         const double h = 2.0 * kH2pBox / kH2pPoints;
         const double m =
@@ -1251,6 +1349,7 @@ private:
         ses::H2plusOrbital orb;
         int partner;
         std::string label;
+        double coriolis_gap;  // Ha
     };
 
     void set_state_field(const ses::Field3D& psi) {
@@ -1306,6 +1405,7 @@ private:
         flush_left_ = ses::kH2plusAtlasFlushSteps;
         flush_ = Flush::Running;
         stepping_ = BaseStepping::Relaxing;
+        relax_energy_display_ = std::numeric_limits<double>::quiet_NaN();
     }
 
     // Clamp the final solver batch so every flush runs exactly
@@ -1322,10 +1422,14 @@ private:
             flush_deflate_.empty()
                 ? engine_.relax_step(n)
                 : engine_.relax_deflated_step(flush_deflate_, n);
-        relax_energy_display_ = stats.energy;
-        if (stats.peak > 0.0) {
-            peak_ = stats.peak;
+        if (!(stats.peak > 0.0)) {  // the batch did not run: not a landing
+            std::fprintf(stderr, "h2+: flush batch failed -- showing the "
+                                 "sampled orbital unflushed\n");
+            abort_flush(!engine_.device_lost());
+            return;
         }
+        relax_energy_display_ = stats.energy;
+        peak_ = stats.peak;
         norm_display_ = 1.0;
         flush_left_ -= n;
         if (flush_left_ <= 0) {
@@ -1393,8 +1497,12 @@ private:
         return 0.5 * R * xi_dec < 0.85 * kH2pBox;
     }
 
+    // United-atom name "3d sigma_g": n = n_xi + n_eta + m + 1, l = n_eta + m.
+    // '*' = odd n_eta, a nodal plane between the nuclei.
     static std::string mo_label(const ses::H2plusOrbital& o, int partner) {
         const char* g = o.parity > 0 ? "g" : "u";
+        static constexpr std::string_view kL = "spdfghik";
+        const std::size_t l = static_cast<std::size_t>(o.n_eta + o.m);
         // Lambda = |m| term symbol; the exposed atlas reaches m = 3 (phi).
         static constexpr std::array<const char*, 5> kLambda = {
             "sigma", "pi", "delta", "phi", "gamma"};
@@ -1402,9 +1510,9 @@ private:
             (o.m >= 0 && o.m < static_cast<int>(kLambda.size()))
                 ? kLambda[static_cast<std::size_t>(o.m)]
                 : "?";
-        // principal-ish index within the (m,parity) tower
-        std::string s = strf("{}{}_{}{}", o.n_xi + o.n_eta + o.m + 1, sym, g,
-                             o.parity < 0 && o.m == 0 ? "*" : "");
+        std::string s = strf("{}{} {}_{}{}", o.n_xi + o.n_eta + o.m + 1,
+                             l < kL.size() ? kL[l] : '?', sym, g,
+                             o.n_eta % 2 != 0 ? "*" : "");
         if (o.m > 0) {
             s += partner == 0 ? " (x)" : " (y)";
         }
@@ -1422,16 +1530,18 @@ private:
         // prolate-spheroidal orbitals, zero runtime solve. Only the default
         // R is baked; any other R yields an empty atlas (no MOs listed).
         const std::vector<ses::H2plusOrbital> orbs = ses::h2plus_atlas_baked(R);
-        constexpr int kMaxExposed = 24;  // UI list scrolls; the box admits more
+        constexpr int kMaxExposed = 25;  // UI list scrolls; the box admits more
         for (const ses::H2plusOrbital& o : orbs) {
             if (!representable(o, R)) {
                 continue;
             }
             const int partners = o.m > 0 ? 2 : 1;
-            for (int pp = 0;
-                 pp < partners && static_cast<int>(atlas_.size()) < kMaxExposed;
-                 ++pp) {
-                atlas_.push_back({o, pp, mo_label(o, pp)});
+            if (static_cast<int>(atlas_.size()) + partners > kMaxExposed) {
+                break;  // a degenerate pair is listed whole or not at all
+            }
+            const double gap = h2p_coriolis_gap(orbs, o);
+            for (int pp = 0; pp < partners; ++pp) {
+                atlas_.push_back({o, pp, mo_label(o, pp), gap});
             }
         }
     }
@@ -1466,6 +1576,12 @@ private:
     Flush flush_ = Flush::Sampled;
     ses::Vec3d pred_n_{};           // scheduled batch's end axis
     bool scheduled_ = false;
+    struct RotorBatch {
+        double dt;
+        ses::Vec3d n_end;  // the axis V had at its last kick
+    };
+    std::optional<RotorBatch> batch_;  // submitted, torque not applied yet
+    ses::Vec3d v_axis_{0.0, 0.0, 1.0};  // the axis the device V was built for
     std::atomic<int> jmax_{0};
     std::jthread jmax_thread_;  // declared last: joins before jmax_ dies
 };
@@ -1490,6 +1606,15 @@ constexpr double kBzCH = 2.06;      // C-H 1.09 A in bohr
 // bare charges, nothing to calibrate
 constexpr double kBzZC = 6.0;
 constexpr double kBzZH = 1.0;
+
+// "(a + i b)": the sign is the phase that gives <L_z> the sign of `chirality`,
+// so it flips with the pair's coupling ell.
+std::string chiral_combination(double ell, int chirality, const char* a,
+                               const char* b) {
+    const ses::ChiralCoupling coup{ell, std::abs(ell)};
+    return strf("({} {} i {})", a, coup.phase_sign_for(chirality) > 0.0 ? "+" : "-",
+                b);
+}
 
 class BenzeneDirector final : public MoleculeDirectorBase {
 public:
@@ -1556,8 +1681,10 @@ public:
         if (!gpu_ok_ || k < 0 || k >= kStates) {
             return;
         }
-        clear_chiral(true);
         MoleculeDirectorBase::prepare(k);
+        if (prepared(k) || cursor_.pending() >= 0) {
+            clear_chiral(true);  // psi was replaced; a refusal leaves it alone
+        }
     }
 
     bool prepare_chiral(int k, int chirality) override {
@@ -1576,15 +1703,18 @@ public:
             title_dirty_ = true;
             return activate_chiral(pair, sign);
         }
-        active_chiral_pair_ = -1;
-        active_chiral_sign_ = 0;
-        lz_display_ = 0.0;
         pending_chiral_pair_ = pair.first;
         pending_chiral_sign_ = sign;
         const int want = !p1 ? pair.first : pair.second;
         cursor_.request(want);
         advance_chain();
         title_dirty_ = true;
+        if (cursor_.pending() < 0) {
+            return false;  // did not start: psi and its label stand
+        }
+        active_chiral_pair_ = -1;
+        active_chiral_sign_ = 0;
+        lz_display_ = 0.0;
         return true;
     }
 
@@ -1787,6 +1917,7 @@ protected:
         pair_lz_.fill(0.0);
         pair_lz_ready_.fill(false);
         MoleculeDirectorBase::after_leaving_gpu(device_alive);
+        lz_display_ = ses::mean_lz(sim_.psi());  // the CPU copy shows now
     }
 
     void run_real_time_batch() override {
@@ -1863,12 +1994,13 @@ protected:
                 const double e_pair =
                     0.5 * (e_[static_cast<std::size_t>(pair.first)] +
                            e_[static_cast<std::size_t>(pair.second)]);
-                s += strf("  chiral {} {}: ({} {} i {}), E = {:.2f} eV, {}",
-                          pair.irrep, active_chiral_sign_ > 0 ? "+" : "-",
-                          orbital_name(pair.first),
+                s += strf("  chiral {} {}: {}, E = {:.2f} eV, {}", pair.irrep,
                           active_chiral_sign_ > 0 ? "+" : "-",
-                          orbital_name(pair.second), e_pair * kHaToEv,
-                          lz_tag);
+                          chiral_combination(
+                              pair_lz_[static_cast<std::size_t>(pair.index)],
+                              active_chiral_sign_, orbital_name(pair.first),
+                              orbital_name(pair.second)),
+                          e_pair * kHaToEv, lz_tag);
             }
         } else if (cursor_.shown >= 0) {
             const LadderTrack t = rung_track(cursor_.shown);

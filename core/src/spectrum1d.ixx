@@ -13,8 +13,10 @@ import ses.radial;
 // points give radial spacing L/(m+1) = scene spacing, interior point j ->
 // scene point j+1, scene point 0 carries the Dirichlet zero. Dirichlet-vs-
 // periodic error is exponentially small for confined states. Eigenfunctions
-// real, discretely normalized, sign convention positive near xmin. Verified
-// in tests vs the HO ladder and the closed-form Morse spectrum.
+// real, discretely normalized. Sign: leading lobe positive for a mirror-
+// symmetric v; otherwise unspecified once psi underflows at xmin (Morse: the
+// leading lobe alternates with k). Verified in tests vs the HO ladder and the
+// closed-form Morse spectrum.
 
 
 export namespace ses {

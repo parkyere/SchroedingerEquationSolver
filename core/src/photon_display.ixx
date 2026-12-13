@@ -19,16 +19,18 @@ import ses.vec;
 
 export namespace ses {
 
-inline constexpr int kPhotonFlightTicks = 120;      // ~2 s at 60 fps
+inline constexpr int kPhotonFlightTicks = 120;      // 16 ms wall ticks: ~2 s
 inline constexpr double kPhotonTravel = 160.0;      // Bohr; exits the +-80 box
-inline constexpr double kPhotonWaveScale = 9.375;   // lambda = scale/dE (Lyman-alpha -> 25)
 inline constexpr double kPhotonStreakRadius = 4.0;  // Bohr
 inline constexpr int kPhotonStreakPoints = 96;      // body + tip vertex
 
 inline constexpr double kPhotonTipLen = 8.0;  // Bohr; on-axis arrowhead reach
 inline constexpr double kPhotonTurns = 4.0;   // visible tail = 4 wavelengths
 
-inline constexpr double kPhotonRefDeltaE = 0.375;  // Lyman-alpha baseline
+inline constexpr double kPhotonRefDeltaE = 0.375;     // Ha, Lyman-alpha
+inline constexpr double kPhotonRefWavelength = 25.0;  // Bohr, as displayed
+inline constexpr double kPhotonWaveScale =
+    kPhotonRefWavelength * kPhotonRefDeltaE;  // lambda = scale / dE
 
 // Display wavelength: relative energies honest (true lambda >> box).
 inline double photon_display_wavelength(double delta_e) noexcept {
@@ -41,8 +43,8 @@ inline double photon_travel(double delta_e) noexcept {
     return kPhotonTravel + kPhotonTurns * photon_display_wavelength(delta_e);
 }
 
-// Flight lifetime in frames: Lyman-alpha (2p->1s) = kPhotonFlightTicks (2 s),
-// every other photon flies at the SAME display speed (frames scale with
+// Flight lifetime in 16 ms ticks: Lyman-alpha (2p->1s) = kPhotonFlightTicks (2 s),
+// every other photon flies at the SAME display speed (ticks scale with
 // travel).
 // A vanishing delta_e unrolls an unbounded tail (lambda ~ 1/dE): the count
 // saturates at kPhotonMaxFlightFrames instead of overflowing its int.
@@ -101,13 +103,14 @@ struct PhotonFlightPool {
         slots[static_cast<std::size_t>(pick)] =
             Flight{rec, delta_e, 0, total_frames < 1 ? 1 : total_frames};
     }
-    // Ages every active flight; expires past its own total.
-    void advance() {
+    // Ages every active flight by the 16 ms wall ticks elapsed since the last
+    // call (0 = none); expires past its own total.
+    void advance(int ticks = 1) {
         for (Flight& f : slots) {
             if (f.age_frames < 0) {
                 continue;
             }
-            ++f.age_frames;
+            f.age_frames += ticks;
             if (f.age_frames > f.total_frames) {
                 f.age_frames = -1;
             }
@@ -144,19 +147,14 @@ inline double photon_streak_alpha(double progress) noexcept {
 
 // Body helix trails the head by kPhotonTurns wavelengths (clamped at the
 // nucleus); the last vertex is the on-axis arrow tip ahead of the body.
-// Transverse frame = helicity_vector's (theta_hat, phi_hat) and phase =
-// k(s - s_head): th cos a - lam ph sin a, the plane wave's own field, so the
-// spring twists (sense -lambda along n) AND rotates in flight (sense +lambda
+// Phase a = k(s - s_head): th cos a - lam ph sin a, the plane wave's own field
+// in helicity_vector's frame, so the spring twists (sense -lambda along n) AND rotates in flight (sense +lambda
 // in time at a fixed point).
 inline std::vector<Vec3d> photon_streak_vertices(const PhotonRecord& ph,
                                                  double delta_e,
                                                  double progress) {
     const Vec3d n = ph.n;
-    const double st = std::sqrt(std::max(0.0, n.x * n.x + n.y * n.y));
-    const double cph = st > 0.0 ? n.x / st : 1.0;  // poles: phi = 0
-    const double sph = st > 0.0 ? n.y / st : 0.0;
-    const Vec3d th{n.z * cph, n.z * sph, -st};
-    const Vec3d fi{-sph, cph, 0.0};
+    const auto [th, fi] = transverse_frame(n);
     const double lam_len = photon_display_wavelength(delta_e);
     const double sh =
         std::clamp(progress, 0.0, 1.0) * photon_travel(delta_e);

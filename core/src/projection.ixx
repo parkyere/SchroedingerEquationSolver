@@ -14,7 +14,7 @@ export import ses.harmonics;
 // Orbital-free projection: <n|psi> with no resident 3-D atlas. Central V factorizes
 // |n> = (u_nl/r) Y_lm, so ONE grid pass (state-count independent) fills g_lm, then a
 // 1-D radial dot per state gives each amplitude. CPU-double oracle for the GPU deposit.
-// CONTRACT: deposit weights W_j(r) must mirror fill_orbital (ses.harmonics) exactly.
+// Deposit weights = fill_orbital's, through ses::radial_bin.
 
 
 export namespace ses {
@@ -37,15 +37,14 @@ struct RadialAngularProjection {
 };
 
 // Static GPU-deposit geometry (grid-only, built once): cells CSR-sorted by bin i0
-// so the GPU runs one workgroup/bin -- deterministic gather, no atomics. i0 uses
-// fp32 IDENTICAL to the shader so both agree on every cell (fp32-eps straddlers).
+// so the GPU runs one workgroup/bin -- deterministic gather, no atomics. The bin
+// is this CPU key; the shader recomputes frac and clamps it to [0, 1].
 struct RadialBinIndex {
     std::vector<std::uint32_t> sorted_cell;  // in-sphere cell flat indices, grouped by i0
     std::vector<std::uint32_t> bin_off;      // CSR offsets, length n_radial+1
 };
 
-// fp32 bin key (-1 = outside sphere). Free function so the Slang deposit kernel
-// (project_deposit.comp.slang) and the CPU sort provably share the arithmetic.
+// fp32 bin key (-1 = outside sphere).
 inline int radial_bin_key(const Grid3D& g, const RadialGrid& rgrid, int i, int j,
                           int k) noexcept {
     const float hf = static_cast<float>(rgrid.h());
@@ -100,7 +99,7 @@ inline RadialBinIndex build_radial_bin_index(const Grid3D& g, const RadialGrid& 
 inline RadialAngularProjection project_radial_angular(
     const Field3D& psi, const RadialGrid& rgrid,
     const std::vector<std::vector<double>>& u_by_level,
-    const std::vector<ProjectorState>& states, int l_max = 5) {
+    const std::vector<ProjectorState>& states, int l_max = kMaxTesseralL) {
     const Grid3D& g = psi.grid();
     const double h = rgrid.h();
     const double rmax = rgrid.rmax;
@@ -118,39 +117,22 @@ inline RadialAngularProjection project_radial_angular(
         const double y = g.y.coord(j);
         const double z = g.z.coord(k);
         const double r = std::sqrt(x * x + y * y + z * z);
-        if (r >= rmax) {
+        const RadialBin b = radial_bin(r, h);
+        if (!(r < rmax) || b.i0 >= static_cast<std::size_t>(nr)) {
             return;  // outside radial box: no deposit (norm deficit)
         }
-        int b0 = 0;
-        int b1 = -1;
-        double w0 = 0.0;
-        double w1 = 0.0;
-        if (r < h) {
-            b0 = 0;
-            w0 = 1.0 / h;
-        } else {
-            const double t = r / h - 1.0;  // r_i = (i+1) h
-            const int i0 = static_cast<int>(t);
-            if (i0 >= nr) {
-                return;
-            }
-            const double frac = t - static_cast<double>(i0);
-            b0 = i0;
-            w0 = (1.0 - frac) / r;
-            if (i0 + 1 < nr) {
-                b1 = i0 + 1;
-                w1 = frac / r;  // outermost node = pinned u(rmax)=0: dropped
-            }
-        }
+        const double div = b.origin ? h : r;
+        const double w0 = (1.0 - b.frac) / div;
+        const double w1 = b.frac / div;
         const std::complex<double> pdV = psi(i, j, k) * dV;
         for (int l = 0; l <= l_max; ++l) {
             for (int m = -l; m <= l; ++m) {
                 const double Y = real_spherical_harmonic(l, m, x, y, z);
                 const std::complex<double> contrib = pdV * Y;
                 const std::size_t c = static_cast<std::size_t>(lm_index(l, m));
-                out.g_lm[c][static_cast<std::size_t>(b0)] += contrib * w0;
-                if (b1 >= 0) {
-                    out.g_lm[c][static_cast<std::size_t>(b1)] += contrib * w1;
+                out.g_lm[c][b.i0] += contrib * w0;
+                if (b.i0 + 1 < static_cast<std::size_t>(nr)) {
+                    out.g_lm[c][b.i0 + 1] += contrib * w1;
                 }
             }
         }

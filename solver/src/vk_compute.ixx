@@ -500,8 +500,10 @@ inline void barrier_transfer_to_host(VkCommandBuffer cb) {
 // then transfer->host; caller still vma-invalidates its host allocation.
 enum class CopyDir { to_device, to_host };
 
-inline bool copy_sync(DeviceContext& ctx, VkBuffer src, VkBuffer dst,
-                      VkDeviceSize bytes, CopyDir dir) {
+[[nodiscard]] inline bool copy_sync(
+    DeviceContext& ctx, VkBuffer src, VkBuffer dst, VkDeviceSize bytes,
+    CopyDir dir,
+    std::source_location loc = std::source_location::current()) {
     OneShot shot;
     if (!shot.begin_compute(ctx)) {
         return false;
@@ -517,7 +519,7 @@ inline bool copy_sync(DeviceContext& ctx, VkBuffer src, VkBuffer dst,
     } else {
         barrier_transfer_to_host(cb);
     }
-    return shot.submit_and_wait(ctx);
+    return shot.submit_and_wait(ctx, loc);
 }
 
 // Image layout transition (one mip, one layer, color aspect), synchronization2.

@@ -65,7 +65,8 @@ inline Mesh sphere_mesh(Vec3d center, double radius, int rings, int segments) {
     return m;
 }
 
-// Marker ball as its glass shell is drawn.
+// CPU reference only: the renderer instances one unit sphere instead
+// (vk_render ensure_marker_vbuf), so this layout reaches no screen.
 struct ShellBall {
     Vec3d center;
     double radius{};

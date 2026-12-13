@@ -62,6 +62,28 @@ constexpr double kDs2dAbsorb = 10.0;
 constexpr double kDs2dAbsorbW0 = 4.0;
 constexpr int kDs2dStepsPerTick = 16;  // 0.16 au per 16 ms tick = 10 au/s: ~9 s transit
 
+// Probability the step that left `psi` lost to the edge mask at x > x_cut:
+// |psi|^2 (1 - m^2) / m^2 of the already damped state.
+inline double cap_loss_right(const ses::Field3D& psi,
+                             const std::vector<double>& mask, double x_cut) {
+    const ses::Grid3D& g = psi.grid();
+    double acc = 0.0;
+    for (int j = 0; j < g.y.n; ++j) {
+        for (int i = 0; i < g.x.n; ++i) {
+            const double m = mask[static_cast<std::size_t>(g.flat(i, j, 0))];
+            if (m < 1.0 && g.x.coord(i) > x_cut) {
+                acc += std::norm(psi(i, j, 0)) * (1.0 - m * m) / (m * m);
+            }
+        }
+    }
+    return acc * g.cell_volume();
+}
+
+// sum_{s=1..n} f(s) from the batch ends f(0), f(n) (trapezoid).
+constexpr double batch_sum(double f0, double fn, int n) {
+    return 0.5 * ((n - 1) * f0 + (n + 1) * fn);
+}
+
 class DoubleSlit2DDirector final : public ScenarioDirector, public SlitApi {
 public:
     DoubleSlit2DDirector()
@@ -108,6 +130,7 @@ public:
     double flux() const override { return flux_; }
     // CONTRACT: the selftest arc's shot2 leg doubles the axis histogram.
     void refire() override { launch(); }
+    // This shot's probability past the wall: on stage + taken by the CAP there.
     double transmitted_fraction() const override {
         const double cell = phys_grid_.x.spacing() * phys_grid_.y.spacing() *
                             phys_grid_.z.spacing();
@@ -119,7 +142,7 @@ public:
                 }
             }
         }
-        return acc * cell;
+        return acc * cell + absorbed_right_;
     }
     double screen_at(double y) const override {
         return screen_[static_cast<std::size_t>(
@@ -192,7 +215,7 @@ public:
     void toggle_view_mode() override {}  // cloud-only scene
     bool handle_key(char key) override {
         if (key == '2') {
-            fire();
+            refire();
             return true;
         }
         return false;
@@ -328,6 +351,8 @@ private:
             }
         }
         ++shots_;
+        absorbed_right_ = 0.0;
+        cap_loss_ = 0.0;
         // The cloud normalizer snaps to the new packet (max |psi|^2 = 2.5e-3
         // at sigma = 8), as Landau2DDirector::fire does: a reset to 1.0 sat
         // ~400x high and kept the packet near-invisible for ~300 frames while
@@ -405,6 +430,10 @@ private:
                 }
             }
         }
+        // From the batch ends, not per step: the GPU path has only those.
+        const double loss = cap_loss_right(psi_, mask_, kDs2dWallHi);
+        absorbed_right_ += batch_sum(cap_loss_, loss, n);
+        cap_loss_ = loss;
         double pk = 0.0;
         for (int j = 0; j < kDs2dNy; ++j) {
             for (int i = 0; i < kDs2dNx; ++i) {
@@ -502,6 +531,8 @@ private:
     double width_ = kDs2dWidth;
     double flux_ = 0.0;
     double peak_ = 1.0;
+    double absorbed_right_ = 0.0;  // this shot's CAP loss past the wall
+    double cap_loss_ = 0.0;        // ... in the latest step alone
     double sim_time_ = 0.0;
     int pending_steps_ = 0;
     int time_scale_ = 1;

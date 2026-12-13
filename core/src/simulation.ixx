@@ -13,9 +13,6 @@ export import ses.field;
 export import ses.wavepacket;
 
 
-// Contract (test-pinned): only gaussian_wavepacket + SplitOperator3D, no hidden physics.
-
-
 export namespace ses {
 
 class WavepacketSimulation {
@@ -26,7 +23,7 @@ public:
         Vec3d r0;
         Vec3d sigma;
         Vec3d k0;
-        double dt;
+        double dt{};
     };
 
     explicit WavepacketSimulation(Config cfg)
@@ -37,6 +34,7 @@ public:
         assert(static_cast<int>(potential_.size()) == grid_.size());
     }
 
+    // == SplitOperator3D::step, nothing hidden (MatchesManualPropagation).
     void advance(int nsteps) {
         ensure_propagator().step(psi_, nsteps);
         steps_ += nsteps;

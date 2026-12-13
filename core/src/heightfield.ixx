@@ -13,9 +13,6 @@ export import ses.vec;
 import ses.parallel;
 
 
-// norm <= 0 -> flat plane (no self-norm; scene owns peak).
-
-
 export namespace ses {
 
 struct Heightfield {
@@ -29,24 +26,26 @@ struct HeightfieldScratch {
     std::vector<Vec3d> nrm;
 };
 
-// In-place workspace-reusing surface builder (zero steady-state heap
-// allocations across frames; phase_color evaluated once per sample).
+// z = z_scale |psi|^2 / peak_density (the scene owns the peak; <= 0 -> flat).
+// density_cut_fraction > 0 crops to the bounding box of |psi|^2 >= cut * peak
+// (+1-cell skirt), source lattice coords kept.
+// In-place workspace-reusing: zero steady-state heap allocations across frames.
 inline void heightfield_surface(const Field3D& psi, double z_scale,
-                                double norm, Heightfield& out,
+                                double peak_density, Heightfield& out,
                                 HeightfieldScratch& scratch, int stride = 1,
-                                double amp_threshold = 0.0) {
+                                double density_cut_fraction = 0.0) {
     const Grid3D& g = psi.grid();
     const int st = std::max(1, stride);
     const int sx = 1 + (g.x.n - 1) / st;
     const int sy = 1 + (g.y.n - 1) / st;
-    const double gain = norm > 0.0 ? z_scale / norm : 0.0;
+    const double gain = peak_density > 0.0 ? z_scale / peak_density : 0.0;
 
     int wi0 = 0;
     int wi1 = sx - 1;
     int wj0 = 0;
     int wj1 = sy - 1;
-    if (amp_threshold > 0.0 && norm > 0.0) {
-        const double cut = amp_threshold * norm;
+    if (density_cut_fraction > 0.0 && peak_density > 0.0) {
+        const double cut = density_cut_fraction * peak_density;
         int lo_i = sx;
         int hi_i = -1;
         int lo_j = sy;
@@ -150,16 +149,13 @@ inline void heightfield_surface(const Field3D& psi, double z_scale,
     });
 }
 
-// amp_threshold > 0 crops the mesh to the |psi|^2 >= amp_threshold*norm
-// bounding box (+1-cell skirt), skipping the negligible remainder -- for a
-// compact packet in a large box this is a large triangle-count cut. 0 = whole
-// grid. Cropped coords stay in the source lattice frame (rendered in place).
 inline Heightfield heightfield_surface(const Field3D& psi, double z_scale,
-                                       double norm, int stride = 1,
-                                       double amp_threshold = 0.0) {
+                                       double peak_density, int stride = 1,
+                                       double density_cut_fraction = 0.0) {
     Heightfield hf;
     HeightfieldScratch scratch;
-    heightfield_surface(psi, z_scale, norm, hf, scratch, stride, amp_threshold);
+    heightfield_surface(psi, z_scale, peak_density, hf, scratch, stride,
+                        density_cut_fraction);
     return hf;
 }
 

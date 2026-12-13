@@ -80,7 +80,20 @@ bool g_headless_mode = false;
     std::exit(EXIT_FAILURE);
 }
 
+// The ImGui backend ignores its own Vulkan failures and goes on with null
+// handles unless this stops it.
+void check_imgui_vk_result(VkResult r) {
+    if (r < VK_SUCCESS) {
+        fatal_shell_error("ImGui Vulkan backend", ses_vk::vk_result_str(r));
+    }
+}
+
 constexpr std::uint64_t kTickMs = 16;
+constexpr int kExitInterrupted = 130;  // 128 + SIGINT
+
+bool is_headless_flag(std::string_view arg) {
+    return arg.starts_with("--selftest-") || arg.starts_with("--dump-frame");
+}
 
 // Scene registry: ONE row per scene -- --scene name, combo label, director
 // factory, per-frame panel. The table lives AFTER Shell (panel thunks call
@@ -115,7 +128,7 @@ public:
         // which strangles the sim rate and false-fails wall-clock verdicts.
         // A render arc (ArcSpec::render) still renders, but OFFSCREEN.
         for (const std::string& a : args_) {
-            if (a.starts_with("--selftest-") || a.starts_with("--dump-frame")) {
+            if (is_headless_flag(a)) {
                 headless_ = true;
                 g_headless_mode = true;
             }
@@ -281,12 +294,23 @@ public:
         last_tick_ = headless_ ? 0 : SDL_GetTicks();
         while (!exit_requested_) {
             pump_events();
-            apply_pending_scene();
-            if (!headless_) {
-                // Acquire EARLY so the vsync wait overlaps the sim batch +
-                // render below instead of stalling in present().
-                presenter_.acquire();
+            // Engine-only latch in a window: the scene goes on on the CPU and the
+            // panel still draws. Nothing can be shown, or judged, here.
+            if (headless_ ? vk_ctx_.device_lost : presenter_.stalled()) {
+                fail_fatal("Vulkan device",
+                           "The GPU device was lost or stopped responding. "
+                           "Please restart the program.");
             }
+            apply_pending_scene();
+            // The window flag, not the pixel size: SDL on Windows reports the
+            // LAST size while minimized.
+            const bool minimized =
+                !headless_ &&
+                (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) != 0;
+            // Acquire EARLY so the vsync wait overlaps the sim batch + render
+            // below instead of stalling in present().
+            const bool can_present =
+                !headless_ && !minimized && presenter_.acquire();
             if (headless_ && compute_init_done_) {
                 headless_now_ms_ += kTickMs;
             }
@@ -296,6 +320,7 @@ public:
             if (now - last_tick_ > 8 * kTickMs) {
                 last_tick_ = now - kTickMs;
             }
+            ticked_ = false;
             while (now - last_tick_ >= kTickMs) {
                 last_tick_ += kTickMs;
                 // No ticks before init_compute: a fresh 3D director would
@@ -303,6 +328,7 @@ public:
                 // path discards a moment later (ticks are dropped, not owed).
                 if (!paused_ && compute_init_done_) {
                     director_->tick();
+                    ticked_ = true;
                 }
             }
             sched_.poll(now);
@@ -329,7 +355,7 @@ public:
                 if (director_->take_title_dirty()) {
                     refresh_status();
                 }
-                if (!headless_ || needs_render_) {
+                if (can_present || (headless_ && needs_render_)) {
                     render_scene_offscreen();
                 }
             }
@@ -351,6 +377,11 @@ public:
                 perf_last_ms_ = now;
             }
 
+            if (minimized) {
+                SDL_Delay(10);
+                continue;
+            }
+
             // UI + present: the scene blits in the presenter's pass, ImGui
             // rides the same pass after it.
             ImGui_ImplVulkan_NewFrame();
@@ -366,13 +397,15 @@ public:
             ImGui::Render();
             ImDrawData* dd = ImGui::GetDrawData();
             const bool presented = presenter_.present(
-                vk_renderer_.color_view(), [dd](VkCommandBuffer cb) {
+                // A resized target is unwritten until a render succeeds.
+                last_render_ok_ ? vk_renderer_.color_view() : VK_NULL_HANDLE,
+                [dd](VkCommandBuffer cb) {
                     ImGui_ImplVulkan_RenderDrawData(dd, cb);
                 });
             if (presented) {
                 presented_once_ = true;
             } else {
-                SDL_Delay(10);  // minimized / swapchain rebuilding
+                SDL_Delay(10);  // swapchain rebuilding
             }
         }
         return exit_code_;
@@ -489,6 +522,9 @@ public:
         distance_ = std::clamp(d, 4.0, 300.0);
     }
 
+    // Validation-layer errors so far (0 without SES_VK_VALIDATION=1).
+    int validation_errors() const { return vk_ctx_.validation_errors.load(); }
+
     ses_shell::Scheduler& sched() { return sched_; }
     void request_exit(int code) {
         exit_code_ = code;
@@ -549,6 +585,11 @@ private:
         const int idx = pending_scene_;
         pending_scene_ = -1;
         if (idx == scene_index_) {
+            return;
+        }
+        if (vk_ctx_.device_lost) {  // no renderer can be built any more
+            std::fprintf(stderr, "scene: GPU lost -- staying in %s\n",
+                         scene_table_name(scene_index_));
             return;
         }
         std::fprintf(stderr, "scene: switching to %s\n", scene_table_name(idx));
@@ -615,6 +656,7 @@ private:
         info.MinImageCount = presenter_.min_image_count();
         info.ImageCount = std::max(presenter_.image_count(),
                                    presenter_.min_image_count());
+        info.CheckVkResultFn = check_imgui_vk_result;
         if (!ImGui_ImplVulkan_Init(&info)) {
             ImGui_ImplSDL3_Shutdown();
             ImGui::DestroyContext();
@@ -627,8 +669,8 @@ private:
         if (headless_) {  // no window, no ImGui context: just drain the queue
             SDL_Event e;
             while (SDL_PollEvent(&e)) {
-                if (e.type == SDL_EVENT_QUIT) {
-                    request_exit(exit_code_);
+                if (e.type == SDL_EVENT_QUIT) {  // SIGINT/SIGTERM: no verdict
+                    request_exit(kExitInterrupted);
                 }
             }
             return;
@@ -670,8 +712,10 @@ private:
                         if (auto* qd = director_->qdot()) {
                             double gx = 0.0;
                             double gy = 0.0;
+                            const double box = box_half_extent();
                             if (pick_stage(e.button.x, e.button.y, &gx,
-                                           &gy)) {
+                                           &gy) &&
+                                std::abs(gx) <= box && std::abs(gy) <= box) {
                                 qd->begin_grab(gx, gy);
                                 grab_pixels_ = 0.0;
                             }
@@ -694,9 +738,11 @@ private:
                             grab_pixels_ = 0.0;
                             break;
                         }
-                        grab_pixels_ -= e.motion.yrel;  // up = gather
-                        qd->update_grab(
-                            std::clamp(grab_pixels_ / 250.0, 0.0, 1.0));
+                        // Clamped, so a reversed drag acts at once.
+                        grab_pixels_ = std::clamp(
+                            grab_pixels_ - e.motion.yrel,  // up = gather
+                            0.0, kGrabFullPixels);
+                        qd->update_grab(grab_pixels_ / kGrabFullPixels);
                         break;
                     }
                     if (!io.WantCaptureMouse &&
@@ -828,10 +874,11 @@ private:
         in.peak = director_->peak();
         in.absorbance = view_.absorbance;
         in.flash = director_->next_flash_intensity();
-        // Flow particles (Key F): over the cloud, frozen while paused so a
-        // still frame can still accumulate.
+        // Flow particles (Key F): over the cloud, one advection step per
+        // frame that ticked (pending_after_tick supplies at most one tick's
+        // steps to a frame, whatever the refresh rate).
         in.flow = view_.flow && in.cloud;
-        in.flow_animate = !paused_;
+        in.flow_animate = ticked_;
         in.flow_dt =
             static_cast<float>(ses::flow_advect_dt(director_->time_scale()));
         in.clip_on = ui_.clip_on;
@@ -848,22 +895,7 @@ private:
                                ui_.clip_sign,    ui_.clip_offset,
                                ui_.slice_on,     ui_.slice_axis,
                                ui_.slice_offset, ui_.slice_map};
-        // Temporal accumulation: average only while NOTHING changed (camera,
-        // display params, flash, psi volume, animating particles).
-        in.frame_index = static_cast<float>(frame_index_++ % 4096);
-        const bool volume_written = director_->take_volume_written();
-        const bool scene_static =
-            !volume_written && azimuth_ == acc_prev_.azimuth &&
-            elevation_ == acc_prev_.elevation &&
-            distance_ == acc_prev_.distance && in.peak == acc_prev_.peak &&
-            view_.absorbance == acc_prev_.absorbance && in.flash == 0.0f &&
-            acc_prev_.flash == 0.0f && in.cloud == acc_prev_.cloud &&
-            plane == acc_prev_.plane &&
-            // A flow toggle (F) redraws the streaks even on a paused frame;
-            // averaged in, it would fade in at 1/N or be skipped once converged.
-            in.flow == acc_prev_.flow;
-        // Overlay polylines (1D phasor curves, photon streaks); queried BEFORE
-        // the accumulation gate: in-flight curves must break the freeze.
+        // Overlay polylines (1D phasor curves, photon streaks).
         const int nov = std::min(director_->overlay_curve_count(),
                                  ses_vk::SceneRenderer::kMaxOverlayCurves);
         for (int c = 0; c < nov; ++c) {
@@ -875,14 +907,6 @@ private:
                              .rgba = oc.rgba};
         }
         in.overlay_count = nov;
-        in.accumulate = ses::accumulate_frame(
-            scene_static, in.flow && in.flow_animate, nov);
-        // Occupancy + self-shadow rebuild when the field or the absorbance
-        // dial (baked into the shadow transmittance) moved.
-        in.volume_changed =
-            volume_written || view_.absorbance != acc_prev_.absorbance;
-        acc_prev_ = {azimuth_, elevation_, distance_, in.peak, view_.absorbance,
-                     in.flash, in.cloud, plane, in.flow};
         const int nmk = std::min(director_->marker_count(),
                                  ses_vk::SceneRenderer::kMaxMarkers);
         for (int m = 0; m < nmk; ++m) {
@@ -917,7 +941,64 @@ private:
             in.mesh = &director_->mesh();
             in.mesh_colors = &director_->colors();
         }
+        // Temporal accumulation: average only while NOTHING changed (camera,
+        // display params, flash, psi volume, animating particles).
+        in.frame_index = static_cast<float>(frame_index_++ % 4096);
+        const bool volume_written = director_->take_volume_written();
+        const bool scene_static =
+            !volume_written && in.mesh == nullptr &&
+            azimuth_ == acc_prev_.azimuth &&
+            elevation_ == acc_prev_.elevation &&
+            distance_ == acc_prev_.distance && in.peak == acc_prev_.peak &&
+            view_.absorbance == acc_prev_.absorbance && in.flash == 0.0f &&
+            acc_prev_.flash == 0.0f && in.cloud == acc_prev_.cloud &&
+            plane == acc_prev_.plane &&
+            // A flow toggle (F) redraws the streaks even on a paused frame;
+            // averaged in, it would fade in at 1/N or be skipped once converged.
+            in.flow == acc_prev_.flow;
+        if (!scene_static) {
+            props_prev_.clear();
+        }
+        in.accumulate = ses::accumulate_frame(
+            scene_static && !props_moved(in), in.flow && in.flow_animate,
+            /*overlay_curves=*/0);
+        // Occupancy + self-shadow rebuild when the field or the absorbance
+        // dial (baked into the shadow transmittance) moved.
+        in.volume_changed =
+            volume_written || view_.absorbance != acc_prev_.absorbance;
+        acc_prev_ = {azimuth_, elevation_, distance_, in.peak, view_.absorbance,
+                     in.flash, in.cloud, plane, in.flow};
         last_render_ok_ = vk_renderer_.render(in);
+    }
+
+    // Overlay curves or marker balls changed since the last call. Compares the
+    // vertices: a flying photon streak keeps its buffer, a resting frame line
+    // (1D/2D/spin scenes) must not block the averaging.
+    bool props_moved(const ses_vk::SceneRenderer::FrameInput& in) {
+        props_now_.clear();
+        const auto add = [this](const float* v, int n) {
+            props_now_.insert(props_now_.end(), v, v + n);
+        };
+        for (int c = 0; c < in.overlay_count; ++c) {
+            const ses_vk::SceneRenderer::OverlayCurve& oc = in.overlay[c];
+            props_now_.insert(props_now_.end(),
+                              {static_cast<float>(oc.count), oc.r, oc.g, oc.b,
+                               oc.a, oc.fill ? 1.0f : 0.0f,
+                               oc.rgba != nullptr ? 1.0f : 0.0f});
+            add(oc.xyz, 3 * oc.count);
+            if (oc.rgba != nullptr) {
+                add(oc.rgba, 4 * oc.count);
+            }
+        }
+        for (int m = 0; m < in.marker_count; ++m) {
+            const ses_vk::SceneRenderer::Marker& mk = in.markers[m];
+            props_now_.insert(props_now_.end(),
+                              {mk.x, mk.y, mk.z, mk.radius, mk.r, mk.g, mk.b,
+                               mk.opacity});
+        }
+        const bool moved = props_now_ != props_prev_;
+        props_prev_.swap(props_now_);
+        return moved;
     }
 
     // Context declared FIRST: members destroy in reverse order and all
@@ -931,7 +1012,9 @@ private:
     int pending_scene_ = -1; // panel-requested switch, applied at frame top
 
     SDL_Window* window_ = nullptr;
-    double grab_pixels_ = 0.0;  // grab drag height (px, up = positive)
+    // Grab drag height (px, up = positive); fully gathered at the top.
+    static constexpr double kGrabFullPixels = 250.0;
+    double grab_pixels_ = 0.0;
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
 
     std::vector<std::string> args_;
@@ -950,6 +1033,7 @@ private:
     bool shutdown_done_ = false;
     bool last_render_ok_ = false;
     bool exit_requested_ = false;
+    bool ticked_ = false;  // the sim advanced in this loop iteration
     int exit_code_ = 0;
     std::uint64_t last_tick_ = 0;
     std::uint64_t headless_now_ms_ = 0;
@@ -974,6 +1058,8 @@ private:
         PlaneState plane;
         bool flow = false;
     } acc_prev_;
+    std::vector<float> props_prev_;  // props_moved: last static frame's props
+    std::vector<float> props_now_;
     long long frame_index_ = 0;
     ses::ViewState view_;  // flow tracers (F) + fog absorbance ([ ])
     bool paused_ = false;
@@ -1008,14 +1094,17 @@ constexpr SceneEntry kScenes[] = {
      [](Shell& s) { app::draw_ladder1d_panel(s, s.ui(), *s.ln()); }},
     {"tunnel1d", "1D tunneling barrier",
      make_director<ses_shell::Tunneling1DDirector>,
-     [](Shell& s) { app::draw_generic_panel(s, s.ui(), {}); }},
+     [](Shell& s) {
+         app::draw_generic_panel(s, s.ui(), {}, app::GenericView::Curve);
+     }},
     {"doublewell1d", "1D double well",
      make_director<ses_shell::DoubleWell1DDirector>,
      [](Shell& s) { app::draw_doublewell_panel(s, s.ui(), *s.dw()); }},
     {"ptwell1d", "1D reflectionless well",
      make_director<ses_shell::PtWell1DDirector>,
      [](Shell& s) {
-         app::draw_generic_panel(s, s.ui(), {{"Swap well (W)", 'W'}});
+         app::draw_generic_panel(s, s.ui(), {{"Swap well (W)", 'W'}},
+                                 app::GenericView::Curve);
      }},
     {"morse1d", "1D Morse well", make_director<ses_shell::Morse1DDirector>,
      [](Shell& s) {
@@ -1023,7 +1112,8 @@ constexpr SceneEntry kScenes[] = {
                                  {{"Jump up (U)", 'U'},
                                   {"Jump down (D)", 'D'},
                                   {"Pair beat (S)", 'S'},
-                                  {"Ground (2)", '2'}});
+                                  {"Ground (2)", '2'}},
+                                 app::GenericView::Curve);
      }},
     {"h2plus", "H2+ molecular ion", make_director<ses_shell::H2PlusDirector>,
      [](Shell& s) { app::draw_h2plus_panel(s, s.ui(), *s.ml(), *s.ro()); }},
@@ -1053,7 +1143,8 @@ constexpr SceneEntry kScenes[] = {
     {"carpet1d", "1D quantum carpet",
      make_director<ses_shell::Carpet1DDirector>,
      [](Shell& s) {
-         app::draw_generic_panel(s, s.ui(), {{"Refire (2)", '2'}});
+         app::draw_generic_panel(s, s.ui(), {{"Refire (2)", '2'}},
+                                 app::GenericView::Curve);
      }},
     {"qpc2d", "2D quantum point contact",
      make_director<ses_shell::Qpc2DDirector>,
@@ -1062,7 +1153,8 @@ constexpr SceneEntry kScenes[] = {
      make_director<ses_shell::Bouncer1DDirector>,
      [](Shell& s) {
          app::draw_generic_panel(s, s.ui(),
-                                 {{"Airy ground (2)", '2'}, {"Drop (F)", 'F'}});
+                                 {{"Airy ground (2)", '2'}, {"Drop (F)", 'F'}},
+                                 app::GenericView::Curve);
      }},
     {"spin", "Electron spin (Bloch)", make_director<ses_shell::SpinDirector>,
      [](Shell& s) { app::draw_spin_panel(s, s.ui(), *s.sp()); }},
@@ -1116,6 +1208,22 @@ std::unique_ptr<ses_shell::ScenarioDirector> make_scene_director(int idx) {
 }
 void draw_scene_panel(int idx, Shell& shell) { kScenes[idx].panel(shell); }
 
+// A rejected command line: `why` + the option list on stderr, and a message
+// box (optimized builds have no console) unless an arc was asked for.
+int refuse_command_line(const std::vector<std::string>& args,
+                        const std::string& why,
+                        const boost::program_options::options_description& d) {
+    std::ostringstream help;
+    help << d;
+    std::fprintf(stderr, "arguments: %s\n%s", why.c_str(),
+                 help.str().c_str());
+    if (!std::ranges::any_of(args, is_headless_flag)) {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "arguments",
+                                 why.c_str(), nullptr);
+    }
+    return 2;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -1151,37 +1259,25 @@ int main(int argc, char* argv[]) {
                          ? "render verification arc (offscreen frames)"
                          : "physics verification arc (headless)");
     }
+    // The shell and the arcs keep their flag-string seam (has_arg).
+    std::vector<std::string> args{argv, argv + argc};
     po::variables_map vm;
     try {
         // No abbreviation guessing: a shortened --selftest-cor would parse
         // here but never match the arcs' exact has_arg() lookups, booting a
         // normal window instead of the arc.
+        // No positionals: without this empty description Boost drops a stray
+        // word (a flag missing its dashes) instead of throwing.
         po::store(po::command_line_parser(argc, argv)
                       .options(desc)
+                      .positional(po::positional_options_description{})
                       .style(po::command_line_style::default_style &
                              ~po::command_line_style::allow_guessing)
                       .run(),
                   vm);
         po::notify(vm);
     } catch (const po::error& e) {
-        std::fprintf(stderr, "arguments: %s\n", e.what());
-        std::ostringstream help;
-        help << desc;
-        std::fprintf(stderr, "%s", help.str().c_str());
-        // Release builds run in the GUI subsystem (stderr detached), so a flag
-        // typo must not exit SILENTLY.
-        for (int i = 1; i < argc; ++i) {
-            const std::string_view av{argv[i]};
-            if (av.starts_with("--selftest-") ||
-                av.starts_with("--dump-frame")) {
-                g_headless_mode = true;
-            }
-        }
-        if (!g_headless_mode) {
-            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "arguments",
-                                     e.what(), nullptr);
-        }
-        return 2;
+        return refuse_command_line(args, e.what(), desc);
     }
     if (vm.count("help") > 0) {
         std::ostringstream help;
@@ -1189,9 +1285,6 @@ int main(int argc, char* argv[]) {
         std::fprintf(stderr, "%s", help.str().c_str());
         return 0;
     }
-
-    // The shell and the arcs keep their flag-string seam (has_arg).
-    std::vector<std::string> args{argv, argv + argc};
 
     // Scene selection: --scene, overridden by any arc with its own scene;
     // every OTHER physics arc drives hydrogen. Render arcs without one
@@ -1213,11 +1306,10 @@ int main(int argc, char* argv[]) {
             }
         }
     }
-    int scene_index = scene_index_of(scene);
+    const int scene_index = scene_index_of(scene);
     if (scene_index < 0) {
-        std::fprintf(stderr, "scene: unknown '%s' -- using hydrogen\n",
-                     scene.c_str());
-        scene_index = 0;
+        return refuse_command_line(
+            args, "unknown scene '" + scene + "': " + scene_help, desc);
     }
 
     Shell shell{scene_index, std::move(args)};
@@ -1229,5 +1321,10 @@ int main(int argc, char* argv[]) {
 
     const int code = shell.run();
     shell.shutdown();
+    if (code == EXIT_SUCCESS && shell.validation_errors() > 0) {
+        std::fprintf(stderr, "vk: %d validation error(s)\n",
+                     shell.validation_errors());
+        return EXIT_FAILURE;
+    }
     return code;
 }

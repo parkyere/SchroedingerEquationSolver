@@ -14,9 +14,9 @@ import ses.parallel;
 export namespace ses {
 
 // r = r_scale |psi|^2 radius, arg(psi) twist about x; via |psi|*(Re,Im), no transcendentals.
-inline std::vector<float> phasor_curve(const Field1D& psi, double r_scale) {
+inline void phasor_curve(const Field1D& psi, double r_scale, std::vector<float>& v) {
     const Grid1D& g = psi.grid();
-    std::vector<float> v(static_cast<std::size_t>(3 * g.n));
+    v.resize(static_cast<std::size_t>(3 * g.n));
     parallel_for(g.n, [&](int i) {
         const double a = r_scale * std::abs(psi[i]);
         const std::size_t o = static_cast<std::size_t>(3 * i);
@@ -24,13 +24,18 @@ inline std::vector<float> phasor_curve(const Field1D& psi, double r_scale) {
         v[o + 1] = static_cast<float>(a * psi[i].real());
         v[o + 2] = static_cast<float>(a * psi[i].imag());
     });
+}
+
+inline std::vector<float> phasor_curve(const Field1D& psi, double r_scale) {
+    std::vector<float> v;
+    phasor_curve(psi, r_scale, v);
     return v;
 }
 
 // z=0 shadow band, y in [-r,+r], r = r_scale |psi|^2; TRIANGLE_STRIP two verts/point (lower,upper winding).
-inline std::vector<float> density_band(const Field1D& psi, double r_scale) {
+inline void density_band(const Field1D& psi, double r_scale, std::vector<float>& v) {
     const Grid1D& g = psi.grid();
-    std::vector<float> v(static_cast<std::size_t>(6 * g.n));
+    v.resize(static_cast<std::size_t>(6 * g.n));
     parallel_for(g.n, [&](int i) {
         const float x = static_cast<float>(g.coord(i));
         const float r = static_cast<float>(r_scale * std::norm(psi[i]));
@@ -42,13 +47,18 @@ inline std::vector<float> density_band(const Field1D& psi, double r_scale) {
         v[o + 4] = r;
         v[o + 5] = 0.0f;
     });
+}
+
+inline std::vector<float> density_band(const Field1D& psi, double r_scale) {
+    std::vector<float> v;
+    density_band(psi, r_scale, v);
     return v;
 }
 
 // rgba for density_band; same phase_color as volume view (cross-scene hue), premultiplied for overlay blend.
-inline std::vector<float> phase_band_colors(const Field1D& psi, float alpha) {
+inline void phase_band_colors(const Field1D& psi, float alpha, std::vector<float>& c) {
     const Grid1D& g = psi.grid();
-    std::vector<float> c(static_cast<std::size_t>(8 * g.n));
+    c.resize(static_cast<std::size_t>(8 * g.n));
     // per-point atan2: pool-chunked, disjoint writes -> deterministic.
     parallel_for(g.n, [&](int i) {
         const Rgb col = phase_color(std::arg(psi[i]));
@@ -65,6 +75,11 @@ inline std::vector<float> phase_band_colors(const Field1D& psi, float alpha) {
         c[o + 6] = b;
         c[o + 7] = alpha;
     });
+}
+
+inline std::vector<float> phase_band_colors(const Field1D& psi, float alpha) {
+    std::vector<float> c;
+    phase_band_colors(psi, alpha, c);
     return c;
 }
 

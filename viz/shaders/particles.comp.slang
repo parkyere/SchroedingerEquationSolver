@@ -1,4 +1,4 @@
-// Probability-flow streaklines: head advects a Bohmian step v = j/rho,
+// Probability-flow streaklines: head advects a Bohmian midpoint step, v = j/rho,
 // j = Im(conj(psi) grad psi) (au, ses.flow::probability_current). Respawn =
 // up to 4 rejection tries against |psi|^2, so seeds are only APPROXIMATELY
 // |psi|^2-distributed: a seed that fails every try keeps its uniform draw and
@@ -98,8 +98,10 @@ void main(uint3 gid : SV_DispatchThreadID) {
     }
 
     if (params.animate != 0) {
-        float3 v = vel_at(p);  // already node-guarded/clamped
-        p += v * params.dt;
+        // Midpoint: closed streamlines stay closed (forward Euler spirals out,
+        // r^2 += |v dt|^2 a step). vel_at is already node-guarded/clamped.
+        float3 v = vel_at(p);
+        p += params.dt * vel_at(p + 0.5 * params.dt * v);
         age += 1.0;
 
         // One thread owns its L slots; ascending copy reads k+1 before overwrite -> no aliasing.

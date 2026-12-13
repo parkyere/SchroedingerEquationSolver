@@ -133,7 +133,6 @@ public:
         transmitted_ = 0.0;
         disp_peak_ = 0.0;
         eng_dirty_ = true;  // psi_ edited on the CPU: re-upload before stepping
-        track_peak();
         mark_fired();
     }
     double transmitted() const override { return transmitted_; }
@@ -216,7 +215,6 @@ protected:
             }
         }
         sim_time_ += n * kQp2dDt;
-        track_peak();
     }
 
 private:

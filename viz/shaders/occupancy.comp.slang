@@ -26,9 +26,9 @@ void main(uint3 gwg : SV_GroupID, uint3 glid : SV_GroupThreadID,
     psi_tex.GetDimensions(fw, fh, fd);
     int3 fsize = int3(fw, fh, fd);
     // Proportional range, not fsize/osize: a thin axis would empty the block -> occ==0 -> cloud skipped.
+    // Up to ceil((c+1) f/o) + 1: the LINEAR footprint of every sample in the cell.
     int3 begin = (c * fsize) / osize;
-    int3 end = max(begin + int3(1, 1, 1), ((c + int3(1, 1, 1)) * fsize) /
-                                              osize);
+    int3 end = min(fsize, ((c + int3(1, 1, 1)) * fsize + osize - 1) / osize + 1);
     // Grid-stride: the block can exceed the kWg^3 workgroup.
     float m = 0.0;
     for (int k = begin.z + int(glid.z); k < end.z; k += int(kWg)) {

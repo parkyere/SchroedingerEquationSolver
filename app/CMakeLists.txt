@@ -47,6 +47,26 @@ if(MSVC)
     target_compile_definitions(sesolver_app PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
 
+# A mistyped command line exits non-zero before the GPU is touched, never boots
+# another scene. --dump-frame: headless, so no message box blocks ctest.
+if(SES_BUILD_TESTS)
+    # WILL_FAIL alone also accepts a crash or a machine without Vulkan; the
+    # .message run pins the refusal itself.
+    function(ses_add_cli_refusal _name _message)
+        add_test(NAME Cli.${_name} COMMAND sesolver_app ${ARGN})
+        add_test(NAME Cli.${_name}.message COMMAND sesolver_app ${ARGN})
+        set_tests_properties(Cli.${_name} PROPERTIES WILL_FAIL TRUE TIMEOUT 120)
+        set_tests_properties(Cli.${_name}.message PROPERTIES
+            PASS_REGULAR_EXPRESSION "${_message}" TIMEOUT 120)
+    endfunction()
+    ses_add_cli_refusal(unknown-scene "arguments: unknown scene 'benzen'"
+                        --dump-frame --scene=benzen)
+    ses_add_cli_refusal(stray-word "arguments: too many positional options"
+                        --dump-frame benzene)
+    ses_add_cli_refusal(scene-eats-flag "arguments: unknown scene '--dump-frame'"
+                        --scene --dump-frame)
+endif()
+
 # Opt-in: a full arc sweep is a multi-minute GPU battery, too heavy for the red/green loop.
 option(SES_ARC_TESTS "Register the --selftest-* arcs as ctest entries (slow, GPU)" OFF)
 if(SES_ARC_TESTS)

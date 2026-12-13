@@ -93,6 +93,13 @@ protected:
         if (++probe_phase_ % 8 != 0) {
             return;
         }
+        // Freeze R before the absorber: masking (psi *= mask) is non-unitary
+        // and manufactures spurious k < 0 sidebands (~3%, blows the 5e-3
+        // contract); the -15 keeps the guard 15 Bohr clear of the ramp.
+        const double guard = kPt1dBox - kPt1dAbsorb - 15.0;
+        if (ses::probability_in_range(psi_, -guard, guard) <= 1.0 - 1e-3) {
+            return;
+        }
         std::vector<std::complex<double>> phi = psi_.data();
         ses::fft(phi);
         const std::vector<double> kv = ses::wavenumbers(grid1d_);
@@ -106,13 +113,7 @@ protected:
             }
         }
         r_now_ = tot > 0.0 ? neg / tot : 0.0;
-        // Freeze R before the absorber: masking (psi *= mask) is non-unitary
-        // and manufactures spurious k < 0 sidebands (~3%, blows the 5e-3
-        // contract); the -15 keeps the guard 15 Bohr clear of the ramp.
-        const double guard = kPt1dBox - kPt1dAbsorb - 15.0;
-        if (ses::probability_in_range(psi_, -guard, guard) > 1.0 - 1e-3) {
-            r_max_ = std::max(r_max_, r_now_);
-        }
+        r_max_ = std::max(r_max_, r_now_);
         title_dirty_ = true;
     }
 

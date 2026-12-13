@@ -21,6 +21,7 @@ struct Params {
     int max_tris;
 };
 [[vk::binding(5, 0)]] ConstantBuffer<Params, Std140DataLayout> params;
+[[vk::binding(6, 0)]] StructuredBuffer<uint, Std430DataLayout> block_sums;
 
 groupshared uint s_cnt[512];
 
@@ -73,6 +74,9 @@ float3 phase_color_at(float3 pos) {
 [numthreads(512, 1, 1)]
 void main(uint3 grp : SV_GroupID, uint lidx : SV_GroupIndex) {
     int wg = int(grp.x);
+    if (block_sums[wg] == 0u) {
+        return;  // group-uniform: no thread reaches a barrier
+    }
     int3 blk = unflatten_moddiv(grp.x, params.nblk.x, params.nblk.y);
     int li = int(lidx);
     int3 cell = blk * 8 + unflatten_moddiv(lidx, 8, 8);
@@ -112,6 +116,7 @@ void main(uint3 grp : SV_GroupID, uint lidx : SV_GroupIndex) {
     int edges = mc_tab[kMcEdgeOff + cube];
     float3 ev[12];
     float3 en[12];
+    float3 ec[12];
     for (int e = 0; e < 12; ++e) {
         if ((edges & (1 << e)) == 0) {
             continue;
@@ -125,6 +130,7 @@ void main(uint3 grp : SV_GroupID, uint lidx : SV_GroupIndex) {
         float3 nrm = -lerp(ga, gb, t);  // outward = down-gradient
         float len = length(nrm);
         en[e] = (len > 0.0) ? nrm / len : nrm;
+        ec[e] = phase_color_at(ev[e]);
     }
 
     for (uint tr = 0u; tr < tris; ++tr) {
@@ -135,16 +141,15 @@ void main(uint3 grp : SV_GroupID, uint lidx : SV_GroupIndex) {
         for (uint v = 0u; v < 3u; ++v) {
             int e = mc_tab[kMcTriOff + cube * kMcTriStride + int(tr) * 3 + int(v)];
             uint o = slot * 27u + v * 9u;
-            float3 col = phase_color_at(ev[e]);
             vb[o + 0u] = ev[e].x;
             vb[o + 1u] = ev[e].y;
             vb[o + 2u] = ev[e].z;
             vb[o + 3u] = en[e].x;
             vb[o + 4u] = en[e].y;
             vb[o + 5u] = en[e].z;
-            vb[o + 6u] = col.r;
-            vb[o + 7u] = col.g;
-            vb[o + 8u] = col.b;
+            vb[o + 6u] = ec[e].r;
+            vb[o + 7u] = ec[e].g;
+            vb[o + 8u] = ec[e].b;
         }
     }
 }

@@ -60,6 +60,9 @@ inline constexpr int trap_l_max() {
     return m;
 }
 constexpr int kTrapLMax = trap_l_max();
+// The lowering operator acts on every rung, so a jump rebuilt from the ladder
+// alone is only right for a state that lives on it.
+constexpr double kTrapMinTracked = 0.99;
 
 // Decay/flush/flash contract: base kBaseGammaDisplay/kBaseFlush*/kBaseFlashTicks.
 
@@ -104,6 +107,10 @@ protected:
             if (!last_jump_.empty()) {
                 s += strf(", last {}", last_jump_.c_str());
             }
+            if (held_tracked_) {
+                s += strf(" (decay HELD: {:.0f}% of psi on the N <= 3 ladder)",
+                          100.0 * *held_tracked_);
+            }
         }
         if (!last_measure_.empty()) {
             s += strf("  measured {}", last_measure_.c_str());
@@ -122,13 +129,14 @@ protected:
             const int n = *got;
             if (n >= 0 && n < kNumTrapStates) {
                 flush_collapse_error(n);
-                write_display_texture();
                 last_measure_ = strf("{} (E = {:.2f} eV)", kTrapStates[n].name,
                                      atom_.state_energy(n) * kHaToEv);
             } else {
                 // Deficit = untracked bound ladder (N > 3), not continuum.
                 last_measure_ = "outside tracked ladder (N > 3)";
             }
+            refresh_peak();
+            write_display_texture();
         } else {
             cancel_measurement();
         }
@@ -138,9 +146,9 @@ protected:
     // Decay trials at title cadence through the SAME frequency-group core as
     // hydrogen (base run_collective_decay_trial): every trap gap is
     // hbar*omega, so group_by_gap collapses to ONE group -- the damped-HO
-    // collective limit (rung coherences survive; in-interval chains are
-    // exact; one streak per arrival). Projects ALL states (0s decays into
-    // nothing but superposes).
+    // collective limit on the tracked ladder (rung coherences survive;
+    // in-interval chains are exact; one streak per arrival). Projects ALL
+    // states (0s decays into nothing but superposes).
     void after_step_batch() override {
         if (!decay_on_ || atom_.channels().empty()) {
             return;
@@ -157,6 +165,8 @@ protected:
         }
         run_collective_decay_trial(atom_, 0);
     }
+
+    double decay_min_tracked() const override { return kTrapMinTracked; }
 
     void on_decay_jump(const ses::IntervalJump& j) override {
         const char* name =
@@ -255,10 +265,7 @@ private:
         atom_.collapse_onto(engine_, idx);
         new_state();
         flush_collapse_error(idx);
-        const ses_vk::Engine::NormPeak np = engine_.norm_and_peak();
-        if (np.ok && np.peak > 0.0) {
-            peak_ = np.peak;
-        }
+        refresh_peak();
         cpu_is_truth_ = false;
         write_display_texture();
         last_measure_.clear();

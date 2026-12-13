@@ -10,7 +10,7 @@ import ses.parallel;
 
 
 // FFT-bin -> physical wavenumber (fftfreq layout) + shared Strang split-step
-// table builders and elementwise phase apply (propagator/imaginary_time/bloch/drive).
+// table builders and elementwise phase apply.
 
 
 export namespace ses {

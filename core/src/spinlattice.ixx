@@ -20,7 +20,8 @@ struct SpinLattice {
     std::vector<Spinor> s;
 };
 
-// Snapshot all Bloch vectors first: neighbor fields carry no sweep-order bias.
+// n = Bloch-vector cache, refreshed per site. No sweep-order bias: a parity
+// sweep reads only the other sublattice, so the stencil must stay nn-only.
 inline void spinlattice_step(SpinLattice& l, double bx, double by,
                              double bz, double j, double alpha,
                              double dt) {

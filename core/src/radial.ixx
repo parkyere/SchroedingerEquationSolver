@@ -1,8 +1,11 @@
 module;
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <span>
+#include <utility>
 #include <vector>
 export module ses.radial;
 export import ses.decay;
@@ -21,6 +24,31 @@ struct RadialGrid {
     constexpr double h() const noexcept { return rmax / (n + 1); }
     constexpr double r(int i) const noexcept { return (i + 1) * h(); }
 };
+
+// Nodes r_i = (i + 1) h, origin bin r < h. Twin: solver/shaders/radial_sample.slang.
+struct RadialBin {
+    bool origin{};
+    std::size_t i0{};
+    double frac{};
+};
+
+inline RadialBin radial_bin(double r, double h) noexcept {
+    if (r < h) {
+        return {true, 0, 0.0};
+    }
+    const double t = r / h - 1.0;
+    const std::size_t i0 = static_cast<std::size_t>(t);
+    return {false, i0, t - static_cast<double>(i0)};
+}
+
+// Linear u(r) off the origin bin; u = 0 one node past the last (r = rmax) and beyond.
+inline double radial_interpolate(std::span<const double> u, const RadialBin& b) noexcept {
+    if (b.i0 >= u.size()) {
+        return 0.0;
+    }
+    return (b.i0 + 1 < u.size()) ? (1.0 - b.frac) * u[b.i0] + b.frac * u[b.i0 + 1]
+                                 : (1.0 - b.frac) * u[b.i0];
+}
 
 struct RadialHamiltonian {
     std::vector<double> diag;
@@ -76,16 +104,31 @@ inline int sturm_count_below(const std::vector<double>& diag, double off,
                                            [off2](std::size_t) { return off2; });
 }
 
-// General off-diagonal vector (off.size() == diag.size() - 1).
 inline int sturm_count_below(const std::vector<double>& diag,
                              const std::vector<double>& off,
                              double lambda) noexcept {
+    assert(off.size() + 1 == diag.size());
     return radial_detail::sturm_count_impl(
         diag, lambda, [&off](std::size_t i) { return off[i - 1] * off[i - 1]; });
 }
 
 inline int sturm_count_below(const RadialHamiltonian& ham, double e) noexcept {
     return sturm_count_below(ham.diag, ham.off, e);
+}
+
+// {lo, hi} enclosing the whole spectrum.
+inline std::pair<double, double> gershgorin_bracket(const std::vector<double>& diag,
+                                                    const std::vector<double>& off) noexcept {
+    assert(off.size() + 1 == diag.size());
+    double lo = diag[0];
+    double hi = diag[0];
+    for (std::size_t i = 0; i < diag.size(); ++i) {
+        const double r = (i > 0 ? std::abs(off[i - 1]) : 0.0) +
+                         (i + 1 < diag.size() ? std::abs(off[i]) : 0.0);
+        lo = std::min(lo, diag[i] - r);
+        hi = std::max(hi, diag[i] + r);
+    }
+    return {lo, hi};
 }
 
 // Bisect to the k-th eigenvalue: count_below(mid) <= k keeps lo. rel_tol 0
@@ -111,30 +154,68 @@ struct RadialState {
 
 namespace radial_detail {
 
-// Shift sigma keeps pivots nonzero for inverse iteration near an eigenvalue.
-inline void shifted_thomas_solve(const RadialHamiltonian& ham, double sigma,
-                                 std::vector<double>& x) {
-    const std::size_t n = ham.diag.size();
+// x <- (T - sigma)^-1 x; off_at(i) couples i and i + 1 (i + 1 < n). Shift sigma
+// keeps pivots nonzero for inverse iteration near an eigenvalue.
+template <class OffAt>
+inline void shifted_thomas_impl(const std::vector<double>& diag, double sigma,
+                                std::vector<double>& x, OffAt&& off_at) {
+    const std::size_t n = diag.size();
     std::vector<double> c(n);
     std::vector<double> d(n);
-    double piv = ham.diag[0] - sigma;
-    if (std::abs(piv) < 1e-300) {
-        piv = 1e-300;
-    }
-    c[0] = ham.off / piv;
+    const auto nonzero = [](double piv) {
+        return std::abs(piv) < 1e-300 ? 1e-300 : piv;
+    };
+    double piv = nonzero(diag[0] - sigma);
     d[0] = x[0] / piv;
     for (std::size_t i = 1; i < n; ++i) {
-        piv = (ham.diag[i] - sigma) - ham.off * c[i - 1];
-        if (std::abs(piv) < 1e-300) {
-            piv = 1e-300;
-        }
-        c[i] = ham.off / piv;
-        d[i] = (x[i] - ham.off * d[i - 1]) / piv;
+        const double off = off_at(i - 1);
+        c[i - 1] = off / piv;
+        piv = nonzero((diag[i] - sigma) - off * c[i - 1]);
+        d[i] = (x[i] - off * d[i - 1]) / piv;
     }
     x[n - 1] = d[n - 1];
     for (std::size_t i = n - 1; i-- > 0;) {
         x[i] = d[i] - c[i] * x[i + 1];
     }
+}
+
+inline void shifted_thomas_solve(const RadialHamiltonian& ham, double sigma,
+                                 std::vector<double>& x) {
+    shifted_thomas_impl(ham.diag, sigma, x,
+                        [off = ham.off](std::size_t) { return off; });
+}
+
+inline void shifted_thomas_solve(const std::vector<double>& diag,
+                                 const std::vector<double>& off, double sigma,
+                                 std::vector<double>& x) {
+    assert(off.size() + 1 == diag.size());
+    shifted_thomas_impl(diag, sigma, x, [&off](std::size_t i) { return off[i]; });
+}
+
+// u_i = par u_{n-1-i}, par = +-1.
+inline void enforce_parity(std::vector<double>& u, double par) noexcept {
+    const std::size_t n = u.size();
+    for (std::size_t i = 0; i < n / 2; ++i) {
+        const double avg = 0.5 * (u[i] + par * u[n - 1 - i]);
+        u[i] = avg;
+        u[n - 1 - i] = par * avg;
+    }
+    if ((n & 1u) != 0u && par < 0.0) {
+        u[n / 2] = 0.0;
+    }
+}
+
+// Inverse-iteration start of parity par: constant (even) or ramp (odd).
+inline std::vector<double> parity_seed(std::size_t n, double par) {
+    std::vector<double> u(n, 1.0);
+    if (par < 0.0) {
+        const double nd = static_cast<double>(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            u[i] = (2.0 * static_cast<double>(i) + 1.0 - nd) / nd;
+        }
+    }
+    enforce_parity(u, par);
+    return u;
 }
 
 inline void normalize_u(std::vector<double>& u, double h) noexcept {
@@ -181,7 +262,8 @@ inline RadialState radial_eigenstate(const RadialGrid& g, const RadialHamiltonia
             radial_detail::shifted_thomas_solve(ham, sigma, s.u);
             radial_detail::normalize_u(s.u, g.h());
         }
-        // Sign convention: positive near the origin.
+        // Sign convention: positive at the first node (vacuous behind a deep
+        // wall, where u underflows).
         if (s.u[0] < 0.0) {
             for (double& x : s.u) {
                 x = -x;
@@ -191,27 +273,11 @@ inline RadialState radial_eigenstate(const RadialGrid& g, const RadialHamiltonia
     }
 
     const double par = (k % 2 == 0) ? 1.0 : -1.0;
-    const auto enforce_parity = [&](std::vector<double>& u) {
-        for (std::size_t i = 0; i < n / 2; ++i) {
-            const double avg = 0.5 * (u[i] + par * u[n - 1 - i]);
-            u[i] = avg;
-            u[n - 1 - i] = par * avg;
-        }
-        if ((n & 1u) != 0u && par < 0.0) {
-            u[n / 2] = 0.0;
-        }
-    };
-    s.u.resize(n);
-    const double nd = static_cast<double>(n);
-    for (std::size_t i = 0; i < n; ++i) {
-        const double ramp = (2.0 * static_cast<double>(i) + 1.0 - nd) / nd;
-        s.u[i] = par > 0.0 ? 1.0 : ramp;
-    }
-    enforce_parity(s.u);
+    s.u = radial_detail::parity_seed(n, par);
     radial_detail::normalize_u(s.u, g.h());
     for (int it = 0; it < 4; ++it) {
         radial_detail::shifted_thomas_solve(ham, sigma, s.u);
-        enforce_parity(s.u);
+        radial_detail::enforce_parity(s.u, par);
         radial_detail::normalize_u(s.u, g.h());
     }
     // Sign convention: positive on the leading inner lobe (immune to outer-wall

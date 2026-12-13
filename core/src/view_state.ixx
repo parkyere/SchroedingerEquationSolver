@@ -1,5 +1,10 @@
 module;
 #include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstring>
+#include <span>
+#include <vector>
 export module ses.view_state;
 
 // Shell view state behind the F / [ ] hotkeys and their panel widgets: flow
@@ -9,7 +14,7 @@ export module ses.view_state;
 
 export namespace ses {
 
-// Streakline advection step per rendered frame (au): x1 readable-crawl
+// Streakline advection step per ticked frame (au): x1 readable-crawl
 // baseline scaled by the pacing dial (tracer speed tracks sim speed).
 inline constexpr double kFlowCrawlDt = 0.18;
 
@@ -21,16 +26,65 @@ inline constexpr double flow_advect_dt(int time_scale) noexcept {
 // animating flow streaks AND in-flight overlay curves (photon streaks) must
 // break the freeze, or their motion smears into the average.
 inline constexpr bool accumulate_frame(bool scene_static, bool flow_animating,
-                                       int overlay_curves) noexcept {
-    return scene_static && !flow_animating && overlay_curves == 0;
+                                       int moving_overlays) noexcept {
+    return scene_static && !flow_animating && moving_overlays == 0;
 }
 
-// Nucleus-ball opacity dial: 1 = opaque (the ball ends the ray march), 0 =
-// no ball and no shell.
-inline constexpr double kMarkerOpacityMin = 0.0;
+struct OverlayCurveView {
+    std::span<const float> xyz;
+    std::span<const float> rgba;  // per-vertex colour, empty = tint
+    std::array<float, 4> tint{};
+    bool fill = false;
+};
+
+// Did the overlay polylines change since the previous call? Compares contents,
+// so no producer has to report its edits. Ask only on frames that would
+// otherwise accumulate: any other frame restarts the average anyway.
+class OverlayMotion {
+public:
+    bool moved(std::span<const OverlayCurveView> curves) {
+        if (std::ranges::equal(seen_, curves, same)) {
+            return false;
+        }
+        seen_.resize(curves.size());
+        for (std::size_t i = 0; i < curves.size(); ++i) {
+            const OverlayCurveView& c = curves[i];
+            seen_[i].xyz.assign(c.xyz.begin(), c.xyz.end());
+            seen_[i].rgba.assign(c.rgba.begin(), c.rgba.end());
+            seen_[i].tint = c.tint;
+            seen_[i].fill = c.fill;
+        }
+        return true;
+    }
+
+private:
+    struct Seen {
+        std::vector<float> xyz;
+        std::vector<float> rgba;
+        std::array<float, 4> tint{};
+        bool fill = false;
+    };
+
+    // Bytewise: a NaN vertex must not read as perpetual motion.
+    static bool same_bytes(std::span<const float> a, std::span<const float> b) {
+        return a.size() == b.size() &&
+               (a.empty() ||
+                std::memcmp(a.data(), b.data(), a.size_bytes()) == 0);
+    }
+    static bool same(const Seen& s, const OverlayCurveView& c) {
+        return s.fill == c.fill && s.tint == c.tint &&
+               same_bytes(s.xyz, c.xyz) && same_bytes(s.rgba, c.rgba);
+    }
+
+    std::vector<Seen> seen_;
+};
+
+// Nucleus-ball opacity dial.
+inline constexpr double kMarkerOpacityMin = 0.0;  // no ball and no shell
+inline constexpr double kMarkerOpacityMax = 1.0;  // the ball ends the ray march
 
 inline constexpr double clamp_marker_opacity(double a) noexcept {
-    return std::clamp(a, kMarkerOpacityMin, 1.0);
+    return std::clamp(a, kMarkerOpacityMin, kMarkerOpacityMax);
 }
 
 struct ViewState {

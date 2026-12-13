@@ -96,14 +96,16 @@ public:
         // not a rung check: a-dag adds ~2B on the coherent orbit (only B on
         // eigenstates). CONTRACT: landau2d_director_test
         // LadderRefusesPastTheLatticeBand.
-        const double e_cur = prop_->energy(psi_);
         const double e_next = prop_->energy(next);
         if (up) {
             const double h = phys_grid_.x.spacing();
-            if (e_next > 0.30 / (h * h)) {
+            // Cyclotron radius + two packet widths, inside the absorber frame.
+            const double reach =
+                std::sqrt(2.0 * e_next) / b_ + 2.0 / std::sqrt(b_);
+            if (e_next > 0.30 / (h * h) || reach > kLd2dBox - kLd2dEdgeW) {
                 return false;
             }
-        } else if (e_cur - e_next < 0.05 * b_) {
+        } else if (energy_ - e_next < 0.05 * b_) {
             // a removes no clean quantum: coherent state is ~eigen of a
             // (a|alpha> = alpha|alpha>).
             return false;
@@ -112,10 +114,12 @@ public:
         eng_dirty_ = true;  // psi_ replaced on the CPU: re-upload before stepping
         peak_ = 0.0;  // a new state: measure() snaps the normalizer to it
         measure();
+        energy_ = e_next;
         trail_.clear();
         push_trail();
         antipode_dist_ = -1.0;
         closure_dist_ = -1.0;
+        crossings_armed_ = false;
         dirt_.mark_all_dirty();
         return true;
     }
@@ -123,8 +127,8 @@ public:
     // ---- lifecycle ----
     const ses::Grid3D& grid() const override { return disp_grid_; }
     // Peierls scene (uniform B): the GPU port is ses_vk::Lattice2DEngine
-    // (vkcheck-certified). The CPU prop_ stays for the link-resolved energy in
-    // measure() and as the fallback; only the propagation moves to the GPU.
+    // (vkcheck-certified). The CPU prop_ stays for the link-resolved energy
+    // and as the fallback; only the propagation moves to the GPU.
     void init_compute(ses_vk::DeviceContext& ctx, bool device_ok,
                       std::int64_t /*free_vram*/) override {
         compute_attempted_ = true;
@@ -211,6 +215,7 @@ public:
                 push_trail();
                 record_crossings();
             }
+            energy_ = prop_->energy(psi_);
             dirt_.mark_display();
             dirt_.staging_dirty = true;
         }
@@ -337,16 +342,18 @@ private:
         pending_steps_ = 0;
         antipode_dist_ = -1.0;
         closure_dist_ = -1.0;
+        crossings_armed_ = true;
         trail_.clear();
         peak_ = 0.0;  // a fresh packet: measure() snaps the normalizer to it
         measure();
+        energy_ = prop_->energy(psi_);
         push_trail();
         rebuild_orbit_overlay();
         eng_dirty_ = true;  // psi_ rebuilt on the CPU: re-upload before stepping
         dirt_.mark_all_dirty();
     }
 
-    // Centroid, energy and the display normalizer in one pass. peak_ follows
+    // Centroid and the display normalizer in one pass. peak_ follows
     // the density like the other 2D scenes (rises at once, decays by
     // kPeakDecay per call), so a breathing packet keeps its brightness.
     void measure() {
@@ -354,42 +361,24 @@ private:
         double my = 0.0;
         double den = 0.0;
         double pk = 0.0;
-        double e_hop = 0.0;
-        double e_site = 0.0;
-        const double hx = phys_grid_.x.spacing();
-        const double hy = phys_grid_.y.spacing();
-        const double tx = 0.5 / (hx * hx);
-        const double ty = 0.5 / (hy * hy);
         for (int j = 0; j < kLd2dN; ++j) {
             for (int i = 0; i < kLd2dN; ++i) {
-                const std::complex<double> z = psi_(i, j, 0);
-                const double w = std::norm(z);
+                const double w = std::norm(psi_(i, j, 0));
                 pk = std::max(pk, w);
                 mx += phys_grid_.x.coord(i) * w;
                 my += phys_grid_.y.coord(j) * w;
                 den += w;
-                e_site += 2.0 * (tx + ty) * w;
-                if (i + 1 < kLd2dN) {
-                    e_hop += -tx * 2.0 *
-                             (std::conj(z) * prop_->link_x(i, j) *
-                              psi_(i + 1, j, 0))
-                                 .real();
-                }
-                if (j + 1 < kLd2dN) {
-                    e_hop += -ty * 2.0 *
-                             (std::conj(z) * prop_->link_y(i, j) *
-                              psi_(i, j + 1, 0))
-                                 .real();
-                }
             }
         }
         mean_[0] = mx / den;
         mean_[1] = my / den;
-        energy_ = (e_hop + e_site) / den;
         peak_ = std::max(pk, kPeakDecay * peak_);
     }
 
     void record_crossings() {
+        if (!crossings_armed_) {
+            return;
+        }
         const double pi = std::numbers::pi;
         const double period = 2.0 * pi / b_;
         const double r = radius_pred();
@@ -449,7 +438,8 @@ private:
     double center_[2] = {0.0, 0.0};
     double antipode_dist_ = -1.0;
     double closure_dist_ = -1.0;
-    double energy_ = 0.0;
+    bool crossings_armed_ = false;  // launched orbit only, not a laddered state
+    double energy_ = 0.0;  // <H> of psi_, per batch (mean_n)
     double peak_ = 1.0;
     double sim_time_ = 0.0;
     int pending_steps_ = 0;

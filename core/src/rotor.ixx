@@ -38,6 +38,7 @@ inline Vec3d rotate_about(Vec3d v, Vec3d k, double th) noexcept {
 }
 
 inline constexpr int kJScanMax = 100000;  // centrifugal-cap scan guard
+inline constexpr double kKickSlack = 1e-3;  // hbar; egg-box residue << this << 1
 
 }  // namespace rotor_detail
 
@@ -57,12 +58,14 @@ inline double rotor_period(const RigidRotor& r) noexcept {
 }
 
 // L += dJ axis, projected perpendicular to n. Refused (false, L untouched)
-// when |L| would exceed l_max AND grow -- slowing down is always allowed.
+// when |L| would exceed l_max + kKickSlack AND grow, or is NaN -- slowing down
+// is always allowed.
 inline bool rotor_kick(RigidRotor& r, Vec3d axis, double dJ,
                        double l_max = std::numeric_limits<double>::infinity()) {
     const Vec3d next = rotor_detail::perp_to(r.L + dJ * axis, r.n);
     const double after = length(next);
-    if (after > l_max && after > length(r.L)) {
+    if (!(after <= l_max + rotor_detail::kKickSlack) &&
+        !(after <= length(r.L))) {
         return false;
     }
     r.L = next;
@@ -70,10 +73,10 @@ inline bool rotor_kick(RigidRotor& r, Vec3d axis, double dJ,
 }
 
 // Kick-drift-kick on the sphere with ONE torque sample for both half-kicks
-// (exact for constant tau, first order in tau(t) -- not velocity-Verlet):
-// half-kick, EXACT rotation of n about omega,
-// half-kick; L re-projected perpendicular to the new axis. Free rotation is
-// exact for any dt (a torque enters only through the half-kicks).
+// (first order in tau(t) -- not velocity-Verlet): half-kick, EXACT rotation of
+// n about omega, half-kick; L re-projected perpendicular to the new axis.
+// Exact for any dt when tau = 0 or constant along L, O(dt^2) for other
+// constant tau.
 inline void rotor_step(RigidRotor& r, Vec3d tau, double dt) {
     r.L = r.L + (0.5 * dt) * rotor_detail::perp_to(tau, r.n);
     const Vec3d w = rotor_omega(r);

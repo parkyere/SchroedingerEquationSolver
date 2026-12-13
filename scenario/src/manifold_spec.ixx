@@ -1,6 +1,10 @@
 module;
+#include <array>
+#include <complex>
+#include <cstddef>
 #include <iterator>
 export module ses.scenario.manifold_spec;
+import ses.measurement;
 
 
 // n = 6 box-critical on the +-80 Bohr grid; first five indices frozen (selftests).
@@ -83,9 +87,63 @@ inline constexpr int state_n(int idx) {
            kLevelSpec[kStateSpec[idx].level].k + 1;
 }
 
+// The level's -m slot (idx itself at m = 0).
+inline constexpr int m_partner(int idx) {
+    int j = 0;
+    while (kStateSpec[j].level != kStateSpec[idx].level ||
+           kStateSpec[j].m != -kStateSpec[idx].m) {
+        ++j;
+    }
+    return j;
+}
+
+// Amplitudes over kStateSpec: on its real orbitals, or (signed) with slot i
+// holding |n, l, m = kStateSpec[i].m>, the L_z eigenstate.
+using ManifoldAmplitudes = std::array<std::complex<double>, kNumStates>;
+
+inline ManifoldAmplitudes to_signed_m(const ManifoldAmplitudes& c) {
+    ManifoldAmplitudes a = c;
+    for (int i = 0; i < kNumStates; ++i) {
+        if (kStateSpec[i].m <= 0) {
+            continue;
+        }
+        const std::size_t cos_i = static_cast<std::size_t>(i);
+        const std::size_t sin_i = static_cast<std::size_t>(m_partner(i));
+        const ses::SignedM s = ses::signed_m_amplitudes(c[cos_i], c[sin_i]);
+        a[cos_i] = s.plus;
+        a[sin_i] = s.minus;
+    }
+    return a;
+}
+
+inline ManifoldAmplitudes from_signed_m(const ManifoldAmplitudes& a) {
+    ManifoldAmplitudes c = a;
+    for (int i = 0; i < kNumStates; ++i) {
+        if (kStateSpec[i].m <= 0) {
+            continue;
+        }
+        const std::size_t cos_i = static_cast<std::size_t>(i);
+        const std::size_t sin_i = static_cast<std::size_t>(m_partner(i));
+        const ses::RealPair plus = ses::pair_from_signed_m(a[cos_i], +1);
+        const ses::RealPair minus = ses::pair_from_signed_m(a[sin_i], -1);
+        c[cos_i] = plus.c_cos + minus.c_cos;
+        c[sin_i] = plus.c_sin + minus.c_sin;
+    }
+    return c;
+}
+
 // Size derived, then pinned: a short table would silently zero-fill (name
 // nullptr). Sparse enum anchors: a reorder/insert must fail HERE, not at runtime.
 static_assert(std::size(kStateSpec) == kNumStates);
+// Compile time proves the table m-complete (m_partner would run off it).
+static_assert([] {
+    for (int i = 0; i < kNumStates; ++i) {
+        if (m_partner(m_partner(i)) != i) {
+            return false;
+        }
+    }
+    return true;
+}());
 static_assert(state_n(k4S) == 4 && kStateSpec[k4S].l == 0 &&
               kStateSpec[k4S].m == 0);
 static_assert(state_n(k4F0) == 4 && kStateSpec[k4F0].l == 3 &&

@@ -65,6 +65,9 @@ constexpr double kAuToVPerM = 5.14220674e11;  // au E-field -> V/m
 constexpr double kRotateKeyStep = std::numbers::pi / 12.0;  // X/Y/Z keys, 15 deg
 // Below this <H> the 1s counts as genuinely cooled (grid 1s ~ -0.5 Ha).
 constexpr double kCooled1sMaxE = -0.35;  // Ha
+// Relax targets' binding energies 1/(2 n^2), Ha.
+constexpr double kBindingN1 = 0.5;
+constexpr double kBindingN2 = 0.125;
 // Projection-index l cap, derived from the manifold spec (6h -> 5).
 inline constexpr int manifold_l_max() {
     int m = 0;
@@ -141,6 +144,7 @@ public:
                 gpu_ok_ = false;
                 decay_on_ = false;
                 atlas_done_ = true;
+                clear_fields();
                 return;
             }
             // Radial solve up front (bound manifold n <= 6, 91 states); the 3D
@@ -174,6 +178,7 @@ public:
         } else {
             decay_on_ = false;  // jump trials are GPU-only
             atlas_done_ = true;
+            clear_fields();
         }
     }
 
@@ -206,13 +211,13 @@ public:
             return;
         }
         if (use_gpu_path() && bridge_cpu_state()) {
-            // Projective ENERGY measurement (Key E): sample n from
-            // P_n=|<phi_n|psi>|^2 and collapse; the deficit 1-sum(P_n) is the
-            // continuum (n=-1).
+            // Projective (n, l, m) measurement (Key E): sample from
+            // P = |<n,l,m|psi>|^2 and collapse; the deficit 1 - sum(P) is
+            // the continuum (-1).
             if (pending_energy_measure_) {
                 pending_energy_measure_ = false;
                 if (const std::optional<int> got =
-                        measure_energy_collapse(atom_)) {
+                        measure_nlm_collapse()) {
                     // Before the flush: it runs only with the drive off.
                     laser_pol_ = LaserPol::Off;
                     const int n = *got;
@@ -226,8 +231,7 @@ public:
                         }
                         write_display_texture();
                         last_measure_ = strf(
-                            "{} (E {:.3f} eV)",
-                            kStateSpec[static_cast<std::size_t>(n)].name,
+                            "{} (E {:.3f} eV)", signed_m_label(n),
                             atom_.state_energy(n) * kHaToEv);
                     } else {
                         const ses_vk::Engine::NormPeak np =
@@ -277,7 +281,7 @@ public:
         if (solving()) {
             return;
         }
-        if (use_gpu_path() && !ensure_relax_tables()) {
+        if (use_gpu_path() && !prepare_relax(kBindingN1)) {
             return;  // no tables, no imaginary time
         }
         free_deflation_buffers();
@@ -329,6 +333,7 @@ public:
         stepping_ = BaseStepping::RealTime;
         free_deflation_buffers();
         drop_relax_tables();
+        set_relax_binding(kBindingN1);
         laser_pol_ = LaserPol::Off;
         fields_.e0 = 0.0;
         fields_.b = 0.0;
@@ -369,7 +374,7 @@ public:
         stage_active_view();
     }
 
-    // Projective ENERGY measurement (Key E): deferred to run_frame's compute
+    // Projective (n, l, m) measurement (Key E): deferred to run_frame's compute
     // half. Needs the manifold. The outcome, not the request, ends the drive
     // and any relax.
     void measure_energy_now() override {
@@ -529,16 +534,13 @@ public:
             // Drive the GRID resonance: the coarse-grid 1s has a cusp gap and a
             // relaxed 1s sits ~0.03 Ha below a synthesized one, so prefer the
             // cooled <H>, else the h-audit grid energy. "Cooled" means at
-            // least as cold as the synthesized 1s: relax_energy_display_
-            // follows every ITP estimate, and an aborted relax (~-0.42) would
-            // detune the carrier by ~0.08 Ha against Omega_R = 0.04.
+            // least as cold as the synthesized 1s: cooled_1s_e_ follows every
+            // 1s ITP estimate, and an aborted relax (~-0.42) would detune the
+            // carrier by ~0.08 Ha against Omega_R = 0.04.
             const double e_synth = grid_energy_1s_ != 0.0
                                        ? grid_energy_1s_
                                        : atom_.state_energy(kS1);
-            const double e_1s = (relax_energy_display_ < kCooled1sMaxE &&
-                                 relax_energy_display_ <= e_synth)
-                                    ? relax_energy_display_
-                                    : e_synth;
+            const double e_1s = std::min(cooled_1s_e_, e_synth);
             laser_omega_ = atom_.state_energy(kP2Z) - e_1s;
             laser_e0_ = atom_.dipole_z() > 0.0 ? kRabiTargetOmega / atom_.dipole_z() : 0.0;
             rabi_peak_ = 0.0;
@@ -580,14 +582,17 @@ public:
         }
     }
 
-    // Static uniform E-field along the E axis (au), SIGNED; 0 = off. GPU
-    // cloud/real-time; the laser, if on, takes precedence.
+    // Static uniform E-field along the E axis (au), SIGNED; 0 = off. Adds to
+    // the laser's field when both are on.
     void set_efield_e0(double e0) override {
+        if (!fields_act() || !std::isfinite(e0)) {
+            return;
+        }
         fields_.e0 = e0;
-        upload_field_tables();  // fold E*x_axis into the half-potential (with diamag if B on)
         if (fields_.e_active() && !solving()) {
             leave_relax();  // let the field actually act
         }
+        upload_field_tables();  // fold E*x_axis into the half-potential (with diamag if B on)
         title_dirty_ = true;
     }
     double efield_e0() const override { return fields_.e0; }
@@ -598,14 +603,17 @@ public:
     // rotation.
     double bfield_b() const override { return fields_.b; }
     void set_bfield_b(double b) override {
+        if (!fields_act() || !std::isfinite(b)) {
+            return;
+        }
         fields_.b = b;
         if (fields_.b_active()) {
             laser_pol_ = LaserPol::Off;  // mutually exclusive (see toggle_laser)
+            if (!solving()) {
+                leave_relax();
+            }
         }
         upload_field_tables();
-        if (fields_.b_active() && !solving()) {
-            leave_relax();
-        }
         title_dirty_ = true;
     }
 
@@ -677,8 +685,8 @@ public:
     double ionized_fraction() const override {
         return std::max(0.0, 1.0 - bound_survival_);
     }
-    // Most recent energy measurement: eigenstate index, -1 outside manifold, -2
-    // none yet.
+    // Most recent Key E outcome: |n, l, m = kStateSpec[i].m> as i, -1 outside
+    // manifold, -2 none yet.
     int last_measured_index() const override { return last_measured_index_; }
     // <z> of the current cloud (bridges GPU->CPU first); the Stark polarization
     // hook.
@@ -752,14 +760,14 @@ public:
     // Norm-exact three-shear on the live state; refused while relaxing/ITP
     // (rotation would fight the cooling target).
     void rotate_state(int axis, double theta) override {
-        if (axis < 0 || axis > 2 || !(std::abs(theta) < std::numbers::pi) ||
+        if (solving() || axis < 0 || axis > 2 ||
+            !(std::abs(theta) < std::numbers::pi) ||
             stepping_ != BaseStepping::RealTime) {
             return;
         }
-        if (use_gpu_path()) {
+        if (use_gpu_path() && bridge_cpu_state()) {
             engine_.wait_async();
             engine_.rotate_axis_shear(axis, theta);
-            cpu_is_truth_ = false;
             write_display_texture();
         } else {
             ses::Field3D rotated = sim_.psi();
@@ -799,8 +807,16 @@ public:
                   mode_ == BaseViewMode::Cloud ? "cloud" : "surface",
                   stepping_label,
                   use_gpu_path() ? "gpu 256^3" : "cpu 256^3");
-        if (stepping_ == BaseStepping::RealTime && !solving()) {
-            s += strf("  emit P = {:.2e} au", radiated_power_);
+        if (stepping_ == BaseStepping::RealTime && use_gpu_path() &&
+            !solving()) {
+            // r_ddot = -<grad V> - <v> x B: no <v> readback, no number.
+            if (fields_.b_active()) {
+                s += "  emit P n/a (B on)";
+            } else if (std::isnan(radiated_power_)) {
+                s += "  emit P n/a";
+            } else {
+                s += strf("  emit P = {:.2e} au", radiated_power_);
+            }
         }
         if (solving() && synth_next_ < kNumStates) {
             s += strf("  solving atom: {} ({}/{})",
@@ -808,9 +824,14 @@ public:
                       kNumStates);
         }
         if (decay_on_ && !atom_.channels().empty()) {
-            s += strf("  decay ON: tau(2p) {:.2e} au, tau(2s) {:.2e} au, x{:.1e}, photons {}",
-                      atom_.lifetime_of(kP2Z), atom_.lifetime_of(kS2),
-                      atom_.accel_display(), photon_count_);
+            const auto tau = [this](int state) {
+                const std::optional<double> t = atom_.lifetime_of(state);
+                return t ? strf("{:.2e} au", *t)
+                         : std::string("metastable (E1)");
+            };
+            s += strf("  decay ON: tau(2p) {}, tau(2s) {}, x{:.1e}, photons {}",
+                      tau(kP2Z), tau(kS2), atom_.accel_display(),
+                      photon_count_);
             if (!last_jump_.empty()) {
                 s += strf(", last {}", last_jump_.c_str());
             }
@@ -820,7 +841,7 @@ public:
                       laser_pol_ == LaserPol::Z ? "Z" : "X", laser_omega_,
                       laser_e0_, pop_ground_, pop_excited_);
         }
-        if (fields_.e_active() && laser_pol_ == LaserPol::Off) {
+        if (fields_.e_active()) {
             s += strf("  E-field {}: {:+.4f} au ({:.2e} V/m)",
                       FieldControl::axis_name(fields_.e_axis), fields_.e0,
                       fields_.e0 * kAuToVPerM);
@@ -854,6 +875,7 @@ private:
 
     void on_leave_relax() override {
         free_deflation_buffers();
+        set_relax_binding(kBindingN1);  // what the collapse flushes run in
         if (!decay_on_) {
             drop_relax_tables();
         }
@@ -866,23 +888,88 @@ private:
         pending_partial_ = b;
     }
 
+    // Key E: Born-sample |n, l, signed m> -- {H, L^2, L_z} commute, so an L_z
+    // eigenstate survives -- and collapse onto it; -1 = outside the manifold
+    // (projected OUT), nullopt = no projection or no rebuild: psi untouched.
+    std::optional<int> measure_nlm_collapse() {
+        if (!engine_.project_psi()) {
+            return std::nullopt;
+        }
+        ManifoldAmplitudes amp{};
+        for (int s = 0; s < kNumStates; ++s) {
+            amp[static_cast<std::size_t>(s)] =
+                atom_.project_state_amplitude(engine_, s);
+        }
+        amp = to_signed_m(amp);
+        std::vector<double> prob(amp.size());
+        std::transform(amp.begin(), amp.end(), prob.begin(),
+                       [](std::complex<double> a) { return std::norm(a); });
+        clear_projection_deficit(prob);
+        std::uniform_real_distribution<double> uniform(0.0, 1.0);
+        const int got = ses::sample_energy_eigenstate(prob, uniform(rng_));
+        if (got < 0) {
+            project_manifold_out(atom_);
+        } else if (kStateSpec[got].m == 0) {
+            if (!atom_.collapse_onto(engine_, got)) {
+                return std::nullopt;
+            }
+        } else {
+            ManifoldAmplitudes keep{};
+            keep[static_cast<std::size_t>(got)] = 1.0;
+            if (!superpose_manifold(from_signed_m(keep))) {
+                return std::nullopt;
+            }
+        }
+        leave_relax();
+        if (!decay_on_) {
+            drop_relax_tables();
+        }
+        new_state();
+        return got;
+    }
+
+    // "2p m=+1"; the orbital's own name at m = 0.
+    static std::string signed_m_label(int idx) {
+        const StateSpec& sp = kStateSpec[idx];
+        return sp.m == 0 ? std::string(sp.name)
+                         : strf("{}{} m={:+}", state_n(idx), "spdfgh"[sp.l],
+                                sp.m);
+    }
+
+    // fp32 projection rounding on a fully bound state is not a continuum:
+    // a deficit under 1e-4 is renormalized away.
+    static void clear_projection_deficit(std::vector<double>& prob) {
+        double sum = 0.0;
+        for (const double p : prob) {
+            sum += p;
+        }
+        if (sum > 0.0 && 1.0 - sum <= 1e-4) {
+            const double inv = 1.0 / sum;
+            for (double& p : prob) {
+                p *= inv;
+            }
+        }
+    }
+
     // Partial projective measurement: Born-sample ONE quantum number (n, l, or
     // signed m via the real-pair L_z recombination) and rebuild psi from the
     // kept amplitudes. The 1-sum deficit samples the continuum verdict
-    // (project_manifold_out). A failed projection cancels it; a made one
-    // ends the drive and any relax.
+    // (project_manifold_out). A failed projection or rebuild cancels it; a
+    // made one ends the drive and any relax.
     void run_partial_measure(PartialBasis basis) {
         if (!engine_.project_psi()) {
             cancel_measurement();
             return;
         }
-        leave_relax();  // observe, then let H evolve it
-        laser_pol_ = LaserPol::Off;
         std::array<std::complex<double>, kNumStates> amp{};
         for (int s = 0; s < kNumStates; ++s) {
             amp[static_cast<std::size_t>(s)] =
                 atom_.project_state_amplitude(engine_, s);
         }
+        const auto observed = [this] {  // then let H evolve it
+            leave_relax();
+            laser_pol_ = LaserPol::Off;
+        };
         // Outcome keys: n -> 0..5 (n-1), l -> 0..5, signed m -> 0..10 (m+5).
         constexpr int kPartialKeys = 11;
         std::vector<double> prob(kPartialKeys, 0.0);
@@ -900,7 +987,7 @@ private:
                     if (sp.m == 0) {
                         prob[5] += p;  // M = 0
                     } else if (sp.m > 0) {
-                        const int partner = sin_partner(s);
+                        const int partner = m_partner(s);
                         const ses::SignedM a = ses::signed_m_amplitudes(
                             amp[static_cast<std::size_t>(s)],
                             amp[static_cast<std::size_t>(partner)]);
@@ -914,22 +1001,14 @@ private:
                     break;  // unreachable (queue gate)
             }
         }
-        double prob_sum = 0.0;
-        for (const double p : prob) {
-            prob_sum += p;
-        }
-        if (prob_sum > 0.0 && 1.0 - prob_sum <= 1e-4) {
-            const double inv = 1.0 / prob_sum;
-            for (double& p : prob) {
-                p *= inv;
-            }
-        }
+        clear_projection_deficit(prob);
         std::uniform_real_distribution<double> uniform(0.0, 1.0);
         // Born-sample the key; the 1 - sum deficit -> -1 (same sampler as
         // the Key-E energy measurement).
         const int key = ses::sample_energy_eigenstate(prob, uniform(rng_));
         if (key < 0) {
             // Fell into the deficit: continuum / untracked.
+            observed();
             project_manifold_out(atom_);
             new_state();
             const ses_vk::Engine::NormPeak np = engine_.norm_and_peak();
@@ -964,7 +1043,7 @@ private:
                         keep[static_cast<std::size_t>(s)] =
                             amp[static_cast<std::size_t>(s)];
                     } else if (sp.m > 0 && sp.m == std::abs(m_kept)) {
-                        const int partner = sin_partner(s);
+                        const int partner = m_partner(s);
                         const ses::SignedM a = ses::signed_m_amplitudes(
                             amp[static_cast<std::size_t>(s)],
                             amp[static_cast<std::size_t>(partner)]);
@@ -980,7 +1059,11 @@ private:
                     break;
             }
         }
-        rebuild_psi_from(keep);
+        if (!rebuild_psi_from(keep)) {
+            cancel_measurement();
+            return;
+        }
+        observed();
         const double p_key = prob[static_cast<std::size_t>(key)];
         switch (basis) {
             case PartialBasis::NShell:
@@ -1000,27 +1083,17 @@ private:
         }
     }
 
-    // The sin-type partner (same level, m = -m) of a cos-type state.
-    static int sin_partner(int s) {
-        const StateSpec& sp = kStateSpec[static_cast<std::size_t>(s)];
-        for (int j = 0; j < kNumStates; ++j) {
-            const StateSpec& sj = kStateSpec[static_cast<std::size_t>(j)];
-            if (sj.level == sp.level && sj.m == -sp.m) {
-                return j;
-            }
-        }
-        return s;  // unreachable: the table is m-complete per level
-    }
-
     // psi <- sum keep[s] |s>, renormalized. Rotate the global phase so the
     // anchor coefficient is real (engine scale() is real), overwrite psi with
-    // the anchor, then add the rest.
-    void rebuild_psi_from(const std::array<std::complex<double>, kNumStates>& keep) {
+    // the anchor, then add the rest. False = nothing synthesized, psi kept.
+    [[nodiscard]] bool rebuild_psi_from(
+        const std::array<std::complex<double>, kNumStates>& keep) {
         if (!superpose_manifold(keep)) {
-            return;  // empty subspace cannot be sampled (prob > 0 gate)
+            return false;
         }
         new_state();
         write_display_texture();
+        return true;
     }
 
     // MCWF no-jump damping: psi += (e^{-gamma_n dt/2}-1) c_n |n> per occupied
@@ -1110,15 +1183,17 @@ private:
         }
         if (damped) {
             const ses_vk::Engine::NormPeak np = engine_.norm_and_peak();
+            if (!(np.sum > 0.0)) {
+                norm_baseline_ -= damp_loss;  // the next tally must not count it
+                return;
+            }
             // Ionization tally: back out the known H_eff loss so this renorm
             // launders only the damping, not absorbed flux.
             if (absorber_on_ && norm_baseline_ > 0.0) {
                 bound_survival_ *= ses::bound_survival_ratio(
                     np.sum, damp_loss, norm_baseline_);
             }
-            if (np.sum > 0.0) {
-                engine_.scale(static_cast<float>(1.0 / std::sqrt(np.sum)));
-            }
+            engine_.scale(static_cast<float>(1.0 / std::sqrt(np.sum)));
             norm_baseline_ = 1.0;
         }
     }
@@ -1150,17 +1225,28 @@ private:
             } else if (np.sum > 0.0) {
                 norm_baseline_ = np.sum;
             }
-            // Semiclassical radiated power via the GPU mean-force reduction
-            // (4 KB readback); ~0 for a stationary eigenstate.
-            radiated_power_ = ses::larmor_power(engine_.mean_force());
+            // Semiclassical radiated power, d_ddot = <grad V> + E0 cos(w t) e
+            // (GPU mean-force reduction, 4 KB readback; the drive is a kick,
+            // not in its V); ~0 for a stationary eigenstate.
+            const double e_t =
+                laser_pol_ == LaserPol::Off
+                    ? 0.0
+                    : laser_e0_ * std::cos(laser_omega_ * sim_time());
+            radiated_power_ =
+                fields_.b_active()
+                    ? std::numeric_limits<double>::quiet_NaN()
+                    : ses::larmor_power(engine_.mean_force() +
+                                        e_t * laser_axis());
         }
+        // Only Cloud draws the display volume; the way back to it rewrites it.
+        const ses_vk::StepFlags flags{
+            .absorb = absorber_on_, .bridge = mode_ == BaseViewMode::Cloud};
         if (laser_pol_ != LaserPol::Off) {
             // Same clock that credits gpu_time_, so the carrier phase cos(w t)
             // stays continuous across batches/pauses.
             const ses::DipoleDrive d{laser_axis(), laser_e0_, laser_omega_};
-            engine_.driven_step(d, sim_.time() + gpu_time_, sim_.dt(),
-                                pending_gpu_steps_,
-                                {.absorb = absorber_on_, .bridge = true});
+            engine_.driven_step(d, sim_time(), sim_.dt(),
+                                pending_gpu_steps_, flags);
         } else if (fields_.b_active()) {
             // Minimal-coupling magnetic step: static E + diamagnetic already
             // folded into the half-potential; the paramagnetic L_axis is the
@@ -1168,15 +1254,13 @@ private:
             // -B precesses the other way.
             engine_.magnetic_step(fields_.b_axis,
                                   0.5 * fields_.b * (0.5 * sim_.dt()),
-                                  pending_gpu_steps_,
-                                  {.absorb = absorber_on_, .bridge = true});
+                                  pending_gpu_steps_, flags);
         } else {
             // Static E-field (if any) is folded into the half-potential, so a
             // plain step polarizes / field-ionizes correctly. ASYNC: the batch
             // overlaps this frame's render (which samples the PREVIOUS volume);
             // next frame's run_frame waits and flips.
-            engine_.step_async(pending_gpu_steps_,
-                               {.absorb = absorber_on_, .bridge = true});
+            engine_.step_async(pending_gpu_steps_, flags);
         }
         // Time credited where steps EXECUTE, so a stalled paint cannot desync
         // the clock from the state.
@@ -1252,6 +1336,7 @@ private:
             stepping_ = BaseStepping::Relaxing;  // deflation is GPU-only
         }
         laser_pol_ = LaserPol::Off;
+        clear_fields();
         if (device_alive) {
             free_deflation_buffers();
             if (mcwf_scratch_ >= 0) {
@@ -1274,6 +1359,9 @@ private:
                                               pending_gpu_steps_)
                 : engine_.relax_step(pending_gpu_steps_);
         relax_energy_display_ = stats.energy;
+        if (stepping_ == BaseStepping::Relaxing) {
+            record_cooled_1s(stats.energy);
+        }
         if (stats.peak > 0.0) {
             peak_ = stats.peak;
         }
@@ -1305,7 +1393,7 @@ private:
             return;  // deflation runs on the GPU path only; view untouched
         }
         force_cloud_view();  // ahead of the tables: they get the freed VRAM
-        if (!ensure_relax_tables()) {
+        if (!prepare_relax(kBindingN2)) {
             return;
         }
         // Deflation set: OWNED transient fp32 buffers, freed at auto-complete /
@@ -1327,7 +1415,8 @@ private:
                                  "relax not started\n",
                          label);
             free_deflation_buffers();
-            if (!decay_on_ && stepping_ == BaseStepping::RealTime) {
+            refuse_relax();  // the one it replaces lost its set and tables
+            if (!decay_on_) {
                 drop_relax_tables();
             }
             return;
@@ -1404,24 +1493,66 @@ private:
         uploaded_b_ = fields_.b;
         uploaded_e_axis_ = fields_.e_axis;
         uploaded_b_axis_ = fields_.b_axis;
-        // Relax/flush tables must ride the SAME effective potential; resident
-        // stale tables are dropped (never mid-relax: tables in use). With the
-        // fields back at zero v is the bare V that sim_ already serves.
-        if (fields_.any_active()) {
-            v_eff_ = std::move(v);
-        } else {
-            std::vector<double>().swap(v_eff_);
-        }
-        if (stepping_ == BaseStepping::RealTime) {
-            drop_relax_tables();
+        // Resident relax/flush tables are the old V's; a relax that goes on
+        // (field back to 0, axis click) gets the new ones.
+        std::vector<double>().swap(v_relax_);
+        drop_relax_tables();
+        if (stepping_ != BaseStepping::RealTime && !ensure_relax_tables()) {
+            leave_relax();
         }
     }
 
     // Field-dressed relax target: imaginary time with E/B on must cool to the
-    // POLARIZED / diamagnetically-squeezed ground, not the bare one.
+    // POLARIZED / diamagnetically-squeezed ground, not the bare one. The E
+    // tilt saturates (relax_tilted_potential). Built on demand.
     const std::vector<double>& relax_potential() const override {
-        return fields_.any_active() && !v_eff_.empty() ? v_eff_
-                                                       : sim_.potential();
+        if (!fields_.any_active()) {
+            return sim_.potential();
+        }
+        if (v_relax_.empty()) {
+            v_relax_ = ses::diamagnetic_potential(
+                relax_tilted_potential(sim_.potential(), sim_.grid(),
+                                       fields_.e0, fields_.e_axis,
+                                       relax_binding_),
+                sim_.grid(), fields_.b, fields_.b_axis);
+        }
+        return v_relax_;
+    }
+
+    // The relax target's binding energy sets where the E tilt saturates.
+    void set_relax_binding(double binding) {
+        if (binding == relax_binding_) {
+            return;
+        }
+        relax_binding_ = binding;
+        if (fields_.e_active()) {
+            std::vector<double>().swap(v_relax_);
+            drop_relax_tables();
+        }
+    }
+
+    // Relax tables for a target of this binding energy. False = none, and a
+    // relax in progress has ended.
+    bool prepare_relax(double binding) {
+        set_relax_binding(binding);
+        if (ensure_relax_tables()) {
+            return true;
+        }
+        refuse_relax();
+        return false;
+    }
+    void refuse_relax() {
+        leave_relax();
+        set_relax_binding(kBindingN1);
+    }
+
+    // E and B act on the GPU path only; before init_compute a value waits for
+    // its upload.
+    bool fields_act() const { return gpu_ok_ || !compute_attempted_; }
+    void clear_fields() {
+        fields_.e0 = 0.0;
+        fields_.b = 0.0;
+        std::vector<double>().swap(v_relax_);
     }
 
     // Free the transient deflation buffers (synthesized at relax-start; a
@@ -1545,9 +1676,14 @@ private:
     }
     int ground_flush_index() const override { return kS1; }
     void after_collapse_flush(int target, double energy) override {
-        // A cooled 1s <H> is the laser's preferred resonance reference.
-        if (target == kS1 && energy < kCooled1sMaxE) {
-            relax_energy_display_ = energy;
+        if (target == kS1) {
+            record_cooled_1s(energy);
+        }
+    }
+    // The laser's preferred resonance reference: the field-free grid 1s.
+    void record_cooled_1s(double energy) {
+        if (!fields_.any_active() && energy < kCooled1sMaxE) {
+            cooled_1s_e_ = energy;
         }
     }
     void on_decay_jump(const ses::IntervalJump& j) override {
@@ -1602,9 +1738,9 @@ private:
     PartialBasis pending_partial_ = PartialBasis::None;
     int last_partial_outcome_ = kPartialOutcomeNone;  // sampled n, l, or m
 
-    // Effective potential (base + E tilt + diamagnetic) as uploaded; the
-    // relax_potential() hook serves it while a field is active.
-    std::vector<double> v_eff_;
+    // relax_potential()'s cache while a field is on (empty = to be built).
+    mutable std::vector<double> v_relax_;
+    double relax_binding_ = kBindingN1;  // of the relax in progress, else 1s
 
     // Quantum-jump bookkeeping (decay/flash/measure state lives in base).
     int last_measured_index_ = -2;  // last energy-measurement outcome
@@ -1626,6 +1762,7 @@ private:
     FieldControl fields_;
     double grid_energy_1s_ = 0.0;  // <H>_grid of 1s from the h-audit; the
                                    // laser drives THIS resonance (cusp gap)
+    double cooled_1s_e_ = 0.0;  // field-free ITP <H> of 1s; 0 = none yet
     double pop_ground_ = 0.0;
     double pop_excited_ = 0.0;
     double rabi_peak_ = 0.0;  // max P(2pz) since the laser came on

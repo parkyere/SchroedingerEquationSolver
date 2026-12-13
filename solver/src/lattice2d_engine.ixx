@@ -14,6 +14,7 @@ module;
 #include <complex>
 #include <cstdint>
 #include <cstring>
+#include <source_location>
 #include <vector>
 export module ses.vk.lattice2d_engine;
 export import ses.vk.device;
@@ -295,13 +296,18 @@ public:
     }
 
     // n real-time Strang steps in one submit; leaves state_ GPU-resident.
-    void step(int n) {
+    // False = the batch did not complete (a refused begin latches no
+    // device_lost): the caller must not advance its clock.
+    bool step(int n) {
+        if (n_cells_ == 0) {
+            return false;
+        }
         if (n <= 0) {
-            return;
+            return true;
         }
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
-            return;
+            return false;
         }
         VkCommandBuffer cb = shot.cb();
         for (int s = 0; s < n; ++s) {
@@ -312,7 +318,7 @@ public:
                 barrier_compute_to_compute(cb);
             }
         }
-        shot.submit_and_wait(*ctx_);
+        return shot.submit_and_wait(*ctx_);
     }
 
     // Run `nsteps` real-time steps in batched command buffers, tapping column
@@ -402,13 +408,17 @@ public:
     }
 
     // n imaginary-time steps, each renormalized to <psi|psi> = 1 (cell measure).
-    void relax(int n) {
+    // Same return contract as step().
+    bool relax(int n) {
+        if (n_cells_ == 0) {
+            return false;
+        }
         if (n <= 0) {
-            return;
+            return true;
         }
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
-            return;
+            return false;
         }
         VkCommandBuffer cb = shot.cb();
         const std::uint32_t groups = cell_groups();
@@ -424,7 +434,7 @@ public:
             vkCmdDispatch(cb, groups, 1, 1);
             barrier_compute_to_compute(cb);
         }
-        shot.submit_and_wait(*ctx_);
+        return shot.submit_and_wait(*ctx_);
     }
 
 private:
@@ -491,22 +501,26 @@ private:
     }
 
     // Pack into staging via `pack`, flush, then staged copy to `dst`.
-    // Returns whether the copy reached the device.
+    // Returns whether the copy reached the device. loc: the public setter, so
+    // a failure names the table that did not arrive.
     template <typename Pack>
-    bool upload_packed(Buffer& dst, VkDeviceSize bytes, Pack&& pack) {
+    bool upload_packed(Buffer& dst, VkDeviceSize bytes, std::source_location loc,
+                       Pack&& pack) {
         if (staging_.mapped == nullptr) {
             return false;  // alloc_lattice failed: nothing to write into
         }
         pack(static_cast<float*>(staging_.mapped));
         vmaFlushAllocation(ctx_->allocator, staging_.alloc, 0, VK_WHOLE_SIZE);
         return copy_sync(*ctx_, staging_.buf, dst.buf, bytes,
-                         CopyDir::to_device);
+                         CopyDir::to_device, loc);
     }
 
-    bool upload_complex(Buffer& dst,
-                        const std::vector<std::complex<double>>& src) {
+    bool upload_complex(
+        Buffer& dst, const std::vector<std::complex<double>>& src,
+        std::source_location loc = std::source_location::current()) {
         return upload_packed(dst,
                       static_cast<VkDeviceSize>(src.size()) * 2 * sizeof(float),
+                      loc,
                       [&src](float* p) {
                           for (std::size_t i = 0; i < src.size(); ++i) {
                               p[2 * i] = static_cast<float>(src[i].real());
@@ -515,8 +529,11 @@ private:
                       });
     }
 
-    bool upload_real(Buffer& dst, const std::vector<double>& src) {
+    bool upload_real(
+        Buffer& dst, const std::vector<double>& src,
+        std::source_location loc = std::source_location::current()) {
         return upload_packed(dst, static_cast<VkDeviceSize>(src.size()) * sizeof(float),
+                      loc,
                       [&src](float* p) {
                           for (std::size_t i = 0; i < src.size(); ++i) {
                               p[i] = static_cast<float>(src[i]);

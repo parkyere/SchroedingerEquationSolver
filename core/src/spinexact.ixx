@@ -5,6 +5,7 @@ module;
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
 export module ses.spinexact;
 export import ses.spin;
@@ -21,7 +22,7 @@ import ses.parallel;
 export namespace ses {
 
 inline constexpr int kExactSide = 4;
-inline constexpr int kExactSites = 16;
+inline constexpr int kExactSites = kExactSide * kExactSide;
 inline constexpr std::size_t kExactDim = 1u << kExactSites;
 
 struct SpinState16 {
@@ -51,6 +52,9 @@ inline constexpr std::array<std::array<int, 2>,
     }();
 
 inline SpinState16 exact_from_product(const SpinLattice& l) {
+    if (l.nx != kExactSide || l.ny != kExactSide || l.s.size() != kExactSites) {
+        throw std::invalid_argument("ses::exact_from_product: lattice must be 4x4");
+    }
     SpinState16 s;
     s.c.resize(kExactDim);
     for (std::size_t m = 0; m < kExactDim; ++m) {
@@ -78,20 +82,6 @@ inline Vec3d exact_site_bloch(const SpinState16& s, int site) {
         zz += std::norm(s.c[m]) - std::norm(s.c[m | b]);
     }
     return Vec3d{2.0 * cr.real(), 2.0 * cr.imag(), zz};
-}
-
-// 2x2 site rotation U = exp(-i angle/2 n.sigma). Shared source: CPU, GPU
-// kernel UBO, vkcheck oracle must match.
-struct SiteGate {
-    std::complex<double> a00, a01, a10, a11;
-};
-inline SiteGate site_gate_matrix(double nx, double ny, double nz,
-                                 double angle) {
-    const double c = std::cos(0.5 * angle);
-    const double sn = std::sin(0.5 * angle);
-    const std::complex<double> i{0.0, 1.0};
-    return SiteGate{c - i * sn * nz, -i * sn * (nx - i * ny),
-                    -i * sn * (nx + i * ny), c + i * sn * nz};
 }
 
 // Coefficients of exp(+i theta sigma_i.sigma_j): parallel phase, antiparallel
@@ -258,18 +248,24 @@ inline void hamiltonian_apply(SpinState16& out, const SpinState16& in,
     });
 }
 
-// Spectral half-width bound |H| <= 8|B| + 72|J| (field 1/2*16*|B|, bonds
-// |sigma.sigma|=3 over 24 bonds), so H/R has spectrum in [-1,1].
+// Spectral half-width bound: |B|/2 per site, |sigma.sigma| <= 3 per bond, so H/R
+// has spectrum in [-1,1].
 // +1e-12: keeps R > 0 at B = J = 0, guarding chebyshev_evolve's /R.
 inline double hamiltonian_spectral_bound(double bx, double by, double bz,
                                          double j) {
-    return 8.0 * std::sqrt(bx * bx + by * by + bz * bz) +
-           72.0 * std::abs(j) + 1e-12;
+    return 0.5 * kExactSites * std::sqrt(bx * bx + by * by + bz * bz) +
+           3.0 * static_cast<double>(exact_bonds.size()) * std::abs(j) + 1e-12;
 }
 
-// J_k(alpha) decays super-exponentially once k > alpha: kChebTailPad extra
-// terms push the truncation error below double round-off.
+// Terms past k = alpha: below double round-off for alpha <= 8 only.
 inline constexpr int kChebTailPad = 24;
+
+// Order whose tail 2 sum_{k>K} |J_k(alpha)| < 2e-17 (checked up to alpha = 5000):
+// the Bessel edge at k = alpha has the Airy width alpha^(1/3).
+inline int chebyshev_order(double alpha) {
+    const int edge = static_cast<int>(std::ceil(12.0 * std::cbrt(alpha)));
+    return static_cast<int>(std::ceil(alpha)) + std::max(kChebTailPad, edge);
+}
 
 // Portable J_0(alpha)..J_{max_k}(alpha) for alpha >= 0 via Miller's backward
 // recurrence normalized by J_0 + 2 sum_{m>=1} J_{2m} = 1.
@@ -340,7 +336,7 @@ inline void chebyshev_evolve(SpinState16& psi, double bx, double by,
     const double R = hamiltonian_spectral_bound(bx, by, bz, j);
     const double alpha = R * std::abs(dt);
     const bool neg = dt < 0.0;
-    const int K = static_cast<int>(std::ceil(alpha)) + kChebTailPad;
+    const int K = chebyshev_order(alpha);
     const std::vector<double> jv = chebyshev_bessel_j(K, alpha);
     auto pow_minus_i = [](int k) -> std::complex<double> {
         switch (k & 3) {

@@ -220,12 +220,19 @@ public:
         mul_groups_ = group_count(cells_);
         field_bytes_ = 2 * cells_ * sizeof(float);
 
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(ctx.phys_dev, &props);
+        // 256^3 needs 65536 groups; Vulkan guarantees 65535.
+        if (mul_groups_ > props.limits.maxComputeWorkGroupCount[0]) {
+            std::fprintf(stderr,
+                         "ses_vk::Engine: %u workgroups exceed this device's "
+                         "limit of %u: results are undefined\n",
+                         mul_groups_, props.limits.maxComputeWorkGroupCount[0]);
+        }
         // Dynamic-UBO slot stride (kick AND two-center schedules share it):
         // device min offset alignment, grown to hold the larger record. A
         // KickParams-only stride overlapped TwoCenterParams slots wherever the
         // alignment is <= 64 (AMD/Intel/lavapipe).
-        VkPhysicalDeviceProperties props{};
-        vkGetPhysicalDeviceProperties(ctx.phys_dev, &props);
         ubo_slot_stride_ = static_cast<std::uint32_t>(
             props.limits.minUniformBufferOffsetAlignment);
         if (ubo_slot_stride_ == 0) {
@@ -335,6 +342,8 @@ public:
             return false;
         }
 
+        const VkDeviceSize staging_floor =
+            std::max(field_bytes_, kMaxPartialsBytes);
         if (!ctx.create_device_buffer(field_bytes_, &psi_) ||
             !ctx.create_device_buffer(cells_ * sizeof(float), &v_buf_) ||
             !ctx.create_device_buffer(static_cast<VkDeviceSize>(n_) *
@@ -348,13 +357,13 @@ public:
                                       &kz2_buf_) ||
             !ctx.create_device_buffer(2 * kGroups * sizeof(float), &partials_) ||
             !ctx.create_device_buffer(4 * sizeof(float), &renorm_) ||  // inv
-            !ctx.create_host_buffer(field_bytes_,
+            !ctx.create_host_buffer(staging_floor,
                                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                         VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                     &staging_)) {
             return false;
         }
-        staging_bytes_ = field_bytes_;
+        staging_bytes_ = staging_floor;
 
         // Optional fused V+mask: absent blob => step() uses separate half-kick + damp.
         if (blobs.pd != nullptr) {
@@ -426,7 +435,8 @@ public:
                                   {2, storage},
                                   {3, storage},
                                   {4, storage},
-                                  {5, uniform}})) {
+                                  {5, uniform},
+                                  {6, storage}})) {
                 return false;
             }
             mc_kernel_ok_ = true;
@@ -690,14 +700,10 @@ public:
     }
 
 private:
-    // step()'s body into an arbitrary cb. Strang batch, interior FULL kicks:
-    // e^{-iVdt/2} (kin e^{-iVdt})^{n-1} kin e^{-iVdt/2} -- product identical to
-    // per-step half-kick pairs, one pass fewer per step. With absorb the mask
-    // rides each trailing kick (diagonal factors commute; rate unchanged);
-    // else separate passes. Returns whether the bridge tail recorded.
+    // step()'s body into an arbitrary cb. Returns whether the bridge tail
+    // recorded.
     bool record_step_batch(VkCommandBuffer cb, int nsteps, StepFlags flags) {
         Recorder r{cb, true};
-        const bool fuse = flags.absorb && pd_half_set_ != VK_NULL_HANDLE;
         // Two-center schedule (consumed here): V rebuilt from slot s before
         // the kick that closes step s, so every kick sees V(n(t)).
         const int sched = tc_sched_count_;
@@ -708,25 +714,12 @@ private:
                          "%d-step batch (following only the first %d)\n",
                          sched, nsteps, sched < nsteps ? sched : nsteps);
         }
-        if (nsteps > 0) {
-            r.dispatch(half_mul_, halfv_set_, mul_groups_);
-            for (int s = 0; s < nsteps; ++s) {
-                record_kin_body(r);
-                if (s < sched) {
-                    r.dispatch_dyn(two_center_k_, tc_sched_set_, mul_groups_,
-                                   static_cast<std::uint32_t>(s) * ubo_slot_stride_);
-                }
-                const bool last = s + 1 == nsteps;
-                if (fuse) {
-                    r.dispatch(phase_damp_, last ? pd_half_set_ : pd_full_set_,
-                               mul_groups_);
-                } else {
-                    r.dispatch(half_mul_, last ? halfv_set_ : fullv_set_,
-                               mul_groups_);
-                    record_absorb(r, flags.absorb);
-                }
+        record_strang_batch(r, nsteps, flags.absorb, [&](int s) {
+            if (s < sched) {
+                r.dispatch_dyn(two_center_k_, tc_sched_set_, mul_groups_,
+                               static_cast<std::uint32_t>(s) * ubo_slot_stride_);
             }
-        }
+        });
         return record_bridge_tail(cb, flags.bridge);
     }
 
@@ -879,9 +872,7 @@ public:
         record_vkfft(r, 1);  // inverse (1/N by the plan)
         vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
                              profile_pool_, 4);
-        barrier_compute_to_transfer(cb);
-        vkCmdCopyBuffer(cb, saved.buf, psi_.buf, 1, &full);
-        barrier_transfer_to_compute(cb);
+        record_psi_restore(cb, saved);
         const bool ok = shot.submit_and_wait(*ctx_);
         ctx_->destroy_buffer(&saved);
         if (!ok) {
@@ -950,9 +941,7 @@ public:
         vkCmdDispatch(cb, kGroups, 1, 1);
         vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
                              profile_pool_, 2);
-        barrier_compute_to_transfer(cb);
-        vkCmdCopyBuffer(cb, saved.buf, psi_.buf, 1, &full);
-        barrier_transfer_to_compute(cb);
+        record_psi_restore(cb, saved);
         const bool ok = shot.submit_and_wait(*ctx_);
         ctx_->destroy_buffer(&saved);
         if (!ok) {
@@ -974,28 +963,24 @@ public:
     }
 
     // Driven Strang steps: kick(t) . step . kick(t+dt), theta = amplitude
-    // cos(omega t) dt/2. Per-kick thetas differ within the batch, so the kick
+    // cos(omega t) dt/2; the two kicks meeting at an interior t are one of
+    // twice the angle. Per-kick thetas differ within the batch, so the kick
     // parameters live in dynamic-offset slots of ONE host-mapped UBO and the
     // whole batch records as a single submission.
     void driven_step(const ses::DipoleDrive& d, double t0, double dt,
                      int nsteps, StepFlags flags = {}) {
         wait_async();
-        const int kicks = 2 * nsteps;
+        const int kicks = nsteps > 0 ? nsteps + 1 : 0;
         if (!ensure_kick_capacity(kicks)) {
             return;
         }
         char* slots = static_cast<char*>(kick_ubo_.mapped);
-        for (int s = 0; s < nsteps; ++s) {
-            const double t = t0 + s * dt;
-            KickParams kp = make_kick_params(
-                d.axis, d.amplitude * std::cos(d.omega * t) * 0.5 * dt);
-            std::memcpy(slots + static_cast<std::size_t>(2 * s) * ubo_slot_stride_,
+        for (int s = 0; s < kicks; ++s) {
+            const double span = (s == 0 || s == nsteps) ? 0.5 * dt : dt;
+            const KickParams kp = make_kick_params(
+                d.axis, d.amplitude * std::cos(d.omega * (t0 + s * dt)) * span);
+            std::memcpy(slots + static_cast<std::size_t>(s) * ubo_slot_stride_,
                         &kp, sizeof(kp));
-            kp.theta = static_cast<float>(
-                d.amplitude * std::cos(d.omega * (t + dt)) * 0.5 * dt);
-            std::memcpy(
-                slots + static_cast<std::size_t>(2 * s + 1) * ubo_slot_stride_, &kp,
-                sizeof(kp));
         }
         vmaFlushAllocation(ctx_->allocator, kick_ubo_.alloc, 0, VK_WHOLE_SIZE);
 
@@ -1004,14 +989,15 @@ public:
             return;
         }
         Recorder r{shot.cb(), true};
-        for (int s = 0; s < nsteps; ++s) {
+        const auto kick = [&](int slot) {
             r.dispatch_dyn(kick_, kick_set_, mul_groups_,
-                           static_cast<std::uint32_t>(2 * s) * ubo_slot_stride_);
-            run_step_body(r, half_mul_, halfv_set_, kin_mul_, kin3_set_);
-            r.dispatch_dyn(kick_, kick_set_, mul_groups_,
-                           static_cast<std::uint32_t>(2 * s + 1) * ubo_slot_stride_);
-            record_absorb(r, flags.absorb);
+                           static_cast<std::uint32_t>(slot) * ubo_slot_stride_);
+        };
+        if (kicks > 0) {
+            kick(0);
         }
+        record_strang_batch(r, nsteps, flags.absorb,
+                            [&](int s) { kick(s + 1); });
         const bool bridged = record_bridge_tail(shot.cb(), flags.bridge);
         const bool ran = shot.submit_and_wait(*ctx_);
         if (bridged && ran) {  // a failed batch wrote no volume: keep the display
@@ -1154,17 +1140,21 @@ public:
             VkCommandBuffer cb = shot.cb();
             Recorder r{cb, true};
             for (int s = 0; s < m; ++s) {
-                run_step_body(r, half_mul_, halfv_set_, kin_mul_, kin3_set_);
-                r.dispatch(weighted_norm_, tally_set_, kGroups);
-                barrier_compute_to_transfer(cb);
-                const VkBufferCopy cp{0,
-                                      static_cast<VkDeviceSize>(s) *
-                                          kTallyBytes,
-                                      kTallyBytes};
-                vkCmdCopyBuffer(cb, tally_partials_.buf, staging_.buf, 1, &cp);
-                barrier_transfer_to_compute(cb);
-                r.mark_barrier_emitted();
-                record_absorb(r, flags.absorb);
+                // One-step batches: psi must not depend on how the caller or
+                // the staging capacity splits nsteps (CONTRACT: vkcheck
+                // engine_weighted_tally, bitwise).
+                record_strang_batch(r, 1, flags.absorb, [&](int) {
+                    r.dispatch(weighted_norm_, tally_set_, kGroups);
+                    barrier_compute_to_transfer(cb);
+                    const VkBufferCopy cp{0,
+                                          static_cast<VkDeviceSize>(s) *
+                                              kTallyBytes,
+                                          kTallyBytes};
+                    vkCmdCopyBuffer(cb, tally_partials_.buf, staging_.buf, 1,
+                                    &cp);
+                    barrier_transfer_to_compute(cb);
+                    r.mark_barrier_emitted();
+                });
             }
             const bool last_chunk = (done + m == nsteps);
             const bool bridged =
@@ -1253,6 +1243,7 @@ public:
 
     // Imaginary-time real R32 half-potential table + 1D separable kinetic
     // weights exp(-0.5 * dtau * k^2 / m) (avoids 3D kinetic table allocation).
+    // cell_volume is ignored: dV is the grid's, baked into the fused renorm.
     bool set_relax_tables(const std::vector<double>& half_w, double dtau,
                           double cell_volume) {
         if (half_w.size() != cells_) {
@@ -1271,7 +1262,7 @@ public:
         const std::vector<double> wz = axis_wd(grid_.z);
         if (relax_kin_ok_) {
             return set_relax_tables_1d(half_w, to_f32(wx), to_f32(wy),
-                                       to_f32(wz), dtau, cell_volume);
+                                       to_f32(wz), dtau);
         }
         std::vector<double> kin_w(cells_);
         for (int k = 0; k < grid_.z.n; ++k) {
@@ -1288,38 +1279,44 @@ public:
         return set_relax_tables(half_w, kin_w, dtau, cell_volume);
     }
 
-    // Imaginary-time real R32 weight tables + dtau/dV for renormalization.
+    // Imaginary-time real R32 weight tables + dtau (cell_volume ignored, above).
     // Prefers 1D separable kinetic tables (relax_kx_/ky_/kz_) when
     // relax_kin_mul_ is wired, falling back to 3D relax_kin_ otherwise.
     // Re-entrant: tables are transient (uploaded on relax entry, released on
     // relax exit); descriptor sets are allocated once and re-pointed.
+    // False = also a kin_w the 1D tables cannot represent.
     bool set_relax_tables(const std::vector<double>& half_w,
                           const std::vector<double>& kin_w, double dtau,
-                          double cell_volume) {
+                          double /*cell_volume*/) {
         relax_ready_ = false;  // set again only once every piece is in place
         if (half_w.size() != cells_ || kin_w.size() != cells_) {
             return false;
         }
         if (relax_kin_ok_) {
-            std::vector<float> wx(static_cast<std::size_t>(grid_.x.n));
-            std::vector<float> wy(static_cast<std::size_t>(grid_.y.n));
-            std::vector<float> wz(static_cast<std::size_t>(grid_.z.n));
+            // wx carries the uniform factor kin_w(0,0,0); wy, wz are ratios.
+            const auto at = [&](int i, int j, int k) {
+                return kin_w[static_cast<std::size_t>(grid_.flat(i, j, k))];
+            };
+            const double w0 = at(0, 0, 0);
+            std::vector<double> wx(static_cast<std::size_t>(grid_.x.n));
+            std::vector<double> wy(static_cast<std::size_t>(grid_.y.n));
+            std::vector<double> wz(static_cast<std::size_t>(grid_.z.n));
             for (int i = 0; i < grid_.x.n; ++i) {
-                wx[static_cast<std::size_t>(i)] = static_cast<float>(
-                    kin_w[static_cast<std::size_t>(grid_.flat(i, 0, 0))]);
+                wx[static_cast<std::size_t>(i)] = at(i, 0, 0);
             }
             for (int j = 0; j < grid_.y.n; ++j) {
-                wy[static_cast<std::size_t>(j)] = static_cast<float>(
-                    kin_w[static_cast<std::size_t>(grid_.flat(0, j, 0))]);
+                wy[static_cast<std::size_t>(j)] = at(0, j, 0) / w0;
             }
             for (int k = 0; k < grid_.z.n; ++k) {
-                wz[static_cast<std::size_t>(k)] = static_cast<float>(
-                    kin_w[static_cast<std::size_t>(grid_.flat(0, 0, k))]);
+                wz[static_cast<std::size_t>(k)] = at(0, 0, k) / w0;
             }
-            return set_relax_tables_1d(half_w, wx, wy, wz, dtau, cell_volume);
+            if (!is_separable(kin_w, wx, wy, wz)) {
+                return false;
+            }
+            return set_relax_tables_1d(half_w, to_f32(wx), to_f32(wy),
+                                       to_f32(wz), dtau);
         }
         dtau_ = dtau;
-        cell_volume_ = cell_volume;
         const VkDeviceSize rbytes = cells_ * sizeof(float);
         const std::vector<float> hf = to_f32(half_w);
         const std::vector<float> kf = to_f32(kin_w);
@@ -1601,7 +1598,7 @@ public:
             return -1;
         }
         const NormPeak np = normalize_buffer(st->buf);
-        if (!np.ok || !(np.sum > 0.0)) {
+        if (!np.ok) {
             release_state(reuse_handle);
             return -1;
         }
@@ -1650,17 +1647,22 @@ public:
     }
 
     // <state|psi> = sum conj(state)*psi * dV (fp16 states decode to scratch).
+    // 0 on failure too: a caller that must tell them apart takes the overload.
     std::complex<double> inner_with_psi(int handle) {
+        std::complex<double> c{};
+        return inner_with_psi(handle, c) ? c : std::complex<double>{};
+    }
+    [[nodiscard]] bool inner_with_psi(int handle, std::complex<double>& out) {
         wait_async();  // reads psi: never mid-batch
         State* st = state_at(handle);
         if (st == nullptr) {
-            return {};
+            return false;
         }
         VkDescriptorSet set = st->inner_set;
         if (st->is_half) {
             const VkBuffer sbuf = decode(st, 0);
             if (sbuf == VK_NULL_HANDLE) {
-                return {};
+                return false;
             }
             const auto storage = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             arena_.write_buffer(*ctx_, inner_any_set_, 0, storage, psi_.buf);
@@ -1674,23 +1676,24 @@ public:
         }
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
-            return {};
+            return false;
         }
         inner_.bind(shot.cb(), set);
         vkCmdDispatch(shot.cb(), kGroups, 1, 1);
         record_partials_readback(shot.cb());
         const bool ok = shot.submit_and_wait(*ctx_);
         if (!ok) {
-            return {};
+            return false;
         }
         double ri[2];
         sum_partials(2, 2, ri);
-        return std::complex<double>{ri[0] * cell_volume_,
-                                    ri[1] * cell_volume_};
+        out = {ri[0] * cell_volume_, ri[1] * cell_volume_};
+        return true;
     }
 
     // Deflated imaginary-time relax: imaginary Strang body, Gram-Schmidt
     // project-out of every `lower` state (psi -= <phi|psi> phi), renorm.
+    // Any failed stage stops the batch and reports no stats.
     RelaxStats relax_deflated_step(const std::vector<int>& lower, int nsteps) {
         wait_async();
         RelaxStats stats;
@@ -1703,26 +1706,32 @@ public:
         for (int s = 0; s < nsteps; ++s) {
             OneShot shot;
             if (!shot.begin_compute(*ctx_)) {
-                return stats;
+                return {};
             }
             Recorder r{shot.cb(), true};
             run_step_body(r, damp_, relax_half_set_, rk, rks);
-            shot.submit_and_wait(*ctx_);
+            if (!shot.submit_and_wait(*ctx_)) {
+                return {};
+            }
             for (int h : lower) {
-                const std::complex<double> c = inner_with_psi(h);
-                if (device_lost()) {
-                    return stats;  // failed inner product is NOT overlap 0
+                std::complex<double> c{};
+                if (!inner_with_psi(h, c) ||
+                    !subtract_projection(h, c.real(), c.imag())) {
+                    return {};
                 }
-                subtract_projection(h, c.real(), c.imag());
             }
             stats = renormalize_and_estimate();
+            if (!(stats.peak > 0.0)) {
+                return {};
+            }
         }
         return stats;
     }
 
     // psi += (cre + i cim) * state: superposition seeding. fp32 states only.
-    void add_state_into_psi(int handle, double cre, double cim) {
-        subtract_projection(handle, -cre, -cim);
+    // False = psi untouched.
+    bool add_state_into_psi(int handle, double cre, double cim) {
+        return subtract_projection(handle, -cre, -cim);
     }
 
     // Persistent scratch state (uninitialized fp32): callers that
@@ -1995,6 +2004,8 @@ public:
         arena_.write_buffer(*ctx_, mc_emit_set_, 4, storage, psi_.buf);
         arena_.write_buffer(*ctx_, mc_emit_set_, 5, uniform, mc_ubo_.buf,
                             sizeof(McParams));
+        arena_.write_buffer(*ctx_, mc_emit_set_, 6, storage,
+                            mc_block_sums_.buf);
         mc_max_tris_ = max_tris;
         mc_buffers_ok_ = true;
         return true;
@@ -2162,16 +2173,45 @@ private:
         }
     }
 
+    // Strang batch, interior FULL kicks:
+    // e^{-iVdt/2} (kin e^{-iVdt})^{n-1} kin e^{-iVdt/2} -- product identical to
+    // per-step half-kick pairs, one pass fewer per step. With absorb the mask
+    // rides each trailing kick (diagonal factors commute; rate unchanged);
+    // else separate passes. after_kin(s) records between step s's kinetic body
+    // and its closing kick: position-diagonal factors and |psi|^2 reads only.
+    template <class AfterKin>
+    void record_strang_batch(Recorder& r, int nsteps, bool absorb,
+                             const AfterKin& after_kin) {
+        if (nsteps <= 0) {
+            return;
+        }
+        const bool fuse = absorb && pd_half_set_ != VK_NULL_HANDLE;
+        r.dispatch(half_mul_, halfv_set_, mul_groups_);
+        for (int s = 0; s < nsteps; ++s) {
+            record_kin_body(r);
+            after_kin(s);
+            const bool last = s + 1 == nsteps;
+            if (fuse) {
+                r.dispatch(phase_damp_, last ? pd_half_set_ : pd_full_set_,
+                           mul_groups_);
+            } else {
+                r.dispatch(half_mul_, last ? halfv_set_ : fullv_set_,
+                           mul_groups_);
+                record_absorb(r, absorb);
+            }
+        }
+    }
+
     // Record the real-time batch tail: the psi -> volume bridge into an
     // ALREADY-recording command buffer. Returns whether it recorded (the
     // caller flips the ping-pong at its host-observed completion point).
     bool record_bridge_tail(VkCommandBuffer cb, bool bridge) {
-        // store_set_ (not ensure_volume): lazy creation submits its own
+        // volume_ready_ (not ensure_volume): lazy creation submits its own
         // OneShot, which must never run while THIS cb is recording (the
         // shared OneShot pool would be reset under it). The first bridge
         // always goes through write_psi_to_volume, which creates the volume
         // outside any recording.
-        if (bridge && store_set_[vol_write_] != VK_NULL_HANDLE) {
+        if (bridge && volume_ready_) {
             barrier_compute_to_compute(cb);
             transition_volume(cb, vol_write_, VK_IMAGE_LAYOUT_GENERAL);
             bridge_store_.bind(cb, store_set_[vol_write_]);
@@ -2219,6 +2259,66 @@ public:
     VkImageView flow_velocity_view() {
         return (flow_vel_ok_ && vol_display_ >= 0) ? flow_vel_[vol_display_].view
                                                    : VK_NULL_HANDLE;
+    }
+
+    // Uniform B (a.u.) of the flow read-out; 0 until set. The caller keeps it
+    // equal to the field magnetic_step propagates; the next bridge sees it.
+    void set_flow_magnetic_field(const ses::Vec3d& b) {
+        wait_async();  // the batch's bridge tail may still read the UBO
+        flow_b_ = b;
+        if (flow_vel_ubo_.buf == VK_NULL_HANDLE) {
+            return;  // ensure_volume stages it
+        }
+        const FlowVelParams fvp = flow_vel_params();
+        std::memcpy(flow_vel_ubo_.mapped, &fvp, sizeof(fvp));
+        vmaFlushAllocation(ctx_->allocator, flow_vel_ubo_.alloc, 0,
+                           VK_WHOLE_SIZE);
+    }
+
+    // Raw rgba16f texels of the displayed velocity volume (check only).
+    bool readback_flow_velocity(std::vector<std::uint16_t>& out) {
+        wait_async();
+        if (!flow_vel_ok_ || vol_display_ < 0) {
+            return false;
+        }
+        const std::uint32_t m = static_cast<std::uint32_t>(flow_vel_m_);
+        const std::size_t halves = std::size_t{4} * m * m * m;
+        if (!ensure_staging(halves * sizeof(std::uint16_t))) {
+            return false;
+        }
+        OneShot shot;
+        if (!shot.begin_compute(*ctx_)) {
+            return false;
+        }
+        const VkImage img = flow_vel_[vol_display_].img;
+        const VkImageLayout resting = flow_vel_layout_[vol_display_];
+        image_layout_barrier(shot.cb(), img, resting,
+                             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                             VK_ACCESS_2_SHADER_WRITE_BIT,
+                             VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                             VK_ACCESS_2_TRANSFER_READ_BIT);
+        VkBufferImageCopy down{};
+        down.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        down.imageExtent = {m, m, m};
+        vkCmdCopyImageToBuffer(shot.cb(), img,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               staging_.buf, 1, &down);
+        image_layout_barrier(shot.cb(), img,
+                             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, resting,
+                             VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                             VK_ACCESS_2_SHADER_READ_BIT);
+        barrier_transfer_to_host(shot.cb());
+        if (!shot.submit_and_wait(*ctx_)) {
+            return false;
+        }
+        vmaInvalidateAllocation(ctx_->allocator, staging_.alloc, 0,
+                                VK_WHOLE_SIZE);
+        const std::uint16_t* p =
+            static_cast<const std::uint16_t*>(staging_.mapped);
+        out.assign(p, p + halves);
+        return true;
     }
 
     // Copy psi into the write volume (imageStore, one texel per cell). The
@@ -2345,8 +2445,9 @@ public:
         return true;
     }
 
-    // <grad V> = sum |psi|^2 grad V * dV -- the Ehrenfest dipole
-    // acceleration. Zero until enable_mean_force().
+    // <grad V> = sum |psi|^2 grad V * dV over v_buf_; zero until
+    // enable_mean_force(). Equals the dipole acceleration only at B = 0 with no
+    // laser: the <v> x B and E(t) terms never enter v_buf_.
     ses::Vec3d mean_force() {
         wait_async();  // reads psi: never mid-batch
         if (force_set_ == VK_NULL_HANDLE) {
@@ -2616,6 +2717,14 @@ public:
             bin_off.size() < static_cast<std::size_t>(n_radial) + 1u) {
             return false;
         }
+        // project_deposit.comp indexes sorted_cell and psi unchecked.
+        const auto bins_end = bin_off.begin() + n_radial + 1;
+        if (bin_off.front() != 0 || !std::is_sorted(bin_off.begin(), bins_end) ||
+            *(bins_end - 1) > sorted_cell.size() ||
+            *std::max_element(sorted_cell.begin(), sorted_cell.end()) >=
+                cells_) {
+            return false;
+        }
         wait_async();
         proj_ok_ = false;  // a failed re-call must not leave the set on freed buffers
         proj_valid_ = false;  // the last deposit belongs to the old index
@@ -2766,20 +2875,20 @@ public:
         return raw;
     }
 
-    // psi <- s * psi (fp32 drift renormalization).
-    void scale(float s) {
+    // psi <- s * psi (fp32 drift renormalization). False = psi untouched.
+    bool scale(float s) {
         wait_async();
         const ConjParams sp{static_cast<std::uint32_t>(cells_), s, 0.0f, 0.0f};
         std::memcpy(scale_ubo_.mapped, &sp, sizeof(sp));
         vmaFlushAllocation(ctx_->allocator, scale_ubo_.alloc, 0, VK_WHOLE_SIZE);
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
-            return;
+            return false;
         }
         barrier_compute_to_compute(shot.cb());  // see norm_and_peak
         scale_.bind(shot.cb(), scale_set_);
         vkCmdDispatch(shot.cb(), mul_groups_, 1, 1);
-        shot.submit_and_wait(*ctx_);
+        return shot.submit_and_wait(*ctx_);
     }
 
     // Interleaved RG floats, 2 per cell.
@@ -2953,6 +3062,10 @@ public:
 
 private:
     static constexpr std::uint32_t kGroups = 256;
+    // Largest fixed-size reduction readback (two_center_forces, 8 floats per
+    // group): staging_ never shrinks below it, so partials need no regrow.
+    static constexpr VkDeviceSize kMaxPartialsBytes =
+        8 * kGroups * sizeof(float);
     static_assert(kGroups <= 256,
                   "norm_finalize.comp folds the partials in ONE 256-lane workgroup");
 
@@ -3007,6 +3120,7 @@ private:
         staging_bytes_ = 0;
         mc_max_tris_ = 0;
         mc_nblocks_ = 0;
+        volume_ready_ = false;
         vol_write_ = 0;
         vol_display_ = -1;
         volume_layout_[0] = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -3014,6 +3128,7 @@ private:
         flow_vel_layout_[0] = VK_IMAGE_LAYOUT_UNDEFINED;
         flow_vel_layout_[1] = VK_IMAGE_LAYOUT_UNDEFINED;
         flow_vel_m_ = 0;
+        flow_b_ = {};
         use_vkfft_ = true;
         dtau_ = 0.0;
         proj_nr_ = 0;
@@ -3076,6 +3191,10 @@ private:
     struct alignas(16) FlowVelParams {  // flow_velocity.comp std140
         std::int32_t nx, ny, nz, m;
         float hx, hy, hz, vmax;
+        float box_min[3];
+        float inv_mass;
+        float half_b[3];
+        float pad0;
     };
     // std140 all-scalar block (tight 4-byte packing), matches shear.comp;
     // the trailing pad makes the 16-byte alignment explicit (dodges C4324).
@@ -3281,6 +3400,19 @@ private:
         }
         State* st = &states_[static_cast<std::size_t>(handle)];
         return (st->buf.buf == VK_NULL_HANDLE) ? nullptr : st;
+    }
+
+    // psi <- saved after compute wrote psi: READ exposes the earlier copy into
+    // saved, WRITE orders the overwrite of psi.
+    void record_psi_restore(VkCommandBuffer cb, const Buffer& saved) {
+        memory_barrier(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_2_SHADER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                       VK_ACCESS_2_TRANSFER_READ_BIT |
+                           VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        const VkBufferCopy full{0, 0, field_bytes_};
+        vkCmdCopyBuffer(cb, saved.buf, psi_.buf, 1, &full);
+        barrier_transfer_to_compute(cb);
     }
 
     // Record: compute -> transfer edge, src -> staging copy, host edge.
@@ -3519,6 +3651,9 @@ private:
                                 int l, int m, double h_radial, double rmax,
                                 int n_radial, double* out_peak = nullptr,
                                 double* out_norm2 = nullptr) {
+        if (n_radial <= 0 || u.size() < static_cast<std::size_t>(n_radial)) {
+            return false;  // synth.comp reads u[0, n_radial) unchecked
+        }
         wait_async();
         const std::vector<float> uf = to_f32(u);
         const VkDeviceSize rbytes = uf.size() * sizeof(float);
@@ -3580,7 +3715,7 @@ private:
             *out_norm2 = np.sum;
         }
         if (out_peak != nullptr) {
-            *out_peak = (np.sum > 0.0) ? np.peak / np.sum : 0.0;
+            *out_peak = np.peak / np.sum;
         }
         return true;
     }
@@ -3614,12 +3749,13 @@ private:
         }
         np = sum_norm_partials();
         np.sum *= cell_volume_;
+        if (!(np.sum > 0.0) || !std::isfinite(np.sum)) {
+            return np;  // nothing to normalize
+        }
 
         const ConjParams sp{static_cast<std::uint32_t>(cells_),
-                            static_cast<float>((np.sum > 0.0)
-                                                   ? 1.0 / std::sqrt(np.sum)
-                                                   : 0.0),
-                            0.0f, 0.0f};
+                            static_cast<float>(1.0 / std::sqrt(np.sum)), 0.0f,
+                            0.0f};
         std::memcpy(scale_ubo_.mapped, &sp, sizeof(sp));
         vmaFlushAllocation(ctx_->allocator, scale_ubo_.alloc, 0, VK_WHOLE_SIZE);
         arena_.write_buffer(*ctx_, scale_any_set_, 0, storage, buf.buf);
@@ -3643,17 +3779,34 @@ private:
     static constexpr int kFlowVelMaxDim = 128;
     static constexpr float kFlowVelVmax = 3.0f;
 
-    // Partial-failure unwind: destroy whatever ensure_volume created and
-    // reset EVERY memo, so a re-call rebuilds from scratch instead of
-    // half-succeeding on stale state (the ensure_async pattern).
+    FlowVelParams flow_vel_params() const {
+        return {grid_.x.n,
+                grid_.y.n,
+                grid_.z.n,
+                flow_vel_m_,
+                static_cast<float>(grid_.x.spacing()),
+                static_cast<float>(grid_.y.spacing()),
+                static_cast<float>(grid_.z.spacing()),
+                kFlowVelVmax,
+                {static_cast<float>(grid_.x.xmin),
+                 static_cast<float>(grid_.y.xmin),
+                 static_cast<float>(grid_.z.xmin)},
+                static_cast<float>(inv_mass_),
+                {static_cast<float>(0.5 * flow_b_.x),
+                 static_cast<float>(0.5 * flow_b_.y),
+                 static_cast<float>(0.5 * flow_b_.z)},
+                0.0f};
+    }
+
+    // Partial-failure unwind: destroy whatever ensure_volume created, so a
+    // re-call rebuilds from scratch. The sets stay (the arena cannot free
+    // one) and are re-pointed by the rebuild.
     bool fail_volume() {
         ctx_->destroy_buffer(&bridge_ubo_);
         ctx_->destroy_buffer(&flow_vel_ubo_);
         for (int i = 0; i < 2; ++i) {
             ctx_->destroy_image(&volume_[i]);
             ctx_->destroy_image(&flow_vel_[i]);
-            store_set_[i] = VK_NULL_HANDLE;
-            flow_vel_set_[i] = VK_NULL_HANDLE;
             volume_layout_[i] = VK_IMAGE_LAYOUT_UNDEFINED;
             flow_vel_layout_[i] = VK_IMAGE_LAYOUT_UNDEFINED;
         }
@@ -3668,9 +3821,15 @@ private:
     // SSBO; the texture units convert fp16 texels to fp32 on sample, so
     // half the raymarch/occupancy/shadow traffic costs no shader math.
     bool ensure_volume() {
-        if (store_set_[0] != VK_NULL_HANDLE) {
+        if (volume_ready_) {
             return true;
         }
+        const auto has_set = [this](VkDescriptorSet& set, const Kernel& k) {
+            if (set == VK_NULL_HANDLE) {
+                set = arena_.allocate(*ctx_, k.set_layout());
+            }
+            return set != VK_NULL_HANDLE;
+        };
         const BridgeParams bp{grid_.x.n, grid_.y.n, grid_.z.n, 0};
         if (!write_ubo(&bridge_ubo_, &bp, sizeof(bp))) {
             return fail_volume();
@@ -3684,8 +3843,7 @@ private:
                     &volume_[i], /*share_across_queues=*/true)) {
                 return fail_volume();
             }
-            store_set_[i] = arena_.allocate(*ctx_, bridge_store_.set_layout());
-            if (store_set_[i] == VK_NULL_HANDLE) {
+            if (!has_set(store_set_[i], bridge_store_)) {
                 return fail_volume();
             }
             arena_.write_buffer(*ctx_, store_set_[i], 0,
@@ -3698,14 +3856,7 @@ private:
         // Companion low-res velocity volume (double-buffered with the display).
         if (flow_vel_ok_) {
             flow_vel_m_ = std::min(kFlowVelMaxDim, n_);
-            const FlowVelParams fvp{grid_.x.n,
-                                    grid_.y.n,
-                                    grid_.z.n,
-                                    flow_vel_m_,
-                                    static_cast<float>(grid_.x.spacing()),
-                                    static_cast<float>(grid_.y.spacing()),
-                                    static_cast<float>(grid_.z.spacing()),
-                                    kFlowVelVmax};
+            const FlowVelParams fvp = flow_vel_params();
             if (!write_ubo(&flow_vel_ubo_, &fvp, sizeof(fvp))) {
                 return fail_volume();
             }
@@ -3715,12 +3866,11 @@ private:
                         static_cast<std::uint32_t>(flow_vel_m_),
                         static_cast<std::uint32_t>(flow_vel_m_),
                         VK_FORMAT_R16G16B16A16_SFLOAT, &flow_vel_[i],
-                        /*share_across_queues=*/true)) {
+                        /*share_across_queues=*/true,
+                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
                     return fail_volume();
                 }
-                flow_vel_set_[i] =
-                    arena_.allocate(*ctx_, flow_vel_k_.set_layout());
-                if (flow_vel_set_[i] == VK_NULL_HANDLE) {
+                if (!has_set(flow_vel_set_[i], flow_vel_k_)) {
                     return fail_volume();
                 }
                 arena_.write_buffer(*ctx_, flow_vel_set_[i], 0,
@@ -3759,6 +3909,7 @@ private:
         }
         volume_layout_[0] = VK_IMAGE_LAYOUT_GENERAL;
         volume_layout_[1] = VK_IMAGE_LAYOUT_GENERAL;
+        volume_ready_ = true;
         return true;
     }
 
@@ -3793,7 +3944,7 @@ private:
     // flow_vel_[vol_write_] alongside the display bridge (same psi snapshot).
     // GENERAL for the store, then SHADER_READ for the renderer's flow sampler.
     void record_flow_velocity(VkCommandBuffer cb) {
-        if (!flow_vel_ok_ || flow_vel_set_[vol_write_] == VK_NULL_HANDLE) {
+        if (!flow_vel_ok_ || !volume_ready_) {
             return;
         }
         transition_flow_vel(cb, vol_write_, VK_IMAGE_LAYOUT_GENERAL);
@@ -3940,25 +4091,26 @@ private:
         if (bytes <= staging_bytes_) {
             return true;
         }
-        vkDeviceWaitIdle(ctx_->device);
-        ctx_->destroy_buffer(&staging_);
-        staging_bytes_ = 0;  // nothing usable until the regrow succeeds
+        Buffer next{};
         if (!ctx_->create_host_buffer(bytes,
                                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                           VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                      &staging_)) {
+                                      &next)) {
             return false;
         }
+        vkDeviceWaitIdle(ctx_->device);
+        ctx_->destroy_buffer(&staging_);
+        staging_ = next;
         staging_bytes_ = bytes;
         return true;
     }
 
     // psi -= (cre + i cim) * state (Gram-Schmidt subtract). fp32 states only.
-    void subtract_projection(int handle, double cre, double cim) {
+    [[nodiscard]] bool subtract_projection(int handle, double cre, double cim) {
         wait_async();
         State* st = state_at(handle);
         if (st == nullptr || st->is_half) {
-            return;
+            return false;
         }
         const AxpyParams ap{static_cast<std::uint32_t>(cells_), 0,
                             static_cast<float>(cre), static_cast<float>(cim)};
@@ -3966,11 +4118,11 @@ private:
         vmaFlushAllocation(ctx_->allocator, axpy_ubo_.alloc, 0, VK_WHOLE_SIZE);
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
-            return;
+            return false;
         }
         axpy_.bind(shot.cb(), st->axpy_set);
         vkCmdDispatch(shot.cb(), mul_groups_, 1, 1);
-        shot.submit_and_wait(*ctx_);
+        return shot.submit_and_wait(*ctx_);
     }
 
     // Norm reduction + readback -> host finish -> 1/sqrt(norm) scale.
@@ -4003,14 +4155,13 @@ private:
 
     // Host finish over partials ALREADY copied into staging_ (relax_step
     // records the reduction inside the step submission), then the
-    // 1/sqrt(norm) scale.
+    // 1/sqrt(norm) scale. No stats for a psi left unnormalized.
     RelaxStats finish_renorm_from_staging() {
         const NormPeak raw = sum_norm_partials();
         const RelaxStats stats = compute_relax_stats(raw);
         const double norm_sq = raw.sum * cell_volume_;
         const double inv = (norm_sq > 0.0) ? 1.0 / std::sqrt(norm_sq) : 0.0;
-        scale(static_cast<float>(inv));
-        return stats;
+        return scale(static_cast<float>(inv)) ? stats : RelaxStats{};
     }
 
     // Fused-path stat finish: the GPU already computed inv and rescaled
@@ -4337,11 +4488,33 @@ private:
     int kick_slots_ = 0;
 
     Kernel mul_;
+    // w(i,j,k) == wx wy wz to fp32 resolution; NaN factors (w(0,0,0) = 0) fail.
+    bool is_separable(const std::vector<double>& w,
+                      const std::vector<double>& wx,
+                      const std::vector<double>& wy,
+                      const std::vector<double>& wz) const {
+        const double tol = 1e-7 * std::abs(wx[0]);
+        for (int k = 0; k < grid_.z.n; ++k) {
+            for (int j = 0; j < grid_.y.n; ++j) {
+                const double wyz = wy[static_cast<std::size_t>(j)] *
+                                   wz[static_cast<std::size_t>(k)];
+                for (int i = 0; i < grid_.x.n; ++i) {
+                    const double err =
+                        w[static_cast<std::size_t>(grid_.flat(i, j, k))] -
+                        wx[static_cast<std::size_t>(i)] * wyz;
+                    if (!(std::abs(err) <= tol)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
     bool set_relax_tables_1d(const std::vector<double>& half_w,
                              const std::vector<float>& wx,
                              const std::vector<float>& wy,
-                             const std::vector<float>& wz, double dtau,
-                             double cell_volume) {
+                             const std::vector<float>& wz, double dtau) {
         relax_ready_ = false;
         if (!relax_kin_ok_ || half_w.size() != cells_ ||
             wx.size() != static_cast<std::size_t>(grid_.x.n) ||
@@ -4350,7 +4523,6 @@ private:
             return false;
         }
         dtau_ = dtau;
-        cell_volume_ = cell_volume;
         const VkDeviceSize hbytes = cells_ * sizeof(float);
         const VkDeviceSize xbytes = wx.size() * sizeof(float);
         const VkDeviceSize ybytes = wy.size() * sizeof(float);
@@ -4467,6 +4639,7 @@ private:
     VkDescriptorSet flow_vel_set_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     Buffer flow_vel_ubo_{};
     int flow_vel_m_ = 0;  // velocity-volume side (0 = not created)
+    ses::Vec3d flow_b_{};
     Buffer decode_scratch_[2]{};
     std::vector<State> states_;
     std::vector<int> free_full_states_;  // released full-state slots
@@ -4623,6 +4796,7 @@ private:
     VkDescriptorSet dipole_set_ = VK_NULL_HANDLE;
     VkDescriptorSet proj_set_ = VK_NULL_HANDLE;
     VkDescriptorSet store_set_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    bool volume_ready_ = false;  // ensure_volume fully succeeded
     VkDescriptorSet load_set_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkDescriptorSet pack_set_ = VK_NULL_HANDLE;
     VkDescriptorSet unpack_set_ = VK_NULL_HANDLE;

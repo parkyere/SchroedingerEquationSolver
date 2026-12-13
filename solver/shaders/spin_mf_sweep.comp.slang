@@ -44,6 +44,10 @@ void main(uint3 tid : SV_DispatchThreadID) {
     // n would walk the spin along a great circle (first-order energy drift).
     Spinor s = load_spinor(spinors[i]);
     s = spin_step(s, eff, params.h);
+    // fp32 c^2 + s^2 != 1: without damping nothing else bounds the norm.
+    float inv = rsqrt(norm2(s.up) + norm2(s.dn));
+    s.up = s.up * inv;
+    s.dn = s.dn * inv;
     float3 p = bloch_of(s);
     if (params.alpha > 0.0) {
         float pb = dot(p, eff);

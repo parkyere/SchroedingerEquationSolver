@@ -37,7 +37,8 @@ constexpr int kHo1dRandomTop = 5;
 constexpr double kHo1dCatX0 = 8.0;
 constexpr double kHo1dKappa = 0.05;
 // ladder_fock gates: in-band residual acceptance vs annihilated-norm refusal.
-constexpr double kHo1dFockResidualTol = 1e-6;
+constexpr double kHo1dFockResidualTol = 1e-2;
+constexpr double kHo1dFockResidualNote = 1e-6;  // dropped weight worth naming
 constexpr double kHo1dNorm2ZeroTol = 1e-6;
 
 class Harmonic1DDirector final : public Line1DDirector, public Ladder1dApi {
@@ -80,21 +81,26 @@ public:
         }
         const ses::Rung rung = up ? ses::Rung::Raise : ses::Rung::Lower;
         double norm2 = 0.0;
+        double dropped = 0.0;
         if (eigen) {
             norm2 = ses::ladder_rung_stable(psi_, omega_, level_, rung);
         } else {
             ses::Field1D trial = psi_;
             const ses::LadderBand band =
-                ses::ladder_fock(trial, omega_, rung, fock_top());
+                ses::ladder_fock(trial, omega_, rung,
+                                 up ? fock_top() : cap_level_);
+            // No raw-operator fallback: its d/dx gains k_max/sqrt(2w) ~ 3e3 on
+            // round-off per rung and the box edge breaks [a, adag] = 1.
+            if (band.residual >= kHo1dFockResidualTol) {
+                note_ = strf("{:.0e} of psi is outside the Fock band: refused",
+                             band.residual);
+                title_dirty_ = true;
+                return false;
+            }
             norm2 = band.norm2;
-            if (band.residual < kHo1dFockResidualTol) {
-                if (norm2 >= kHo1dNorm2ZeroTol) {
-                    psi_ = std::move(trial);
-                }
-            } else {
-                // outside the Fock band: raw operator, noise-amplifying fallback.
-                norm2 = up ? ses::ladder_raise(psi_, omega_)
-                           : ses::ladder_lower(psi_, omega_);
+            dropped = band.residual;
+            if (norm2 >= kHo1dNorm2ZeroTol) {
+                psi_ = std::move(trial);
             }
         }
         if (norm2 < kHo1dNorm2ZeroTol) {
@@ -102,7 +108,9 @@ public:
             title_dirty_ = true;
             return false;
         }
-        note_.clear();
+        note_ = dropped < kHo1dFockResidualNote
+                    ? std::string{}
+                    : strf("{:.0e} outside the Fock band dropped", dropped);
         classify();
         mark_display_dirty();
         title_dirty_ = true;

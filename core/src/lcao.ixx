@@ -57,6 +57,26 @@ struct BenzeneOrbitalSpec {
 
 inline constexpr int kBenzeneOrbitals = 18;
 
+// Stripped benzene: ring radius = C-C 1.39 A, C-H 1.09 A (bohr); bare charges.
+inline constexpr double kBenzeneRingR = 2.63;
+inline constexpr double kBenzeneCH = 2.06;
+inline constexpr double kBenzeneZC = 6.0;
+inline constexpr double kBenzeneZH = 1.0;
+
+// D6h hexagon in z = 0, bitwise mirror-symmetric (cos / sin of j pi/3 are not).
+inline std::vector<Vec3d> hexagon_ring(double radius) {
+    const double half = 0.5 * radius;
+    const double s3 = 0.5 * std::sqrt(3.0) * radius;
+    return {
+        {radius, 0.0, 0.0},
+        {half, s3, 0.0},
+        {-half, s3, 0.0},
+        {-radius, 0.0, 0.0},
+        {-half, -s3, 0.0},
+        {half, -s3, 0.0},
+    };
+}
+
 namespace lcao_detail {
 
 inline constexpr std::array<BenzeneOrbitalSpec, kBenzeneOrbitals>
@@ -84,8 +104,10 @@ inline constexpr std::array<BenzeneOrbitalSpec, kBenzeneOrbitals>
         {17, BenzeneBand::Pi2pz, 3, {-1, 1, -1, 1.0}, 1, "b2g"},
     }};
 
+inline constexpr int kRadialNodes = 1599;
+
 struct RadialProfile {
-    RadialGrid rg{16.0, 1599};
+    RadialGrid rg{16.0, kRadialNodes};
     std::vector<double> u;
     double energy{0.0};
     int l{0};
@@ -97,7 +119,7 @@ inline RadialProfile solve_band_limited_shell(double z, double grid_h,
                                               AtomicShell shell) {
     RadialProfile prof;
     const double rmax = std::max(16.0, 36.0 / std::max(z, 0.5));
-    prof.rg = RadialGrid{rmax, 1599};
+    prof.rg = RadialGrid{rmax, kRadialNodes};
     std::vector<double> vr(static_cast<std::size_t>(prof.rg.n));
     for (int i = 0; i < prof.rg.n; ++i) {
         vr[static_cast<std::size_t>(i)] =
@@ -196,34 +218,25 @@ CarbonBasisProfiles make_carbon_profiles(double z_carbon, double grid_h) {
     return p;
 }
 
+// u(r) / r^(l + 1), l = 0 or 1.
+inline double radial_factor(const RadialProfile& prof, double r, double r2) noexcept {
+    const double h = prof.rg.h();
+    const RadialBin b = radial_bin(r, h);
+    if (b.origin) {
+        return prof.u[0] / (prof.l == 0 ? h : h * h);
+    }
+    return radial_interpolate(prof.u, b) / (prof.l == 0 ? r : r2);
+}
+
 inline double sample_profile(const RadialProfile& prof, Vec3d d,
                              Vec3d axis) noexcept {
-    const double r2 = d.x * d.x + d.y * d.y + d.z * d.z;
+    const double r2 = dot(d, d);
     if (r2 >= prof.rg.rmax * prof.rg.rmax) {
         return 0.0;
     }
-    const double r = std::sqrt(r2);
-    const double h = prof.rg.h();
-    if (r < h) {
-        if (prof.l == 0) {
-            return prof.sign * prof.angular_norm * (prof.u[0] / h);
-        }
-        return prof.sign * prof.angular_norm * (prof.u[0] / (h * h)) *
-               dot(axis, d);
-    }
-    const double t = r / h - 1.0;
-    const std::size_t i0 = static_cast<std::size_t>(t);
-    if (i0 >= prof.u.size()) {
-        return 0.0;
-    }
-    const double frac = t - static_cast<double>(i0);
-    const double ui = (i0 + 1 < prof.u.size())
-                          ? (1.0 - frac) * prof.u[i0] + frac * prof.u[i0 + 1]
-                          : (1.0 - frac) * prof.u[i0];
-    if (prof.l == 0) {
-        return prof.sign * prof.angular_norm * (ui / r);
-    }
-    return prof.sign * prof.angular_norm * (ui / r2) * dot(axis, d);
+    const double value =
+        prof.sign * prof.angular_norm * radial_factor(prof, std::sqrt(r2), r2);
+    return prof.l == 0 ? value : value * dot(axis, d);
 }
 
 // One Symmetry-Adapted Linear Combination (SALC) of atomic terms sharing the
@@ -482,6 +495,14 @@ inline bool is_origin_symmetric_even(const Grid3D& g) noexcept {
     return ok(g.x) && ok(g.y) && ok(g.z);
 }
 
+// The grid mirror i -> (n - i) % n is x -> -x only on such axes.
+inline bool is_origin_symmetric(const Grid3D& g) noexcept {
+    auto ok = [](const Grid1D& ax) {
+        return std::abs(ax.xmin + ax.xmax) <= 1e-12;
+    };
+    return ok(g.x) && ok(g.y) && ok(g.z);
+}
+
 struct HalfSample {
     int idx;
     double weight;
@@ -518,47 +539,21 @@ inline std::vector<HalfSample> exact_half_axis(const Grid1D& ax, int sign) {
     return out;
 }
 
-// Assemble S and H over the exact mirror-quotient octant (1/8 of the cells,
-// exact full-grid inner product to round-off) and return the Ritz-optimal
-// AtomicTerms for every root up to `max_root` in `sec`. Sector (S, H, SALC)
-// matrices (~3 KB) are cached per exact (grid, carbons, z_carbon, sec) key so
-// multiple roots in the same D2h sector and repeated orbital requests share
-// one quadrature without caching 256^3 Field3D buffers.
+// Ritz-optimal AtomicTerms for every root up to `max_root` in `sec`. S / H run
+// over the mirror-quotient cells (the full-grid inner product to round-off),
+// cached per (grid, carbons, z_carbon, sec, profs). Module linkage
+// (non-inline): one cache across all importing TUs.
 std::vector<std::vector<AtomicTerm>> solve_sector_roots_terms(
     const Grid3D& grid, std::span<const Vec3d> carbons, double z_carbon,
     const CarbonBasisProfiles& profs, MirrorSector sec, int max_root) {
     struct SectorKey {
-        int nx = 0;
-        int ny = 0;
-        int nz = 0;
-        double xmin = 0.0;
-        double xmax = 0.0;
-        double ymin = 0.0;
-        double ymax = 0.0;
-        double zmin = 0.0;
-        double zmax = 0.0;
-        std::array<Vec3d, 6> carbons{};
+        std::array<int, 3> n{};
+        std::array<double, 6> box{};
+        std::array<std::array<double, 3>, 6> carbons{};
         double z_carbon = 0.0;
-        int sx = 0;
-        int sy = 0;
-        int sz = 0;
+        std::array<int, 3> sector{};
 
-        bool operator==(const SectorKey& o) const noexcept {
-            if (nx != o.nx || ny != o.ny || nz != o.nz || xmin != o.xmin ||
-                xmax != o.xmax || ymin != o.ymin || ymax != o.ymax ||
-                zmin != o.zmin || zmax != o.zmax || z_carbon != o.z_carbon ||
-                sx != o.sx || sy != o.sy || sz != o.sz) {
-                return false;
-            }
-            for (std::size_t i = 0; i < 6; ++i) {
-                if (carbons[i].x != o.carbons[i].x ||
-                    carbons[i].y != o.carbons[i].y ||
-                    carbons[i].z != o.carbons[i].z) {
-                    return false;
-                }
-            }
-            return true;
-        }
+        bool operator==(const SectorKey&) const = default;
     };
     struct SectorCacheEntry {
         SectorKey key;
@@ -605,22 +600,14 @@ std::vector<std::vector<AtomicTerm>> solve_sector_roots_terms(
     };
 
     SectorKey key;
-    key.nx = grid.x.n;
-    key.ny = grid.y.n;
-    key.nz = grid.z.n;
-    key.xmin = grid.x.xmin;
-    key.xmax = grid.x.xmax;
-    key.ymin = grid.y.xmin;
-    key.ymax = grid.y.xmax;
-    key.zmin = grid.z.xmin;
-    key.zmax = grid.z.xmax;
+    key.n = {grid.x.n, grid.y.n, grid.z.n};
+    key.box = {grid.x.xmin, grid.x.xmax, grid.y.xmin,
+               grid.y.xmax, grid.z.xmin, grid.z.xmax};
     for (std::size_t i = 0; i < 6; ++i) {
-        key.carbons[i] = carbons[i];
+        key.carbons[i] = {carbons[i].x, carbons[i].y, carbons[i].z};
     }
     key.z_carbon = z_carbon;
-    key.sx = sec.sx;
-    key.sy = sec.sy;
-    key.sz = sec.sz;
+    key.sector = {sec.sx, sec.sy, sec.sz};
     {
         std::vector<SalcBasisFn> hit_salcs;
         std::vector<double> hit_s;
@@ -647,8 +634,6 @@ std::vector<std::vector<AtomicTerm>> solve_sector_roots_terms(
         build_sector_salcs(carbons, z_carbon, profs, sec);
     const int m = static_cast<int>(salcs.size());
 
-    constexpr double kBenzeneCH = 2.06;
-    const double z_h = z_carbon / 6.0;
     std::array<Vec3d, 6> hydrogens{};
     for (std::size_t j = 0; j < 6; ++j) {
         const double rc = length(carbons[j]);
@@ -733,8 +718,9 @@ std::vector<std::vector<AtomicTerm>> solve_sector_roots_terms(
                             band_limited_coulomb(length(pos - carbons[c]),
                                                  grid_h);
                     v_mol += vc[c];
-                    v_mol -= z_h * band_limited_coulomb(
-                                       length(pos - hydrogens[c]), grid_h);
+                    v_mol -= kBenzeneZH *
+                             band_limited_coulomb(length(pos - hydrogens[c]),
+                                                  grid_h);
                 }
 
                 for (int a = 0; a < m; ++a) {
@@ -809,7 +795,7 @@ inline constexpr bool same_sector(const MirrorSector& a,
     return a.sx == b.sx && a.sy == b.sy && a.sz == b.sz;
 }
 
-inline void subtract_real_projection(Field3D& f, const Field3D& q) noexcept {
+inline void subtract_real_projection(Field3D& f, const Field3D& q) {
     const double c = inner_product(q, f).real();
     if (c == 0.0) {
         return;
@@ -830,6 +816,34 @@ struct CenterGroup {
     double rmax2{0.0};
     std::vector<PreparedTerm> terms;
 };
+
+// One prepared term per (center, profile): s weights add, p terms add as
+// weight * axis vectors.
+inline void add_term(std::vector<CenterGroup>& groups, const AtomicTerm& t,
+                     std::size_t pidx, const RadialProfile& prof) {
+    assert(prof.l == 0 || std::abs(dot(t.axis, t.axis) - 1.0) < 1e-9);
+    auto group = std::ranges::find_if(groups, [&](const CenterGroup& g) {
+        const Vec3d diff = g.center - t.center;
+        return dot(diff, diff) <= 1e-24;
+    });
+    if (group == groups.end()) {
+        groups.push_back({t.center, 0.0, {}});
+        group = groups.end() - 1;
+    }
+    group->rmax2 = std::max(group->rmax2, prof.rg.rmax * prof.rg.rmax);
+
+    const auto same = std::ranges::find(group->terms, pidx, &PreparedTerm::profile_index);
+    if (same == group->terms.end()) {
+        group->terms.push_back({t.axis, t.weight, pidx});
+    } else if (prof.l == 0) {
+        same->weight += t.weight;
+    } else {
+        const Vec3d v = same->weight * same->axis + t.weight * t.axis;
+        const double vlen = length(v);
+        same->weight = vlen;
+        same->axis = vlen > 0.0 ? (1.0 / vlen) * v : Vec3d{};
+    }
+}
 
 }  // namespace lcao_detail
 
@@ -867,41 +881,7 @@ inline Field3D synthesize_lcao_raw(const Grid3D& grid,
                 lcao_detail::solve_band_limited_shell(t.z, grid_h, t.shell));
         }
 
-        std::size_t gidx = groups.size();
-        for (std::size_t g = 0; g < groups.size(); ++g) {
-            const Vec3d diff = groups[g].center - t.center;
-            if (dot(diff, diff) <= 1e-24) {
-                gidx = g;
-                break;
-            }
-        }
-        if (gidx == groups.size()) {
-            groups.push_back({t.center, 0.0, {}});
-        }
-        const double rm = profiles[pidx].rg.rmax;
-        groups[gidx].rmax2 = std::max(groups[gidx].rmax2, rm * rm);
-
-        // Coalesce terms of identical profile on the same center: scalar shells
-        // add weights, directed P shells add weight * axis vectors.
-        bool merged = false;
-        for (lcao_detail::PreparedTerm& pt : groups[gidx].terms) {
-            if (pt.profile_index != pidx) {
-                continue;
-            }
-            if (profiles[pidx].l == 0) {
-                pt.weight += t.weight;
-            } else {
-                const Vec3d v = pt.weight * pt.axis + t.weight * t.axis;
-                const double vlen = length(v);
-                pt.weight = vlen;
-                pt.axis = vlen > 0.0 ? (1.0 / vlen) * v : Vec3d{};
-            }
-            merged = true;
-            break;
-        }
-        if (!merged) {
-            groups[gidx].terms.push_back({t.axis, t.weight, pidx});
-        }
+        lcao_detail::add_term(groups, t, pidx, profiles[pidx]);
     }
 
     Field3D psi{grid};
@@ -925,29 +905,10 @@ inline Field3D synthesize_lcao_raw(const Grid3D& grid,
                         }
                         const lcao_detail::RadialProfile& prof =
                             profiles[p.profile_index];
-                        const double h = prof.rg.h();
-                        if (r < h) {
-                            acc += p.weight * prof.sign * prof.angular_norm *
-                                   (prof.l == 0
-                                        ? (prof.u[0] / h)
-                                        : (prof.u[0] / (h * h)) *
-                                              dot(p.axis, d));
-                            continue;
-                        }
-                        const double t = r / h - 1.0;
-                        const std::size_t i0 = static_cast<std::size_t>(t);
-                        if (i0 >= prof.u.size()) {
-                            continue;
-                        }
-                        const double frac = t - static_cast<double>(i0);
-                        const double ui =
-                            (i0 + 1 < prof.u.size())
-                                ? (1.0 - frac) * prof.u[i0] +
-                                      frac * prof.u[i0 + 1]
-                                : (1.0 - frac) * prof.u[i0];
+                        const double u =
+                            lcao_detail::radial_factor(prof, r, r2);
                         acc += p.weight * prof.sign * prof.angular_norm *
-                               (prof.l == 0 ? (ui / r)
-                                            : (ui / r2) * dot(p.axis, d));
+                               (prof.l == 0 ? u : u * dot(p.axis, d));
                     }
                 }
                 psi(i, j, k) = std::complex<double>{acc, 0.0};
@@ -1008,38 +969,7 @@ inline Field3D synthesize_benzene_lcao(const Grid3D& grid,
                 continue;
             }
             const std::size_t pidx = static_cast<std::size_t>(t.shell);
-            std::size_t gidx = groups.size();
-            for (std::size_t g = 0; g < groups.size(); ++g) {
-                const Vec3d diff = groups[g].center - t.center;
-                if (dot(diff, diff) <= 1e-24) {
-                    gidx = g;
-                    break;
-                }
-            }
-            if (gidx == groups.size()) {
-                groups.push_back({t.center, 0.0, {}});
-            }
-            const double rm = profs.by_shell[pidx].rg.rmax;
-            groups[gidx].rmax2 = std::max(groups[gidx].rmax2, rm * rm);
-            bool merged = false;
-            for (lcao_detail::PreparedTerm& pt : groups[gidx].terms) {
-                if (pt.profile_index != pidx) {
-                    continue;
-                }
-                if (profs.by_shell[pidx].l == 0) {
-                    pt.weight += t.weight;
-                } else {
-                    const Vec3d v = pt.weight * pt.axis + t.weight * t.axis;
-                    const double vlen = length(v);
-                    pt.weight = vlen;
-                    pt.axis = vlen > 0.0 ? (1.0 / vlen) * v : Vec3d{};
-                }
-                merged = true;
-                break;
-            }
-            if (!merged) {
-                groups[gidx].terms.push_back({t.axis, t.weight, pidx});
-            }
+            lcao_detail::add_term(groups, t, pidx, profs.by_shell[pidx]);
         }
 
         const auto ix_list = lcao_detail::exact_half_axis(grid.x, spec.sector.sx);
@@ -1120,18 +1050,24 @@ inline Field3D synthesize_benzene_lcao(const Grid3D& grid,
         return psi;
     }
 
+    // Off-centre boxes keep the parity the SALCs already carry.
+    const bool centred = lcao_detail::is_origin_symmetric(grid);
     std::vector<Field3D> lower;
     lower.reserve(static_cast<std::size_t>(spec.sector_root));
     for (int r = 0; r <= spec.sector_root; ++r) {
         Field3D f =
             synthesize_lcao_raw(grid, roots[static_cast<std::size_t>(r)]);
-        project_mirror_sector(f, spec.sector);
+        if (centred) {
+            project_mirror_sector(f, spec.sector);
+        }
         for (int pass = 0; pass < 2; ++pass) {
             for (const Field3D& q : lower) {
                 lcao_detail::subtract_real_projection(f, q);
             }
         }
-        project_mirror_sector(f, spec.sector);
+        if (centred) {
+            project_mirror_sector(f, spec.sector);
+        }
         normalize(f);
         if (r == spec.sector_root) {
             return f;

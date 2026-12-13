@@ -87,7 +87,6 @@ public:
         relax_poll_steps_ = 0;
         last_e_ = 1e30;
         trail_.clear();
-        track_peak();
         mark_fired();
     }
     bool relaxing() const override { return relaxing_; }
@@ -114,7 +113,6 @@ public:
         psi_ = std::move(shifted);
         gpu_mark_dirty();
         trail_.clear();
-        track_peak();
         spec_dirty_ = true;
         mark_fired();
     }
@@ -132,8 +130,12 @@ public:
         }
         ses::Field3D next = ses::ho2d_ladder(
             psi_, w0_, up ? ses::Rung::Raise : ses::Rung::Lower);
-        if (ses::norm_sq(next) < 1e-6) {
-            note_ = "a|0> = 0: refused";
+        // Energy, not the norm: the relaxed ground leaves a ~1e-5 residual of
+        // band-edge noise. A coherent packet (a|alpha> = alpha|alpha>) has no
+        // quantum to remove either.
+        if (ses::norm_sq(next) < 1e-6 ||
+            (!up && prop_->energy(psi_) - prop_->energy(next) < 0.05 * w0_)) {
+            note_ = "no quantum to remove: refused";
             title_dirty_ = true;
             return false;
         }
@@ -142,7 +144,6 @@ public:
         gpu_mark_dirty();
         note_.clear();
         trail_.clear();
-        track_peak();
         staging_dirty_ = true;
         display_changed_ = true;
         title_dirty_ = true;
@@ -183,7 +184,6 @@ public:
         note_.clear();
         trail_.clear();
         disp_peak_ = 0.0;
-        track_peak();
         spec_dirty_ = true;
         mark_fired();
     }
@@ -226,7 +226,6 @@ public:
                 (1.0 - s) * grab_base_.data()[c] + s * grab_gath_.data()[c];
         }
         ses::normalize(psi_);
-        track_peak();
         staging_dirty_ = true;
         display_changed_ = true;
     }
@@ -374,7 +373,6 @@ protected:
                     last_e_ = e;
                 }
             }
-            track_peak();
             return;
         }
         int left = n;
@@ -387,7 +385,6 @@ protected:
             left -= chunk;
             push_trail();
         }
-        track_peak();
     }
 
 private:

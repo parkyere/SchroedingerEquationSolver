@@ -5,6 +5,7 @@ module;
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <optional>
 #include <vector>
 export module ses.scenario.atom_model;
 export import ses.scenario.manifold_spec;
@@ -29,6 +30,20 @@ constexpr int kAtomRadialSamples = 5119;
 constexpr double kFreeAtomRMax = 600.0;  // a0
 constexpr int kFreeAtomRadialSamples = 14999;
 constexpr double kAuToSec = 2.4188843e-17;  // au time -> seconds
+
+// Free hydrogen levels to n = 10, solved once per process (~0.4 s).
+// FOOTGUN: not inline -- MSVC duplicates an inline module function's static.
+const std::vector<ses::LevelInfo>& free_hydrogen_levels() {
+    static const std::vector<ses::LevelInfo> levels = [] {
+        const ses::RadialGrid rg{kFreeAtomRMax, kFreeAtomRadialSamples};
+        std::vector<double> v(static_cast<std::size_t>(rg.n));
+        for (int i = 0; i < rg.n; ++i) {
+            v[static_cast<std::size_t>(i)] = -1.0 / rg.r(i);
+        }
+        return ses::bound_level_table(rg, v, 10);
+    }();
+    return levels;
+}
 
 class AtomModel {
 public:
@@ -68,18 +83,12 @@ public:
         solve_radial_manifold(rg, v, kStateSpec, kNumStates, kLevelSpec,
                               kNumLevels);
 
-        const ses::RadialGrid free_grid{kFreeAtomRMax, kFreeAtomRadialSamples};
-        std::vector<double> vf(static_cast<std::size_t>(free_grid.n));
-        for (int i = 0; i < free_grid.n; ++i) {
-            vf[static_cast<std::size_t>(i)] = -1.0 / free_grid.r(i);
-        }
-        const std::vector<ses::LevelInfo> table =
-            ses::bound_level_table(free_grid, vf, 10);
+        const std::vector<ses::LevelInfo>& table = free_hydrogen_levels();
         std::fprintf(stderr,
                      "spectrum: free hydrogen atom (true -1/r), ALL %d bound levels to "
                      "n = 10 (E1 lifetimes from our radial engine)\n",
                      static_cast<int>(table.size()));
-        const char* kSpdf = "spdfghijkl";
+        const char* kSpdf = "spdfghiklm";
         for (const ses::LevelInfo& e : table) {
             std::fprintf(stderr,
                          "spectrum: %2d%c  E = %11.6f Ha   tau = %.3e au (%.3e ns)%s\n",
@@ -176,11 +185,12 @@ public:
     // (TransientState below scopes synth_transient/release_state pairs.)
 
     // Overwrites psi with the on-demand normalized orbital idx (collapse).
-    void collapse_onto(ses_vk::Engine& engine, int idx) {
+    // False = the synthesis failed.
+    bool collapse_onto(ses_vk::Engine& engine, int idx) {
         const StateSpec& sp = spec_[static_cast<std::size_t>(idx)];
-        engine.synthesize_into_psi(radial_u_[static_cast<std::size_t>(sp.level)],
-                                   sp.l, sp.m, radial_grid_.h(), radial_grid_.rmax,
-                                   radial_grid_.n);
+        return engine.synthesize_into_psi(
+            radial_u_[static_cast<std::size_t>(sp.level)], sp.l, sp.m,
+            radial_grid_.h(), radial_grid_.rmax, radial_grid_.n);
     }
 
     // Synthesize idx into a FRESH fp32 buffer (caller frees); captures its grid
@@ -356,15 +366,15 @@ public:
     double dipole_z() const { return dipole_z_; }
 
     // Total decay lifetime of a state (sum over channels), TRUE atomic units;
-    // 0 = no open channel (stable/metastable).
-    double lifetime_of(int state) const {
+    // nullopt = no open E1 channel (stable/metastable).
+    std::optional<double> lifetime_of(int state) const {
         double a_sum = 0.0;
         for (const ShellChannel& c : channels_) {
             if (c.from == state) {
                 a_sum += c.a_true;
             }
         }
-        return a_sum > 0.0 ? 1.0 / a_sum : 0.0;
+        return a_sum > 0.0 ? std::optional<double>{1.0 / a_sum} : std::nullopt;
     }
 
     // Blocking prepare_* fallbacks: no-ops once the channel table is built;

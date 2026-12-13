@@ -38,6 +38,7 @@ public:
         set_mask(ses::absorbing_mask(grid1d_, kTun1dAbsorb));
         set_state(ses::gaussian_wavepacket(grid1d_, kTun1dLaunchX, kTun1dSigma,
                                            kTun1dK0));
+        after_batch();
     }
 
     TunnelApi* tunnel() override { return this; }
@@ -68,9 +69,8 @@ protected:
     }
 
     void after_reset() override {
-        p_left_ = 0.0;
-        p_right_ = 0.0;
         t_max_ = 0.0;
+        after_batch();
     }
 
 private:
