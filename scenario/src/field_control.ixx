@@ -33,6 +33,10 @@ struct FieldControl {
                (!b_active() || b_axis == o.b_axis);
     }
 
+    constexpr ses::Vec3d e_vector() const noexcept {
+        return {e_axis == 0 ? e0 : 0.0, e_axis == 1 ? e0 : 0.0,
+                e_axis == 2 ? e0 : 0.0};
+    }
     constexpr ses::Vec3d b_vector() const noexcept {
         return {b_axis == 0 ? b : 0.0, b_axis == 1 ? b : 0.0,
                 b_axis == 2 ? b : 0.0};

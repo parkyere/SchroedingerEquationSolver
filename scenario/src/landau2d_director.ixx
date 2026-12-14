@@ -124,8 +124,7 @@ public:
     // ---- lifecycle ----
     const ses::Grid3D& grid() const override { return disp_grid_; }
     // prop_ stays for the link-resolved energy and as the fallback.
-    void init_compute(ses_vk::DeviceContext& ctx, bool device_ok,
-                      std::int64_t /*free_vram*/) override {
+    void init_compute(ses_vk::DeviceContext& ctx, bool device_ok) override {
         compute_attempted_ = true;
         gpu_.adopt(device_ok && gpu_.engine.initialize(ctx) &&
                    gpu_.engine.set_lattice(
@@ -154,6 +153,9 @@ public:
                 const int chunk = std::min(n, kLd2dChunk);
                 if (!gpu_.run(psi_,
                               [&] { return gpu_.engine.step(chunk); })) {
+                    if (gpu_.lost) {
+                        return;
+                    }
                     // Mask after EVERY step, like the GPU path.
                     for (int s = 0; s < chunk; ++s) {
                         prop_->step(psi_, 1);

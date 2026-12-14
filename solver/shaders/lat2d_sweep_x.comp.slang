@@ -3,6 +3,7 @@
 // One thread per LEFT cell (i even/odd = parity); disjoint -> race-free.
 // CONTRACT: vkcheck check_lattice2d_step / check_lattice2d_relax.
 import complex;
+import dispatch;
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<Complex, Std430DataLayout> psi;
 [[vk::binding(1, 0)]] StructuredBuffer<Complex, Std430DataLayout> link_x;
@@ -22,7 +23,7 @@ struct Params {
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
-    uint idx = tid.x;
+    uint idx = cell_index(tid);
     if (idx >= params.nx * params.ny) {
         return;
     }

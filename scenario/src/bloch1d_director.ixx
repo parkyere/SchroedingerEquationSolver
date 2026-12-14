@@ -45,24 +45,6 @@ constexpr double kBl1dInsetW = 24.0;
 constexpr double kBl1dInsetY0 = 12.0;         // E = 0
 constexpr double kBl1dInsetH = 13.0;          // E_{kBl1dBands}(q = 0)
 
-constexpr double kBl1dRingFull = 0.1;         // |<e^{i k1 x}>| of a filled ring
-
-// No scene reads it now (the title integrates <v>); kept for its committed
-// contract. <x> of a packet on the ring, from z = <e^{i 2 pi x / box}>: continued to the
-// image nearest the last one, held for good once arg z stops locating it.
-struct RingMean {
-    double x = 0.0;
-    bool held = false;
-
-    void follow(std::complex<double> z, double box) {
-        held = held || std::abs(z) < kBl1dRingFull;
-        if (!held) {
-            x += std::remainder(
-                std::arg(z) * box / (2.0 * std::numbers::pi) - x, box);
-        }
-    }
-};
-
 class Bloch1DDirector final : public Line1DDirector, public BlochApi {
 public:
     Bloch1DDirector()

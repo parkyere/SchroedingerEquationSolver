@@ -8,9 +8,8 @@ module;
 #include <string>
 #include <utility>
 #include <vector>
-#include <volk.h>
 export module ses.scenario.line1d_director;
-export import ses.scenario;
+export import ses.scenario.overlay_director;
 export import ses.field;
 export import ses.grid;
 export import ses.observables;
@@ -23,7 +22,6 @@ export import ses.propagator;
 // CPU-only: the split-operator step is cheap, so gpu_ok() is false by design.
 // Overlay convention: white phasor curve (r = r_scale |psi|^2, twist = arg psi);
 // |psi|^2 shadow band + per-vertex phase hue on z = 0; red potential.
-// volk.h textually first: VK_* macros never cross module boundaries.
 
 
 export namespace ses_shell {
@@ -39,17 +37,9 @@ inline void axpy(ses::Field1D& y, std::complex<double> a,
     }
 }
 
-class Line1DDirector : public ScenarioDirector {
+class Line1DDirector : public OverlayOnlyDirector {
 public:
-    // ---- lifecycle ----
     const ses::Grid3D& grid() const override { return grid3d_; }
-    void init_compute(ses_vk::DeviceContext& /*ctx*/, bool /*device_ok*/,
-                      std::int64_t /*free_vram_bytes*/) override {
-        compute_attempted_ = true;
-    }
-    void release_gpu() override {}
-    bool compute_attempted() const override { return compute_attempted_; }
-    bool gpu_ok() const override { return false; }
 
     // ---- per-frame / per-tick ----
     void run_frame() override {
@@ -72,54 +62,31 @@ public:
         }
     }
     void tick() override {
-        // Drop catch-up ticks instead of bundling (BaseDirector pacing).
-        const int per_tick = steps_per_tick() * time_scale_;
-        pending_steps_ = pending_after_tick(pending_steps_, per_tick);
+        OverlayOnlyDirector::tick();
         if (++ticks_ % 10 == 0) {
             title_due_ = true;
         }
     }
 
     // ---- generic controls ----
-    void do_set_real_time() override {}  // NVI base already resets time_scale
     void reset_simulation() override {
         psi_ = initial_;
-        sim_time_ = 0.0;
-        pending_steps_ = 0;
+        restart_clock();
         display_changed_ = true;
         psi_dirty_ = true;
         title_dirty_ = true;
         after_reset();
     }
     void measure_now() override {}
-    void toggle_view_mode() override {}
     bool handle_key(char /*key*/) override { return false; }
 
-    // ---- shell gating ----
-    bool solving() const override { return false; }
-    bool scene_ready() const override { return true; }
-
-    double sim_time() const override { return sim_time_; }
     double sim_dt() const override { return dt_; }
 
     // ---- display accessors ----
-    bool cloud() const override { return false; }
-    double peak() const override { return 1.0; }
-    VkImageView psi_volume_view() override { return VK_NULL_HANDLE; }
-    float next_flash_intensity() override { return 0.0f; }
-    bool take_volume_written() override {
-        return std::exchange(display_changed_, false);
-    }
-    bool take_volume_dirty() override { return false; }
-    bool take_mesh_dirty() override { return false; }
     void mark_display_dirty() override {
         display_changed_ = true;
         psi_dirty_ = true;
     }
-    bool take_title_dirty() override { return std::exchange(title_dirty_, false); }
-    const std::vector<float>& psi_staging() const override { return no_staging_; }
-    const ses::Mesh& mesh() const override { return no_mesh_; }
-    const std::vector<ses::Rgb>& colors() const override { return no_colors_; }
     std::string title_text() override {
         return strf("{}  |  t = {:.1f} au (dt {:.3g}, {} pts){}", scene_name(),
                     sim_time_, dt_, grid1d_.n, title_suffix().c_str());
@@ -183,8 +150,7 @@ protected:
         replace_state(std::move(f));
     }
     void restart(ses::Field1D f) {
-        sim_time_ = 0.0;
-        pending_steps_ = 0;
+        restart_clock();
         set_state(std::move(f));
     }
     // Boundary absorber: psi *= mask each step.
@@ -237,14 +203,9 @@ protected:
     ses::Field1D psi_;
     ses::Field1D initial_;
     std::vector<double> mask_;
-    double sim_time_ = 0.0;
-    int pending_steps_ = 0;
     std::uint64_t ticks_ = 0;
     bool title_due_ = false;
-    bool title_dirty_ = true;
-    bool display_changed_ = true;
     bool psi_dirty_ = true;
-    bool compute_attempted_ = false;
 
     // Loud enough to read hue, quiet enough to keep the curve/potential foreground.
     static constexpr float kBandAlpha = 0.35f;
@@ -254,11 +215,6 @@ protected:
     std::vector<float> plane_quad_;
     std::vector<float> dens_band_;
     std::vector<float> dens_cols_;
-
-private:
-    std::vector<float> no_staging_;
-    ses::Mesh no_mesh_;
-    std::vector<ses::Rgb> no_colors_;
 };
 
 }  // namespace ses_shell

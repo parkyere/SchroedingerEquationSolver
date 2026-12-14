@@ -6,9 +6,11 @@ module;
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <format>
 #include <initializer_list>
 #include <source_location>
 #include <span>
+#include <string>
 #include <vector>
 export module ses.vk.compute;
 export import ses.vk.device;
@@ -32,9 +34,47 @@ inline constexpr std::uint32_t kWorkgroupSize = 256;
 inline constexpr std::uint32_t kFusedWorkgroup = 64;
 inline constexpr std::uint64_t kFenceTimeoutNs = 10ull * 1000 * 1000 * 1000;
 
+// What the user reads once the GPU is gone (DeviceContext::loss_cause).
+inline std::string loss_notice(VkResult cause) {
+    std::string why;
+    switch (cause) {
+        case VK_TIMEOUT:
+            why = std::format("a batch did not finish within {} s",
+                              kFenceTimeoutNs / 1'000'000'000);
+            break;
+        case VK_ERROR_DEVICE_LOST:
+            why = "the driver lost the device";
+            break;
+        default:
+            why = std::format("a command failed ({})", vk_result_str(cause));
+            break;
+    }
+    return std::format("GPU stopped: {}. The simulation is halted. Please "
+                       "restart the program.",
+                       why);
+}
+
 inline constexpr std::uint32_t group_count(
     std::uint64_t n, std::uint32_t group = kWorkgroupSize) {
     return static_cast<std::uint32_t>((n + group - 1) / group);
+}
+
+// Workgroups folded into rows: no dimension passes the 65535 every device
+// takes (256^3 cells are 65536 groups). The shader reads its place with
+// dispatch.slang's cell_index / line_index.
+inline constexpr std::uint32_t kRowGroups = 32768;
+struct GroupRows {
+    std::uint32_t x;
+    std::uint32_t y;
+};
+inline constexpr GroupRows group_rows(std::uint32_t groups) {
+    return groups <= kRowGroups
+               ? GroupRows{groups, 1}
+               : GroupRows{kRowGroups, group_count(groups, kRowGroups)};
+}
+inline void dispatch_rows(VkCommandBuffer cb, std::uint32_t groups) {
+    const GroupRows r = group_rows(groups);
+    vkCmdDispatch(cb, r.x, r.y, 1);
 }
 
 // Binding index matches the shader's layout(); spec-list order is irrelevant.
@@ -186,9 +226,10 @@ public:
                                 1, &set, 1, &dynamic_offset);
     }
 
-    // One thread per element of 0..n-1 (the shader's numthreads is (x, 1, 1)).
+    // One thread per element of 0..n-1 (the shader's numthreads is (x, 1, 1)
+    // and its element cell_index).
     void dispatch_1d(VkCommandBuffer cb, std::uint64_t n) const {
-        vkCmdDispatch(cb, group_count(n, local_size_x_), 1, 1);
+        dispatch_rows(cb, group_count(n, local_size_x_));
     }
 
 private:
@@ -373,26 +414,26 @@ public:
         if (ctx.device_lost) {
             return false;
         }
-        const auto fail = [&](const char* what, const char* why) {
-            std::fprintf(stderr, "vk: %s %s in %s (%s:%u)\n", what, why,
-                         loc.function_name(), loc.file_name(),
-                         static_cast<unsigned>(loc.line()));
-            ctx.device_lost = true;
+        const auto fail = [&](const char* what, VkResult why) {
+            std::fprintf(stderr, "vk: %s %s in %s (%s:%u)\n", what,
+                         vk_result_str(why), loc.function_name(),
+                         loc.file_name(), static_cast<unsigned>(loc.line()));
+            ctx.lose(why);
             return false;
         };
         const VkResult er = vkEndCommandBuffer(cb_);
         if (er != VK_SUCCESS) {
-            return fail("end command buffer", vk_result_str(er));
+            return fail("end command buffer", er);
         }
         // Seam: the cb is ended but never submitted -- exactly a failed
         // vkQueueSubmit (same latch, same return; the pool reset on the next
         // begin retires the orphaned recording).
         if (ctx.fault.take_submit()) {
-            return fail("INJECTED submit", "failure");
+            return fail("INJECTED submit", ctx.fault.submit_result);
         }
         const VkResult fr = vkResetFences(ctx.device, 1, &fence_);
         if (fr != VK_SUCCESS) {
-            return fail("fence reset", vk_result_str(fr));
+            return fail("fence reset", fr);
         }
         VkSubmitInfo si{};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -400,12 +441,12 @@ public:
         si.pCommandBuffers = &cb_;
         const VkResult sr = vkQueueSubmit(queue_, 1, &si, fence_);
         if (sr != VK_SUCCESS) {
-            return fail("queue submit", vk_result_str(sr));
+            return fail("queue submit", sr);
         }
         const VkResult wr = vkWaitForFences(ctx.device, 1, &fence_, VK_TRUE,
                                             kFenceTimeoutNs);
         if (wr != VK_SUCCESS) {
-            return fail("fence wait", vk_result_str(wr));
+            return fail("fence wait", wr);
         }
         return true;
     }

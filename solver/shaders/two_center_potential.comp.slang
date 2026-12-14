@@ -2,6 +2,7 @@
 // half_mul reads V live, so the next step already sees the new axis.
 import grid;
 import two_center;
+import dispatch;
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<float, Std430DataLayout> v;
 [[vk::binding(1, 0)]] ConstantBuffer<TwoCenterParams, Std140DataLayout> params;
@@ -9,7 +10,7 @@ import two_center;
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
-    uint i = tid.x;
+    uint i = cell_index(tid);
     if (i >= params.n) {
         return;
     }

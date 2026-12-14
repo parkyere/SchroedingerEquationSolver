@@ -4,6 +4,7 @@
 import complex;
 import grid;
 import vec;
+import dispatch;
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<Complex, Std430DataLayout> psi;
 
@@ -25,16 +26,14 @@ struct Params {
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
-    uint idx = tid.x;
+    uint idx = cell_index(tid);
     if (idx >= params.n) {
         return;
     }
     int3 v = unflatten_pow2(idx, params.nx, params.ny);
     int f = comp(v, params.freq_axis);
     int p = comp(v, params.coord_axis);
-    // 2f<nf (not f<nf/2): keeps DC=0 at nf=1; matches CPU fftfreq contract.
-    int sf = (2 * f < params.nf) ? f : f - params.nf;
-    float kf = params.kscale * float(sf);
+    float kf = params.kscale * float(signed_freq(f, params.nf));
     float d = params.coeff * (params.cmin + float(p) * params.ch);
     psi[idx] = psi[idx] * cis(-kf * d);
 }

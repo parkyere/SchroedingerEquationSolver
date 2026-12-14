@@ -6,7 +6,6 @@ module;
 #include <array>
 #include <cassert>
 #include <cmath>
-#include <cstdint>
 #include <cstdio>
 #include <iterator>
 #include <limits>
@@ -98,8 +97,7 @@ public:
 
     // Engine, mean-force or field-table failure -> CPU stepping; projection
     // failure -> decay off; absorber failure -> the box stays periodic.
-    void init_compute(ses_vk::DeviceContext& ctx, bool device_ok,
-                      std::int64_t /*free_vram_bytes*/) override {
+    void init_compute(ses_vk::DeviceContext& ctx, bool device_ok) override {
         compute_attempted_ = true;
         gpu_ok_ = device_ok &&
                   engine_.initialize(ctx, sim_.grid(),
@@ -154,11 +152,6 @@ public:
     // Once per frame, BEFORE any render (engine one-shots must not interleave
     // a render).
     void run_frame() override {
-        if (gpu_ok_ && engine_.device_lost()) {
-            std::fprintf(stderr,
-                         "run_frame: GPU device lost -- falling back to CPU\n");
-            leave_gpu_path();  // disarms via after_leaving_gpu() below
-        }
         photon_streaks_.advance_and_build(display_ticks_);
         // Reclaim last frame's async batch FIRST: flips the display volume at a
         // host-observed completion point; all readouts below then see post-step
@@ -721,14 +714,8 @@ public:
                        sim_.grid().x.n));
         if (stepping_ == BaseStepping::RealTime && use_gpu_path() &&
             !solving()) {
-            // r_ddot = -<grad V> - <v> x B: no <v> readback, no number.
-            if (fields_.b_active()) {
-                s += "  emit P n/a (B on)";
-            } else if (std::isnan(radiated_power_)) {
-                s += "  emit P n/a";
-            } else {
-                s += strf("  emit P = {:.2e} au", radiated_power_);
-            }
+            s += "  " + (fields_.b_active() ? std::string("emit P n/a (B on)")
+                                            : emitted_power_label());
         }
         if (solving() && synth_next_ < kNumStates) {
             s += strf("  solving atom: {} ({}/{})",
@@ -808,6 +795,22 @@ private:
 
     double absorber_width() const override { return kAbsorbWidth; }
     double absorber_peak() const override { return kAbsorbPeak; }
+
+    std::vector<ses::Nucleus> nuclei() const override {
+        return {{ses::Vec3d{}, 1.0}};
+    }
+    // + E and the laser, which no nucleus carries (a dressed eigenstate still
+    // reads ~0). r_ddot = -<grad V> - <v> x B: no <v> readback, no force.
+    std::optional<ses::Vec3d> mean_force() override {
+        const std::optional<ses::Vec3d> pull = BaseDirector::mean_force();
+        if (!pull || fields_.b_active()) {
+            return std::nullopt;
+        }
+        const double e_t = laser_pol_ == LaserAxis::Off
+                               ? 0.0
+                               : laser_e0_ * std::cos(laser_omega_ * sim_time());
+        return *pull + fields_.e_vector() + e_t * laser_axis();
+    }
 
     // The engine did not come up: hand its memory back, disarm what needs it.
     void stay_on_cpu() {
@@ -1070,18 +1073,7 @@ private:
                     engine_.scale(static_cast<float>(1.0 / std::sqrt(np.sum)));
                 norm_baseline_ = pinned ? 1.0 : np.sum;
             }
-            // Semiclassical radiated power, d_ddot = <grad V> + E0 cos(w t) e
-            // (GPU mean-force reduction, 4 KB readback; the drive is a kick,
-            // not in its V); ~0 for a stationary eigenstate.
-            const double e_t =
-                laser_pol_ == LaserAxis::Off
-                    ? 0.0
-                    : laser_e0_ * std::cos(laser_omega_ * sim_time());
-            radiated_power_ =
-                fields_.b_active()
-                    ? std::numeric_limits<double>::quiet_NaN()
-                    : ses::larmor_power(engine_.mean_force() +
-                                        e_t * laser_axis());
+            read_radiated_power();
         }
         // Only Cloud draws the display volume; the way back to it rewrites it.
         const ses_vk::StepFlags flags{

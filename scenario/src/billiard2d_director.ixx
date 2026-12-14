@@ -195,6 +195,9 @@ protected:
         while (left > 0) {
             const int chunk = std::min(left, 4);  // sample every 4 steps (4x/tick at x1)
             if (!gpu_.run(psi_, [&] { return gpu_.engine.step(chunk); })) {
+                if (gpu_.lost) {
+                    return;
+                }
                 break;
             }
             accumulate_occupancy(static_cast<double>(chunk));

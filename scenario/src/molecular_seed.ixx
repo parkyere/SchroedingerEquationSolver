@@ -11,13 +11,11 @@ export module ses.scenario.molecular_seed;
 export import ses.field;
 export import ses.grid;
 import ses.observables;
-import ses.wavepacket;
 
 
 // Molecular seed helpers: random_molecular_seed supplies normalized random
-// multi-Gaussian seeds (MoleculeDirectorBase::seed_random); symmetry-tagged
-// H2+ / ring helpers remain for unit tests (H2+ uses ses.spheroidal, Benzene
-// uses ses.lcao).
+// multi-Gaussian seeds (MoleculeDirectorBase::seed_random); the symmetry-tagged
+// H2+ seeds remain for unit tests (the scenes use ses.spheroidal and ses.lcao).
 
 
 export namespace ses_shell {
@@ -113,39 +111,6 @@ ses::Field3D random_molecular_seed(const ses::Grid3D& g, std::uint64_t seed) {
             }
         }
     }
-    ses::normalize(f);
-    return f;
-}
-
-// Deflation-chain seed for state k of a planar molecule (nuclei at z = 0):
-// one REAL Gaussian off every mirror plane, so each of the 8 parity sectors
-// is populated (sigma and pi states alike are reachable) and degenerate
-// pairs come out as standing waves, not ring currents. reach = ring radius.
-ses::Field3D ladder_seed(const ses::Grid3D& g, int k, double reach) {
-    // In units of reach: radii inside the ring, a lift off the plane, widths
-    // that leave the packet on both sides of it.
-    constexpr double kRhoInner = 0.60;
-    constexpr double kRhoStep = 0.13;
-    constexpr int kRhoSteps = 3;
-    constexpr double kLift = 0.25;
-    constexpr double kSigmaPlane = 0.50;
-    constexpr double kSigmaZ = 0.34;
-    // 22.5 deg + k * 45 deg: 22.5 deg off every in-plane mirror.
-    const double theta = (2.0 * k + 1.0) * std::numbers::pi / 8.0;
-    const double rho = reach * (kRhoInner + kRhoStep * (k % kRhoSteps));
-    const double z0 = (k % 2 == 0 ? 1.0 : -1.0) * kLift * reach;
-    return ses::gaussian_wavepacket(
-        g, ses::Vec3d{rho * std::cos(theta), rho * std::sin(theta), z0},
-        ses::Vec3d{kSigmaPlane * reach, kSigmaPlane * reach, kSigmaZ * reach},
-        ses::Vec3d{});
-}
-
-// Seed of rung j of the z-odd (pi) chain: the z-odd part of every other
-// ladder_seed (consecutive rungs a quarter turn apart), normalized. Off the
-// in-plane mirrors: the four z-odd sectors populated, the z-even ones empty.
-ses::Field3D pi_seed(const ses::Grid3D& g, int j, double reach) {
-    ses::Field3D f = ladder_seed(g, 2 * j, reach);
-    ses::project_mirror_parity(f, 2, -1);
     ses::normalize(f);
     return f;
 }

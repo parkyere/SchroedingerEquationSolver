@@ -1,6 +1,7 @@
 // Kinetic phase; coef = -dt/2, k tables in FFT freq order.
 import complex;
 import grid;
+import dispatch;
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<Complex, Std430DataLayout> psi;
 [[vk::binding(1, 0)]] StructuredBuffer<float, Std430DataLayout> kx2;
@@ -18,7 +19,7 @@ struct Params {
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
-    uint i = tid.x;
+    uint i = cell_index(tid);
     if (i >= params.n) {
         return;
     }

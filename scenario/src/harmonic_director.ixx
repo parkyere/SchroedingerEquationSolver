@@ -1,7 +1,6 @@
 module;
 #include <numbers>
 #include <algorithm>
-#include <cassert>
 #include <cstddef>
 #include <cmath>
 #include <cstdio>
@@ -82,6 +81,12 @@ static_assert(is_trap_state(kTrap1PZ, 1, 0, 0) &&
               is_trap_state(kTrap2DZ2, 2, 0, 0) &&
               is_trap_state(kTrap3PZ, 1, 1, 0));
 
+// The quanta a ladder state holds.
+inline constexpr int trap_quanta(int idx) {
+    const RadialLevelSpec& level = kTrapLevels[kTrapStates[idx].level];
+    return 2 * level.k + level.l;
+}
+
 constexpr int kTrapRadialSamples = 3999;
 // Projection-index l cap, derived from the ladder spec (N <= 3 -> f).
 inline constexpr int trap_l_max() {
@@ -92,9 +97,9 @@ inline constexpr int trap_l_max() {
     return m;
 }
 constexpr int kTrapLMax = trap_l_max();
-// The lowering operator acts on every rung, so a jump rebuilt from the ladder
-// alone is only right for a state that lives on it.
-constexpr double kTrapMinTracked = 0.99;
+// Display rate (au^-1) at which one quantum leaves: the ladder's strongest line,
+// 3f_0 -> 2d_z2 = 1.8 quanta's worth, goes at kBaseGammaDisplay.
+constexpr double kTrapLossRate = kBaseGammaDisplay / 1.8;
 
 class HarmonicDirector final : public BaseDirector {
 public:
@@ -125,6 +130,7 @@ protected:
     double default_camera_distance() const override { return 45.0; }
 
     void after_reset() override { pending_measure_ = false; }
+    void on_new_state() override { mean_quanta_.reset(); }
 
     std::string title_suffix() override {
         std::string s = strf("  w = {:.2f} au (T = {:.1f} au, E0 = {:.2f} eV)",
@@ -132,12 +138,9 @@ protected:
                              1.5 * kTrapOmega * kHaToEv);
         if (decay_on_) {
             s += strf("  decay ON: photons {}", photon_count_);
-            if (!last_jump_.empty()) {
-                s += strf(", last {}", last_jump_.c_str());
-            }
-            if (held_tracked_) {
-                s += strf(" (decay HELD: {:.0f}% of psi on the N <= 3 ladder)",
-                          100.0 * *held_tracked_);
+            // Unread while imaginary time cools psi.
+            if (mean_quanta_ && stepping_ == BaseStepping::RealTime) {
+                s += strf(", <N> = {:.2f}", *mean_quanta_);
             }
         }
         if (!last_measure_.empty()) {
@@ -154,11 +157,10 @@ protected:
         }
         pending_measure_ = false;
         if (const std::optional<int> got = measure_energy_collapse(atom_)) {
-            const int n = *got;
-            if (n >= 0 && n < kNumTrapStates) {
-                flush_collapse_error(n);
-                last_measure_ = strf("{} (E = {:.2f} eV)", kTrapStates[n].name,
-                                     atom_.state_energy(n) * kHaToEv);
+            if (*got >= 0) {
+                flush_collapse_error(*got);
+                last_measure_ = strf("N = {} (E = {:.2f} eV)", trap_quanta(*got),
+                                     atom_.state_energy(*got) * kHaToEv);
             } else {
                 // Deficit = untracked bound ladder (N > 3), not continuum.
                 last_measure_ = "outside tracked ladder (N > 3)";
@@ -171,43 +173,18 @@ protected:
         title_dirty_ = true;
     }
 
-    // Decay trials at title cadence through the SAME frequency-group core as
-    // hydrogen (base run_collective_decay_trial): every trap gap is
-    // hbar*omega, so group_by_gap collapses to ONE group -- the damped-HO
-    // collective limit on the tracked ladder (rung coherences survive;
-    // in-interval chains are exact; one streak per arrival), no-jump damping
-    // otherwise. Projects ALL states (0s decays into nothing but superposes).
+    // Photon loss at title cadence. Every gap is w, so one collective operator
+    // per photon, conj(e) . a, acts on any state: rung coherences survive and no
+    // ladder is asked for.
     void after_step_batch() override {
-        if (!decay_on_ || atom_.channels().empty()) {
+        if (!decay_on_) {
             return;
         }
         decay_accum_dt_ += pending_gpu_steps_ * sim_.dt();
-        if (!gpu_title_due_) {
-            return;
+        if (gpu_title_due_) {
+            run_photon_loss_trial(kTrapOmega, kTrapLossRate);
+            mean_quanta_ = engine_.mean_quanta(kTrapOmega);
         }
-        assert(proj_ready_);   // trials read the project_psi deposit
-        if (!engine_.project_psi()) {
-            skip_decay_trial();
-            return;
-        }
-        const DecayTrialResult r = run_collective_decay_trial(atom_, 0);
-        if (!r.jumped) {
-            apply_no_jump_damping(atom_, r.trial_dt);
-        }
-    }
-
-    double decay_min_tracked() const override { return kTrapMinTracked; }
-
-    void on_decay_jump(const ses::IntervalJump& j) override {
-        const char* name =
-            (j.dominant_to >= 0 && j.dominant_to < kNumTrapStates)
-                ? kTrapStates[static_cast<std::size_t>(j.dominant_to)].name
-                : "?";
-        last_jump_ = strf("hw -> {}", name);
-        std::fprintf(
-            stderr,
-            "trap decay: collective jump -> %s (photon #%lld, t=%.1f au)\n",
-            name, photon_count_, sim_.time() + gpu_time_);
     }
 
 private:
@@ -226,7 +203,7 @@ private:
         }};
     }
 
-    // Lazy: built on the first 5 / D / E.
+    // Lazy: built on the first 5 / E.
     bool ensure_manifold() {
         if (!use_gpu_path()) {
             return false;
@@ -250,7 +227,7 @@ private:
                 atom_.radial_grid().h(), kTrapLMax);
             if (!proj_ready_) {
                 std::fprintf(stderr, "trap: projection index setup failed -- "
-                                     "measurement/decay disabled\n");
+                                     "measurement disabled\n");
                 return false;
             }
         }
@@ -259,7 +236,7 @@ private:
 
     void toggle_decay() {
         if (!decay_on_) {
-            if (!ensure_manifold()) {
+            if (!use_gpu_path()) {
                 return;
             }
             restart_decay_clock();
@@ -302,6 +279,7 @@ private:
     ses_shell::AtomModel atom_;
     bool proj_ready_ = false;
     bool pending_measure_ = false;
+    std::optional<double> mean_quanta_;  // <N> after the last decay trial
 };
 
 }  // namespace ses_shell

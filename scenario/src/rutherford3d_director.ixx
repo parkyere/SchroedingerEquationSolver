@@ -128,6 +128,13 @@ protected:
     double absorber_width() const override { return kRu3dAbsorberWidth; }
     double absorber_peak() const override { return kRu3dAbsorberPeak; }
     double projectile_charge() const override { return kRu3dZProj; }
+    // The beam never gets to where V is capped (clamp_trotter_phase).
+    std::vector<ses::Nucleus> nuclei() const override {
+        return {{ses::Vec3d{}, -kRu3dZProj * z_}};
+    }
+    double flow_speed_limit() const override {
+        return std::numbers::pi / sim_.grid().x.spacing();  // band edge
+    }
     bool relax_allowed() const override { return false; }  // no bound target
 
     // gold nucleus (CPK color)

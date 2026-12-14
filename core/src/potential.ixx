@@ -4,6 +4,7 @@ module;
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <span>
 #include <vector>
 export module ses.potential;
 export import ses.grid;
@@ -213,6 +214,22 @@ inline Vec3d coulomb_mean_force(const Field3D& psi, Vec3d c, double Z) {
         f = f + a;
     }
     return g.cell_volume() * f;
+}
+
+// V = -z band_limited_coulomb(|r - at|): z < 0 repels.
+struct Nucleus {
+    Vec3d at;
+    double z;
+};
+
+// <grad V> over all of them.
+inline Vec3d coulomb_mean_force(const Field3D& psi,
+                                std::span<const Nucleus> nuclei) {
+    Vec3d f{};
+    for (const Nucleus& a : nuclei) {
+        f = f + coulomb_mean_force(psi, a.at, a.z);
+    }
+    return f;
 }
 
 inline std::vector<double> barrier_potential(const Grid1D& g, double v0,

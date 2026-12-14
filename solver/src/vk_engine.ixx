@@ -25,12 +25,14 @@ module;
 #include <complex>
 #include <limits>
 #include <numbers>
+#include <optional>
 export module ses.vk.engine;
 export import ses.vk.compute;
 import ses.mc.tables;
 export import ses.grid;
+import ses.oscillator3d;
 import ses.spectral;
-import ses.potential;
+export import ses.potential;
 import ses.harmonics;
 export import ses.vec;
 export import ses.drive;
@@ -80,6 +82,9 @@ struct EngineKernels {
     Spirv copy;
     Spirv synth;
     Spirv force;
+    Spirv nuclear_force;
+    Spirv oscillator_mul;
+    Spirv oscillator_sum;
     Spirv two_center;
     Spirv two_center_force;
     Spirv dipole;
@@ -87,8 +92,6 @@ struct EngineKernels {
     Spirv bridge_store;
     Spirv bridge_load;    // vkcheck's volume readback; unused here
     Spirv flow_velocity;  // fp32 Bohmian v, optional
-    Spirv pack;
-    Spirv unpack;
     Spirv mirror_project;  // optional
     Spirv weighted_norm;   // optional
 };
@@ -126,6 +129,40 @@ struct alignas(16) McwfParams {
 };
 static_assert(offsetof(McwfParams, lm) == 64 &&
               offsetof(McwfParams, coef) == 192 && sizeof(McwfParams) == 320);
+
+// Nuclei one mean_force() takes; nuclear_force.comp mirrors this count.
+inline constexpr std::size_t kMaxNuclei = 16;
+
+// std140 mirror of nuclear_force.comp's Params.
+struct alignas(16) NuclearParams {
+    std::uint32_t n;
+    std::int32_t nx;
+    std::int32_t ny;
+    std::uint32_t count;
+    GridBox box;                  // cell_h.w = h
+    float nuclei[kMaxNuclei][4];  // xyz, w = Z
+};
+static_assert(offsetof(NuclearParams, nuclei) == 48 &&
+              sizeof(NuclearParams) == 304);
+
+// std140 mirror of oscillator.slang's OscillatorParams.
+struct alignas(16) OscillatorParams {
+    std::uint32_t n;
+    std::int32_t nx;
+    std::int32_t ny;
+    std::int32_t nz;
+    std::int32_t momentum;  // q: 0 = position, 1 = wavenumber
+    std::int32_t add;       // 1: psi += f |state>, 0: psi <- f psi
+    float decay;            // f(q) = e^{-decay q^2} (c[0] + c[1..3] . q)
+    float pad0;
+    float origin[4];
+    float step[4];
+    float c[4][2];  // (re, im)
+};
+static_assert(offsetof(OscillatorParams, origin) == 32 &&
+              offsetof(OscillatorParams, c) == 64 &&
+              sizeof(OscillatorParams) == 96);
+
 struct KinMulParams {
     std::uint32_t n;
     std::int32_t nx;
@@ -144,6 +181,9 @@ struct StepFlags {
     bool absorb = false;
     bool bridge = false;
 };
+
+// Default speed clamp of the flow read-out (au).
+inline constexpr double kFlowSpeedLimit = 3.0;
 
 // What a second initialize() must find at its default: every descriptor set
 // (they die with the arena) and every memo about them or about the buffers.
@@ -179,6 +219,10 @@ struct EngineSession {
     VkDescriptorSet mirror_set_ = VK_NULL_HANDLE;
     VkDescriptorSet tally_set_ = VK_NULL_HANDLE;
     VkDescriptorSet force_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet nuclear_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet osc_mul_set_[2] = {};  // position, wavenumber
+    VkDescriptorSet osc_sum_set_[2] = {};
+    VkDescriptorSet osc_add_set_ = VK_NULL_HANDLE;
     VkDescriptorSet tc_pot_set_ = VK_NULL_HANDLE;
     VkDescriptorSet tc_sched_set_ = VK_NULL_HANDLE;
     VkDescriptorSet tc_force_set_ = VK_NULL_HANDLE;
@@ -186,9 +230,6 @@ struct EngineSession {
     VkDescriptorSet proj_set_ = VK_NULL_HANDLE;
     VkDescriptorSet store_set_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkDescriptorSet flow_vel_set_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    VkDescriptorSet pack_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet unpack_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet inner_any_set_ = VK_NULL_HANDLE;
     VkDescriptorSet synth_any_set_ = VK_NULL_HANDLE;
     VkDescriptorSet norm_any_set_ = VK_NULL_HANDLE;
     VkDescriptorSet scale_any_set_ = VK_NULL_HANDLE;
@@ -205,6 +246,7 @@ struct EngineSession {
     bool proj_ok_ = false;  // the last set_projection_index fully succeeded
     bool proj_valid_ = false;  // the last project_psi succeeded on this index
     bool tally_ready_ = false;
+    bool osc_ready_ = false;  // ensure_oscillator fully succeeded
     bool mc_buffers_ok_ = false;
     bool mc_overflow_warned_ = false;
     bool volume_ready_ = false;  // ensure_volume fully succeeded
@@ -234,6 +276,7 @@ struct EngineSession {
 
     // Values the scene set.
     ses::Vec3d flow_b_{};
+    double flow_v_max_ = kFlowSpeedLimit;
     double dtau_ = 0.0;
     double proj_h_radial_ = 0.0;
     std::vector<std::vector<std::complex<double>>> glm_host_;
@@ -294,14 +337,6 @@ public:
 
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(ctx.phys_dev, &props);
-        // 256^3 needs 65536 groups; Vulkan guarantees 65535.
-        const std::uint32_t cell_groups = group_count(cells_);
-        if (cell_groups > props.limits.maxComputeWorkGroupCount[0]) {
-            std::fprintf(stderr,
-                         "ses_vk::Engine: %u workgroups exceed this device's "
-                         "limit of %u: results are undefined\n",
-                         cell_groups, props.limits.maxComputeWorkGroupCount[0]);
-        }
         // Dynamic-UBO slot stride (kick AND two-center schedules share it):
         // device min offset alignment, grown to hold the larger record. A
         // KickParams-only stride overlapped TwoCenterParams slots wherever the
@@ -378,6 +413,18 @@ public:
                             {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
                             {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                             {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}}) ||
+            !nuclear_force_.create(ctx, blobs.nuclear_force,
+                                   {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                                    {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
+                                    {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}}) ||
+            !osc_mul_.create(ctx, blobs.oscillator_mul,
+                             {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                              {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
+                              {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}}) ||
+            !osc_sum_.create(ctx, blobs.oscillator_sum,
+                             {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                              {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
+                              {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}}) ||
             !two_center_k_.create(ctx, blobs.two_center,
                                   {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                                    {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC}}) ||
@@ -399,15 +446,7 @@ public:
             !bridge_store_.create(ctx, blobs.bridge_store,
                                   {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                                    {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
-                                   {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}}) ||
-            !pack_.create(ctx, blobs.pack,
-                          {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
-                           {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
-                           {6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}}) ||
-            !unpack_.create(ctx, blobs.unpack,
-                            {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
-                             {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
-                             {6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}})) {
+                                   {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}})) {
             return false;
         }
 
@@ -794,7 +833,7 @@ public:
         wait_async();
         if (ctx_->device_lost) {
             async_bridged_ = false;
-            return false;  // device lost: skip (the director drops to the CPU path)
+            return false;
         }
         if (!ensure_async()) {
             return step(nsteps, flags);
@@ -812,9 +851,11 @@ public:
             return step(nsteps, flags);
         }
         async_bridged_ = record_step_batch(async_cb_, nsteps, flags);
-        if (ctx_->fault.take(ctx_->fault.async_end) ||
-            vkEndCommandBuffer(async_cb_) != VK_SUCCESS) {
-            ctx_->device_lost = true;  // cb state unknown: poison the GPU path
+        const VkResult er = ctx_->fault.take(ctx_->fault.async_end)
+                                ? VK_ERROR_OUT_OF_HOST_MEMORY
+                                : vkEndCommandBuffer(async_cb_);
+        if (er != VK_SUCCESS) {
+            ctx_->lose(er);  // cb state unknown: poison the GPU path
             async_bridged_ = false;
             return false;
         }
@@ -826,9 +867,11 @@ public:
         }
         // A fence left signaled would let wait_async return before the batch
         // ran: a failed reset poisons the path, as in OneShot::submit_and_wait.
-        if (vkResetFences(ctx_->device, 1, &async_fence_) != VK_SUCCESS) {
-            std::fprintf(stderr, "ses_vk::Engine: async fence reset failed\n");
-            ctx_->device_lost = true;
+        const VkResult rr = vkResetFences(ctx_->device, 1, &async_fence_);
+        if (rr != VK_SUCCESS) {
+            std::fprintf(stderr, "ses_vk::Engine: async fence reset %s\n",
+                         vk_result_str(rr));
+            ctx_->lose(rr);
             async_bridged_ = false;
             return false;
         }
@@ -841,7 +884,7 @@ public:
         if (asr != VK_SUCCESS) {
             std::fprintf(stderr, "ses_vk::Engine: async step-batch submit %s\n",
                          vk_result_str(asr));
-            ctx_->device_lost = true;
+            ctx_->lose(asr);
             async_bridged_ = false;
             return false;
         }
@@ -861,8 +904,8 @@ public:
             std::fprintf(stderr,
                          "ses_vk::Engine: async step-batch fence wait %s\n",
                          vk_result_str(awr));
-            ctx_->device_lost = true;  // async batch hung/faulted: device is gone
-            async_bridged_ = false;    // its bridge store never completed: no flip
+            ctx_->lose(awr);         // async batch hung/faulted: device is gone
+            async_bridged_ = false;  // its bridge store never completed: no flip
         }
         async_pending_ = false;
         if (async_bridged_) {
@@ -1574,9 +1617,9 @@ public:
         return shot.submit_and_wait(*ctx_);
     }
 
-    // Copy psi into a resident fp32 state buffer and grid-normalize on device.
-    // Reuses `reuse_handle` in place when it names a live fp32 state; on
-    // failure releases `reuse_handle` (if valid) and returns -1.
+    // Copy psi into a resident state buffer and grid-normalize on device.
+    // Reuses `reuse_handle` in place when it names a live state; on failure
+    // releases `reuse_handle` (if valid) and returns -1.
     [[nodiscard]] int capture_psi_to_state(int reuse_handle = -1) {
         wait_async();
         if (ctx_->device_lost) {
@@ -1586,10 +1629,6 @@ public:
             return -1;
         }
         State* st = state_at(reuse_handle);
-        if (st != nullptr && st->is_half) {
-            release_state(reuse_handle);
-            st = nullptr;
-        }
         if (st == nullptr) {
             reuse_handle = create_state_buffer_uninit();
             if (reuse_handle < 0) {
@@ -1626,7 +1665,7 @@ public:
 
     // ---- resident states (one int handle space) ---------------------------
 
-    // Upload a CPU state into its own resident fp32 buffer; returns a handle
+    // Upload a CPU state into its own resident buffer; returns a handle
     // usable with every per-state op, or -1 on failure.
     [[nodiscard]]
     int create_state_buffer(const std::vector<std::complex<double>>& state) {
@@ -1643,7 +1682,7 @@ public:
     }
 
     // Free a resident state's buffer. The slot and its (expensive) descriptor
-    // sets are RETAINED and the index recycled via free_full_states_ so a
+    // sets are RETAINED and the index recycled via free_states_ so a
     // synth/release churn doesn't leak them. Contract: the handle is dead
     // after this -- a reused slot may alias a later state (use-after-release
     // is a caller bug).
@@ -1654,14 +1693,11 @@ public:
         }
         wait_async();
         vkDeviceWaitIdle(ctx_->device);
-        const bool full = !st->is_half && st->inner_set != VK_NULL_HANDLE;
         ctx_->destroy_buffer(&st->buf);  // nulls st->buf -> state_at() == dead
-        if (full) {
-            free_full_states_.push_back(handle);
-        }
+        free_states_.push_back(handle);
     }
 
-    // <state|psi> = sum conj(state)*psi * dV (fp16 states decode to scratch).
+    // <state|psi> = sum conj(state)*psi * dV.
     // 0 on failure too: a caller that must tell them apart takes the overload.
     std::complex<double> inner_with_psi(int handle) {
         std::complex<double> c{};
@@ -1673,27 +1709,11 @@ public:
         if (st == nullptr) {
             return false;
         }
-        VkDescriptorSet set = st->inner_set;
-        if (st->is_half) {
-            const VkBuffer sbuf = decode(st, 0);
-            if (sbuf == VK_NULL_HANDLE) {
-                return false;
-            }
-            const auto storage = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            arena_.write_buffer(*ctx_, inner_any_set_, 0, storage, psi_.buf);
-            arena_.write_buffer(*ctx_, inner_any_set_, 1,
-                                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                                muln_ubo_.buf, sizeof(MulParams));
-            arena_.write_buffer(*ctx_, inner_any_set_, 2, storage,
-                                partials_.buf);
-            arena_.write_buffer(*ctx_, inner_any_set_, 3, storage, sbuf);
-            set = inner_any_set_;
-        }
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
             return false;
         }
-        inner_.bind(shot.cb(), set);
+        inner_.bind(shot.cb(), st->inner_set);
         vkCmdDispatch(shot.cb(), kGroups, 1, 1);
         record_partials_readback(shot.cb());
         const bool ok = shot.submit_and_wait(*ctx_);
@@ -1740,7 +1760,7 @@ public:
         return stats;
     }
 
-    // psi += (cre + i cim) * state: superposition seeding. fp32 states only.
+    // psi += (cre + i cim) * state: superposition seeding.
     // False = psi untouched.
     [[nodiscard]] bool add_state_into_psi(int handle, double cre, double cim) {
         return subtract_projection(handle, -cre, -cim);
@@ -2107,7 +2127,7 @@ public:
         return read_floats(mc_vbuf_, count, out);
     }
 
-    // Re-synthesize into an existing fp32 state buffer (see scratch note).
+    // Re-synthesize into an existing state buffer (see scratch note).
     // Result handle: the SAME handle on success, -1 on failure.
     [[nodiscard]]
     SynthResult synthesize_state_over(int handle,
@@ -2116,7 +2136,7 @@ public:
                                       int n_radial) {
         SynthResult res;
         State* st = state_at(handle);
-        if (st == nullptr || st->is_half) {
+        if (st == nullptr) {
             return res;
         }
         if (!synthesize_into_buffer(st->buf, u, l, m, h_radial, rmax,
@@ -2127,12 +2147,12 @@ public:
         return res;
     }
 
-    // psi <- src (bitwise; the quantum-jump collapse path). fp32 states only.
-    // False = psi not written.
+    // psi <- src (bitwise; the quantum-jump collapse path). False = psi not
+    // written.
     [[nodiscard]] bool copy_into_psi(int handle) {
         wait_async();
         State* st = state_at(handle);
-        if (st == nullptr || st->is_half) {
+        if (st == nullptr) {
             return false;
         }
         OneShot shot;
@@ -2254,13 +2274,13 @@ public:
     // Uniform B (a.u.) of the flow read-out; 0 until set. The caller keeps it
     // equal to the field magnetic_step propagates; the next bridge sees it.
     void set_flow_magnetic_field(const ses::Vec3d& b) {
-        wait_async();  // the batch's bridge tail may still read the UBO
         flow_b_ = b;
-        if (flow_vel_ubo_.buf == VK_NULL_HANDLE) {
-            return;  // ensure_volume stages it
-        }
-        const FlowVelParams fvp = flow_vel_params();
-        write_ubo(*ctx_, flow_vel_ubo_, fvp);
+        restage_flow_params();
+    }
+    // Speed clamp of the flow read-out (au); the next bridge sees it.
+    void set_flow_speed_limit(double v_max) {
+        flow_v_max_ = v_max;
+        restage_flow_params();
     }
 
     // Raw rgba16f texels of the displayed velocity volume (check only).
@@ -2335,11 +2355,7 @@ public:
     }
 
     // ---- semiclassical radiation (Ehrenfest mean force) -----------------
-    // Arm mean_force. The kernel takes periodic central differences of the
-    // LIVE propagation potential v_buf_ in-shader -- no gradient field and no
-    // second copy of V: set_potential, the two-center rebuild and its per-kick
-    // schedule are all seen by the next read (a copy went stale as soon as
-    // the H2+ nuclei turned). Idempotent.
+    // Arm mean_force. Idempotent.
     [[nodiscard]] bool enable_mean_force() {
         if (force_set_ == VK_NULL_HANDLE) {
             struct alignas(16) ForceParams {
@@ -2373,30 +2389,128 @@ public:
         return true;
     }
 
-    // <grad V> = sum |psi|^2 grad V * dV over v_buf_; zero until
-    // enable_mean_force(). Equals the dipole acceleration only at B = 0 with no
-    // laser: the <v> x B and E(t) terms never enter v_buf_.
-    ses::Vec3d mean_force() {
+    // <grad V> = sum |psi|^2 grad V dV; nullopt = not read. Equals the dipole
+    // acceleration only at B = 0 with no laser: the <v> x B and E(t) terms are
+    // in no V.
+    // nuclei: V's Coulomb part, each with its analytic gradient
+    // (ses::coulomb_mean_force); other terms of V are the caller's to add.
+    // None: periodic central differences of the LIVE v_buf_, all its terms;
+    // they read a Coulomb V low, by 24% at h = 0.3125 (tests/rotor_test.cpp).
+    // CONTRACT: vkcheck engine_force, engine_nuclear_force.
+    [[nodiscard]] std::optional<ses::Vec3d> mean_force(
+        std::span<const ses::Nucleus> nuclei = {}) {
         wait_async();  // reads psi: never mid-batch
-        if (force_set_ == VK_NULL_HANDLE) {
-            return ses::Vec3d{};
+        if (force_set_ == VK_NULL_HANDLE ||
+            (!nuclei.empty() && !stage_nuclei(nuclei))) {
+            return std::nullopt;
         }
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
-            return ses::Vec3d{};
+            return std::nullopt;
         }
-        force_.bind(shot.cb(), force_set_);
+        if (nuclei.empty()) {
+            force_.bind(shot.cb(), force_set_);
+        } else {
+            nuclear_force_.bind(shot.cb(), nuclear_set_);
+        }
         vkCmdDispatch(shot.cb(), kGroups, 1, 1);
         record_buffer_readback(shot.cb(), force_partials_,
                                4 * kGroups * sizeof(float));
-        const bool ok = shot.submit_and_wait(*ctx_);
-        if (!ok) {
-            return ses::Vec3d{};
+        if (!shot.submit_and_wait(*ctx_)) {
+            return std::nullopt;
         }
         double g3[3];
         sum_partials(4, 3, g3);
-        return ses::Vec3d{g3[0] * cell_volume_, g3[1] * cell_volume_,
-                          g3[2] * cell_volume_};
+        return cell_volume_ * ses::Vec3d{g3[0], g3[1], g3[2]};
+    }
+
+    // ---- isotropic oscillator about the origin, m = 1 (ses.oscillator3d) ---
+    // CONTRACT: vkcheck engine_oscillator.
+
+    // <N>, psi's norm divided out; nullopt = not read. psi goes through one
+    // FFT pair and back.
+    [[nodiscard]] std::optional<double> mean_quanta(double omega) {
+        wait_async();
+        if (!ensure_oscillator()) {
+            return std::nullopt;
+        }
+        stage_oscillator(kPosition, {});
+        stage_oscillator(kMomentum, {});
+        // Seam: shared with project_psi.
+        if (ctx_->fault.take(ctx_->fault.project)) {
+            ctx_->fault.begin = true;
+        }
+        OneShot shot;
+        if (!shot.begin_compute(*ctx_)) {
+            return std::nullopt;
+        }
+        Recorder r{shot.cb(), true};
+        r.dispatch(osc_sum_, osc_sum_set_[kPosition], kGroups);
+        record_in_k_space(r, [&] {
+            r.dispatch(osc_sum_, osc_sum_set_[kMomentum], kGroups);
+        });
+        record_buffer_readback(shot.cb(), osc_partials_,
+                               4 * kGroups * sizeof(float));
+        if (!shot.submit_and_wait(*ctx_)) {
+            return std::nullopt;
+        }
+        double s[4];  // sum |psi|^2 r^2, sum |psi|^2, the same in k
+        sum_partials(4, 4, s);
+        const double n = ses::quanta_of(omega, s[0] / s[1], s[2] / s[3]);
+        return std::isfinite(n) ? std::optional<double>{n} : std::nullopt;
+    }
+
+    // psi <- e^{-theta N} psi, its norm free. False = psi untouched.
+    [[nodiscard]] bool damp_quanta(double omega, double theta) {
+        wait_async();
+        if (!ensure_oscillator()) {
+            return false;
+        }
+        const ses::QuantaDamping d = ses::quanta_damping(grid_, omega, theta);
+        stage_oscillator(kPosition,
+                         {.decay = 0.5 * d.alpha, .c0 = std::sqrt(d.gain)});
+        stage_oscillator(kMomentum, {.decay = 0.5 * d.beta, .c0 = 1.0});
+        OneShot shot;
+        if (!shot.begin_compute(*ctx_)) {
+            return false;
+        }
+        Recorder r{shot.cb(), true};
+        for (int s = 0; s < d.steps; ++s) {
+            r.dispatch_1d(osc_mul_, osc_mul_set_[kPosition], cells_);
+            record_in_k_space(r, [&] {
+                r.dispatch_1d(osc_mul_, osc_mul_set_[kMomentum], cells_);
+            });
+            r.dispatch_1d(osc_mul_, osc_mul_set_[kPosition], cells_);
+        }
+        return shot.submit_and_wait(*ctx_);
+    }
+
+    // psi <- (c . a)|state>, its norm free. False = psi untouched.
+    [[nodiscard]] bool lower_quantum_from(int handle, double omega,
+                                          const ses::DipoleMatrixElement& c) {
+        wait_async();
+        State* st = state_at(handle);
+        if (st == nullptr || !ensure_oscillator()) {
+            return false;
+        }
+        const std::complex<double> k{0.0, 1.0 / std::sqrt(2.0 * omega)};
+        const double q = std::sqrt(0.5 * omega);
+        stage_oscillator(kMomentum, {.c = {k * c.x, k * c.y, k * c.z}});
+        stage_oscillator(kPosition,
+                         {.c = {q * c.x, q * c.y, q * c.z}, .add = true});
+        arena_.write_buffer(*ctx_, osc_add_set_, 3,
+                            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, st->buf.buf);
+        OneShot shot;
+        if (!shot.begin_compute(*ctx_)) {
+            return false;
+        }
+        Recorder r{shot.cb(), true};
+        r.dispatch_1d(copy_, st->copy_set, cells_);
+        record_in_k_space(r, [&] {
+            r.dispatch_1d(osc_mul_, osc_mul_set_[kMomentum], cells_);
+        });
+        r.dispatch_1d(osc_mul_, osc_add_set_, cells_);
+        return shot.submit_and_wait(*ctx_);
     }
 
     // ---- Ehrenfest rigid rotor (H2+ rotor scene) -------------------------
@@ -2519,78 +2633,13 @@ public:
         return res;
     }
 
-    // Synthesize + normalize in fp32 (the tested path), then pack to fp16
-    // storage (cells uints, half the footprint); the result handle is fp16.
-    // Consumers unpack fp16 to scratch on demand (decode-on-use).
-    [[nodiscard]]
-    SynthResult synthesize_state_half(const std::vector<double>& u, int l,
-                                      int m, double h_radial, double rmax,
-                                      int n_radial) {
-        SynthResult res;
-        if (!ensure_fp16()) {
-            return res;
-        }
-        struct ScopedBuffer {
-            DeviceContext* ctx;
-            Buffer* buf;
-            ~ScopedBuffer() {
-                if (buf != nullptr) {
-                    ctx->destroy_buffer(buf);
-                }
-            }
-            void release() noexcept { buf = nullptr; }
-        };
-        Buffer tmp{};
-        if (!ctx_->create_device_buffer(field_bytes_, &tmp)) {
-            return res;
-        }
-        ScopedBuffer tmp_guard{ctx_, &tmp};
-        if (!synthesize_into_buffer(tmp, u, l, m, h_radial, rmax, n_radial,
-                                    &res.peak, &res.norm2)) {
-            return res;
-        }
-        State st;
-        st.is_half = true;
-        if (!ctx_->create_device_buffer(cells_ * sizeof(std::uint32_t),
-                                        &st.buf)) {
-            return res;
-        }
-        ScopedBuffer st_guard{ctx_, &st.buf};
-        // pack tmp(fp32, binding 0) -> st.buf(fp16, binding 6).
-        const auto storage = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        arena_.write_buffer(*ctx_, pack_set_, 0, storage, tmp.buf);
-        arena_.write_buffer(*ctx_, pack_set_, 6, storage, st.buf.buf);
-        OneShot shot;
-        if (!shot.begin_compute(*ctx_)) {
-            return res;
-        }
-        barrier_compute_to_compute(shot.cb());
-        pack_.bind(shot.cb(), pack_set_);
-        pack_.dispatch_1d(shot.cb(), cells_);
-        const bool packed = shot.submit_and_wait(*ctx_);
-        ctx_->destroy_buffer(&tmp);
-        tmp_guard.release();
-        if (!packed) {
-            return res;
-        }
-        states_.push_back(st);
-        st_guard.release();
-        res.handle = static_cast<int>(states_.size()) - 1;
-        return res;
-    }
-
     // <to| r |from> = sum conj(to)*(x,y,z)*from * dV from two resident
-    // states (fp32, or fp16 decoded to scratch), component-wise complex.
+    // states, component-wise complex.
     ses::DipoleMatrixElement dipole_between(int to_h, int from_h) {
         wait_async();
         State* to = state_at(to_h);
         State* from = state_at(from_h);
         if (to == nullptr || from == nullptr || !ensure_dipole()) {
-            return {};
-        }
-        VkBuffer to_buf = decode(to, 0);
-        VkBuffer from_buf = decode(from, 1);
-        if (to_buf == VK_NULL_HANDLE || from_buf == VK_NULL_HANDLE) {
             return {};
         }
         DipoleParams dp{};
@@ -2602,8 +2651,8 @@ public:
         // The shared set is re-pointed per call (all submissions fence-wait,
         // so the set is never in flight when rewritten).
         const auto storage = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        arena_.write_buffer(*ctx_, dipole_set_, 0, storage, to_buf);
-        arena_.write_buffer(*ctx_, dipole_set_, 3, storage, from_buf);
+        arena_.write_buffer(*ctx_, dipole_set_, 0, storage, to->buf.buf);
+        arena_.write_buffer(*ctx_, dipole_set_, 3, storage, from->buf.buf);
 
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
@@ -2823,8 +2872,8 @@ public:
     }
 
     // Latched: a submit or fence wait (kFenceTimeoutNs) failed, or a batch could
-    // not be recorded. The GPU path is dead; the director falls back to the CPU.
-    bool device_lost() const { return ctx_->device_lost; }
+    // not be recorded. The GPU path is dead and the shell stops the scene.
+    bool device_lost() const { return ctx_ != nullptr && ctx_->device_lost; }
 
     void destroy() {
         if (ctx_ == nullptr) {
@@ -2852,17 +2901,18 @@ public:
             ctx_->destroy_buffer(&st.buf);
         }
         states_.clear();
-        free_full_states_.clear();
+        free_states_.clear();
         arena_.destroy(*ctx_);
         weighted_norm_.destroy(*ctx_);
         mirror_project_.destroy(*ctx_);
-        unpack_.destroy(*ctx_);
-        pack_.destroy(*ctx_);
         bridge_store_.destroy(*ctx_);
         flow_vel_k_.destroy(*ctx_);
         project_.destroy(*ctx_);
         dipole_.destroy(*ctx_);
         force_.destroy(*ctx_);
+        nuclear_force_.destroy(*ctx_);
+        osc_mul_.destroy(*ctx_);
+        osc_sum_.destroy(*ctx_);
         two_center_k_.destroy(*ctx_);
         tc_force_k_.destroy(*ctx_);
         ctx_->destroy_buffer(&tc_ubo_);
@@ -2902,8 +2952,6 @@ public:
         ctx_->destroy_buffer(&relax_ky_);
         ctx_->destroy_buffer(&relax_kx_);
         ctx_->destroy_buffer(&relax_half_);
-        ctx_->destroy_buffer(&decode_scratch_[1]);
-        ctx_->destroy_buffer(&decode_scratch_[0]);
         ctx_->destroy_buffer(&bridge_ubo_);
         ctx_->destroy_image(&volume_[1]);
         ctx_->destroy_image(&volume_[0]);
@@ -2918,6 +2966,11 @@ public:
         ctx_->destroy_buffer(&dipole_ubo_);
         ctx_->destroy_buffer(&force_partials_);
         ctx_->destroy_buffer(&force_ubo_);
+        ctx_->destroy_buffer(&nuclear_ubo_);
+        for (Buffer& ubo : osc_ubo_) {
+            ctx_->destroy_buffer(&ubo);
+        }
+        ctx_->destroy_buffer(&osc_partials_);
         ctx_->destroy_buffer(&radial_buf_);
         ctx_->destroy_buffer(&synth_ubo_);
         ctx_->destroy_buffer(&axpy_ubo_);
@@ -3068,6 +3121,14 @@ private:
             vkCmdDispatch(cb, groups, 1, 1);
             barrier_pending = true;
         }
+        // One workgroup per line (line_index).
+        void dispatch_lines(const Kernel& k, VkDescriptorSet set,
+                            std::uint32_t lines) {
+            barrier_if_pending();
+            k.bind(cb, set);
+            dispatch_rows(cb, lines);
+            barrier_pending = true;
+        }
         void dispatch_1d(const Kernel& k, VkDescriptorSet set, std::uint64_t n) {
             barrier_if_pending();
             k.bind(cb, set);
@@ -3198,11 +3259,8 @@ private:
         });
     }
 
-    // A resident state: its buffer (fp32, or fp16-packed at half footprint)
-    // + the three per-op descriptor sets (fp32 states only; fp16 consumers
-    // decode to scratch and go through the shared any-target sets).
+    // A resident state: its buffer + the three per-op descriptor sets.
     struct State {
-        bool is_half = false;
         Buffer buf{};
         VkDescriptorSet inner_set = VK_NULL_HANDLE;
         VkDescriptorSet axpy_set = VK_NULL_HANDLE;
@@ -3265,6 +3323,116 @@ private:
     }
     void record_partials_readback(VkCommandBuffer cb) {
         record_buffer_readback(cb, partials_, 2 * kGroups * sizeof(float));
+    }
+
+    bool stage_nuclei(std::span<const ses::Nucleus> nuclei) {
+        if (nuclei.size() > kMaxNuclei) {
+            return false;
+        }
+        NuclearParams p{.n = static_cast<std::uint32_t>(cells_),
+                        .nx = grid_.x.n,
+                        .ny = grid_.y.n,
+                        .count = static_cast<std::uint32_t>(nuclei.size()),
+                        .box = grid_box(),
+                        .nuclei = {}};
+        p.box.cell_h[3] = static_cast<float>(grid_.x.spacing());
+        for (std::size_t i = 0; i < nuclei.size(); ++i) {
+            const ses::Nucleus& a = nuclei[i];
+            const double xyzz[4] = {a.at.x, a.at.y, a.at.z, a.z};
+            for (int c = 0; c < 4; ++c) {
+                p.nuclei[i][c] = static_cast<float>(xyzz[c]);
+            }
+        }
+        if (nuclear_set_ != VK_NULL_HANDLE) {
+            write_ubo(*ctx_, nuclear_ubo_, p);
+            return true;
+        }
+        // nuclear_set_ is the ready flag: last.
+        if (!create_ubo(&nuclear_ubo_, p) ||
+            !ensure_set(nuclear_set_, nuclear_force_)) {
+            return false;
+        }
+        arena_.write_buffer(*ctx_, nuclear_set_, 0,
+                            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, psi_.buf);
+        arena_.write_buffer(*ctx_, nuclear_set_, 1,
+                            VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                            nuclear_ubo_.buf, sizeof(NuclearParams));
+        arena_.write_buffer(*ctx_, nuclear_set_, 2,
+                            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                            force_partials_.buf);
+        return true;
+    }
+
+    // ---- isotropic-oscillator plumbing ----
+    // What q is: the index of its UBO and sets.
+    static constexpr int kPosition = 0;
+    static constexpr int kMomentum = 1;
+    // f(q) = e^{-decay q^2} (c0 + c . q)
+    struct OscillatorFactor {
+        double decay = 0.0;
+        std::complex<double> c0{};
+        ses::DipoleMatrixElement c{};
+        bool add = false;
+    };
+    void stage_oscillator(int space, const OscillatorFactor& f) {
+        OscillatorParams p{};
+        p.n = static_cast<std::uint32_t>(cells_);
+        p.nx = grid_.x.n;
+        p.ny = grid_.y.n;
+        p.nz = grid_.z.n;
+        p.momentum = space;
+        p.add = f.add ? 1 : 0;
+        p.decay = static_cast<float>(f.decay);
+        const ses::Grid1D axes[3] = {grid_.x, grid_.y, grid_.z};
+        for (int a = 0; a < 3; ++a) {
+            const ses::Grid1D& g = axes[a];
+            p.origin[a] =
+                space == kPosition ? static_cast<float>(g.xmin) : 0.0f;
+            p.step[a] = static_cast<float>(
+                space == kPosition ? g.spacing()
+                                   : 2.0 * std::numbers::pi / (g.xmax - g.xmin));
+        }
+        const std::complex<double> c[4] = {f.c0, f.c.x, f.c.y, f.c.z};
+        for (int i = 0; i < 4; ++i) {
+            p.c[i][0] = static_cast<float>(c[i].real());
+            p.c[i][1] = static_cast<float>(c[i].imag());
+        }
+        write_ubo(*ctx_, osc_ubo_[space], p);
+    }
+
+    bool ensure_oscillator() {
+        if (osc_ready_) {
+            return true;
+        }
+        if (!ensure_set(osc_add_set_, osc_mul_) ||
+            !ensure_buffer(osc_partials_, 4 * kGroups * sizeof(float))) {
+            return false;
+        }
+        for (int space = 0; space < 2; ++space) {
+            if (!create_ubo(&osc_ubo_[space], OscillatorParams{}) ||
+                !ensure_set(osc_mul_set_[space], osc_mul_) ||
+                !ensure_set(osc_sum_set_[space], osc_sum_)) {
+                return false;
+            }
+        }
+        const auto storage = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        const auto wire = [&](VkDescriptorSet set, int space) {
+            arena_.write_buffer(*ctx_, set, 0, storage, psi_.buf);
+            arena_.write_buffer(*ctx_, set, 1,
+                                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                                osc_ubo_[space].buf, sizeof(OscillatorParams));
+        };
+        for (int space = 0; space < 2; ++space) {
+            wire(osc_mul_set_[space], space);
+            arena_.write_buffer(*ctx_, osc_mul_set_[space], 3, storage,
+                                psi_.buf);  // unread: add = 0
+            wire(osc_sum_set_[space], space);
+            arena_.write_buffer(*ctx_, osc_sum_set_[space], 2, storage,
+                                osc_partials_.buf);
+        }
+        wire(osc_add_set_, kPosition);  // binding 3: the state, per call
+        osc_ready_ = true;
+        return true;
     }
 
     // ---- two-center (rotor) plumbing ----
@@ -3405,10 +3573,10 @@ private:
                static_cast<double>(ctx_->timestamp_period) * 1e-6;
     }
 
-    // (Re)point a full state's three descriptor sets: only the st.buf bindings
+    // (Re)point a state's three descriptor sets: only the st.buf bindings
     // vary; psi_/ubos/partials_ are stable but re-written idempotently so the
     // same call serves a fresh alloc and a free-list reuse.
-    void wire_full_state_sets(State& st) {
+    void wire_state_sets(State& st) {
         const auto storage = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         const auto uniform = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         arena_.write_buffer(*ctx_, st.inner_set, 0, storage, psi_.buf);
@@ -3426,21 +3594,20 @@ private:
         arena_.write_buffer(*ctx_, st.copy_set, 3, storage, st.buf.buf);
     }
 
-    // Allocate a full state's buffer + descriptor sets without uploading
-    // content. A released full-state slot (free_full_states_) is REUSED --
-    // its three sets are re-pointed at the new buffer -- so a synth/release
-    // churn (Key-R reseed, partial measurement) does not leak sets or slots.
+    // Allocate a state's buffer + descriptor sets without uploading content.
+    // A released slot (free_states_) is REUSED -- its three sets are re-pointed
+    // at the new buffer -- so a synth/release churn (Key-R reseed, partial
+    // measurement) does not leak sets or slots.
     int create_state_buffer_uninit() {
-        if (!free_full_states_.empty()) {
-            const int idx = free_full_states_.back();
-            free_full_states_.pop_back();
+        if (!free_states_.empty()) {
+            const int idx = free_states_.back();
+            free_states_.pop_back();
             State& st = states_[static_cast<std::size_t>(idx)];
             if (!ctx_->create_device_buffer(field_bytes_, &st.buf)) {
-                free_full_states_.push_back(idx);  // still free; try again later
+                free_states_.push_back(idx);  // still free; try again later
                 return -1;
             }
-            st.is_half = false;
-            wire_full_state_sets(st);
+            wire_state_sets(st);
             return idx;
         }
         State st;
@@ -3455,7 +3622,7 @@ private:
             ctx_->destroy_buffer(&st.buf);
             return -1;
         }
-        wire_full_state_sets(st);
+        wire_state_sets(st);
         states_.push_back(st);
         return static_cast<int>(states_.size()) - 1;
     }
@@ -3578,9 +3745,8 @@ private:
 
     // Flow-velocity volume contract with the renderer's sampler: side capped
     // at kFlowVelMaxDim (low-res field, bandwidth), speeds clamped to
-    // kFlowVelVmax a.u. by flow_velocity.comp (streakline stability).
+    // flow_v_max_ by flow_velocity.comp (v -> inf at a node).
     static constexpr int kFlowVelMaxDim = 128;
-    static constexpr float kFlowVelVmax = 3.0f;
 
     FlowVelParams flow_vel_params() const {
         return {grid_.x.n,
@@ -3590,7 +3756,7 @@ private:
                 static_cast<float>(grid_.x.spacing()),
                 static_cast<float>(grid_.y.spacing()),
                 static_cast<float>(grid_.z.spacing()),
-                kFlowVelVmax,
+                static_cast<float>(flow_v_max_),
                 {static_cast<float>(grid_.x.xmin),
                  static_cast<float>(grid_.y.xmin),
                  static_cast<float>(grid_.z.xmin)},
@@ -3599,6 +3765,15 @@ private:
                  static_cast<float>(0.5 * flow_b_.y),
                  static_cast<float>(0.5 * flow_b_.z)},
                 0.0f};
+    }
+
+    void restage_flow_params() {
+        wait_async();  // the batch's bridge tail may still read the UBO
+        if (flow_vel_ubo_.buf == VK_NULL_HANDLE) {
+            return;  // ensure_volume stages it
+        }
+        const FlowVelParams fvp = flow_vel_params();
+        write_ubo(*ctx_, flow_vel_ubo_, fvp);
     }
 
     // Partial-failure unwind: destroy whatever ensure_volume created, so a
@@ -3794,55 +3969,6 @@ private:
         vol_write_ = 1 - vol_write_;
     }
 
-    // Lazily build the fp16 codec resources: two decode scratch buffers (a
-    // 2-fp16-operand dipole needs both) + the shared re-pointed sets.
-    bool ensure_fp16() {
-        if (pack_set_ != VK_NULL_HANDLE) {
-            return true;
-        }
-        // pack_set_ is the ready flag: last.
-        if (!ensure_buffer(decode_scratch_[0], field_bytes_) ||
-            !ensure_buffer(decode_scratch_[1], field_bytes_) ||
-            !ensure_set(unpack_set_, unpack_) ||
-            !ensure_set(inner_any_set_, inner_) ||
-            !ensure_set(pack_set_, pack_)) {
-            return false;
-        }
-        const auto uniform = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        arena_.write_buffer(*ctx_, pack_set_, 1, uniform, muln_ubo_.buf,
-                            sizeof(MulParams));
-        arena_.write_buffer(*ctx_, unpack_set_, 1, uniform, muln_ubo_.buf,
-                            sizeof(MulParams));
-        return true;
-    }
-
-    // A readable fp32 buffer for `st`: its own buffer if fp32, else the fp16
-    // content unpacked into decode_scratch_[slot] (0 or 1).
-    VkBuffer decode(State* st, int slot) {
-        if (!st->is_half) {
-            return st->buf.buf;
-        }
-        if (!ensure_fp16()) {
-            return VK_NULL_HANDLE;
-        }
-        const auto storage = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        arena_.write_buffer(*ctx_, unpack_set_, 0, storage,
-                            decode_scratch_[slot].buf);
-        arena_.write_buffer(*ctx_, unpack_set_, 6, storage, st->buf.buf);
-        OneShot shot;
-        if (!shot.begin_compute(*ctx_)) {
-            return VK_NULL_HANDLE;
-        }
-        barrier_compute_to_compute(shot.cb());
-        unpack_.bind(shot.cb(), unpack_set_);
-        unpack_.dispatch_1d(shot.cb(), cells_);
-        const bool ok = shot.submit_and_wait(*ctx_);
-        if (!ok) {
-            return VK_NULL_HANDLE;  // scratch holds stale content
-        }
-        return decode_scratch_[slot].buf;
-    }
-
     // Lazily build the dipole reduction resources (shared re-pointed set).
     bool ensure_dipole() {
         if (dipole_set_ != VK_NULL_HANDLE) {
@@ -3884,11 +4010,11 @@ private:
         return true;
     }
 
-    // psi -= (cre + i cim) * state (Gram-Schmidt subtract). fp32 states only.
+    // psi -= (cre + i cim) * state (Gram-Schmidt subtract).
     [[nodiscard]] bool subtract_projection(int handle, double cre, double cim) {
         wait_async();
         State* st = state_at(handle);
-        if (st == nullptr || st->is_half) {
+        if (st == nullptr) {
             return false;
         }
         const AxpyParams ap{static_cast<std::uint32_t>(cells_), 0,
@@ -4030,10 +4156,10 @@ private:
         if (nn == 0) {
             return;  // length-1 axis: k = 0 only, the shear is the identity
         }
-        r.dispatch(fft_, fft_set_[freq_axis], nn);
+        r.dispatch_lines(fft_, fft_set_[freq_axis], nn);
         r.dispatch_1d(shear_, shear_set_[slot], cells_);
         r.dispatch_1d(conj_, conj1_set_, cells_);
-        r.dispatch(fft_, fft_set_[freq_axis], nn);
+        r.dispatch_lines(fft_, fft_set_[freq_axis], nn);
         r.dispatch_1d(conj_, conjA_set_, cells_);
     }
 
@@ -4046,23 +4172,27 @@ private:
 
     enum class FftDirection : int { Forward = -1, Inverse = 1 };  // VkFFTAppend
 
-    // FFT . kin . IFFT. VkFFT: two whole-3D blocks, the inverse carrying 1/N;
+    // FFT . body . IFFT. VkFFT: two whole-3D blocks, the inverse carrying 1/N;
     // else line FFTs with inverse = conj . FFT . conj/N.
-    void record_kin_body(Recorder& r, const Kernel& kin_k,
-                         VkDescriptorSet kin_set) {
+    template <class Body>
+    void record_in_k_space(Recorder& r, const Body& body) {
 #ifdef SES_HAVE_VKFFT
         if (vkfft_active()) {
             record_vkfft(r, FftDirection::Forward);
-            r.dispatch_1d(kin_k, kin_set, cells_);
+            body();
             record_vkfft(r, FftDirection::Inverse);
             return;
         }
 #endif
         fft3(r);
-        r.dispatch_1d(kin_k, kin_set, cells_);
+        body();
         r.dispatch_1d(conj_, conj1_set_, cells_);
         fft3(r);
         r.dispatch_1d(conj_, conjN_set_, cells_);
+    }
+    void record_kin_body(Recorder& r, const Kernel& kin_k,
+                         VkDescriptorSet kin_set) {
+        record_in_k_space(r, [&] { r.dispatch_1d(kin_k, kin_set, cells_); });
     }
 
     // halfV . IFFT . kin . FFT . halfV
@@ -4192,9 +4322,9 @@ private:
             std::fprintf(stderr, "ses_vk::Engine: VkFFTAppend = %d%s\n",
                          static_cast<int>(res), injected ? " (INJECTED)" : "");
             // Physics-first: a batch missing an FFT must never touch psi.
-            // Latching device_lost makes submit_and_wait refuse this batch
-            // (step_async gates on it too); the director falls back to CPU.
-            ctx_->device_lost = true;
+            // The latch makes submit_and_wait refuse this batch (step_async
+            // gates on it too).
+            ctx_->lose(VK_ERROR_UNKNOWN);
         }
         barrier_compute_to_compute(r.cb);
         r.mark_barrier_emitted();  // trailing barrier covers the next dispatch
@@ -4209,7 +4339,7 @@ private:
             if (fft_lines_[a] == 0) {
                 continue;  // length-1 axis: DFT = identity
             }
-            r.dispatch(fft_, fft_set_[a], fft_lines_[a]);
+            r.dispatch_lines(fft_, fft_set_[a], fft_lines_[a]);
         }
     }
 
@@ -4266,13 +4396,14 @@ private:
     Kernel copy_;
     Kernel synth_;
     Kernel force_;
+    Kernel nuclear_force_;
+    Kernel osc_mul_;
+    Kernel osc_sum_;
     Kernel two_center_k_;  // two_center_potential.comp
     Kernel tc_force_k_;    // two_center_force.comp
     Kernel dipole_;
     Kernel project_;
     Kernel bridge_store_;
-    Kernel pack_;
-    Kernel unpack_;
     Kernel mirror_project_;
     Kernel weighted_norm_;
     DescriptorArena arena_;
@@ -4291,9 +4422,8 @@ private:
     Kernel flow_vel_k_;
     DeviceContext::Image flow_vel_[2]{};
     Buffer flow_vel_ubo_{};
-    Buffer decode_scratch_[2]{};
     std::vector<State> states_;
-    std::vector<int> free_full_states_;  // released full-state slots
+    std::vector<int> free_states_;  // released state slots
 
     Buffer psi_{};
     Buffer v_buf_{};    // scalar potential, R32
@@ -4324,6 +4454,9 @@ private:
     Buffer synth_ubo_{};
     Buffer radial_buf_{};
     Buffer force_ubo_{};
+    Buffer nuclear_ubo_{};
+    Buffer osc_ubo_[2]{};
+    Buffer osc_partials_{};
     Buffer force_partials_{};
     Buffer dipole_ubo_{};
     Buffer dipole_partials_{};

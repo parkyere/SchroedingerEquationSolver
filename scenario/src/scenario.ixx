@@ -240,6 +240,10 @@ struct MoleculeApi {
 struct RotorApi {
     virtual ~RotorApi() = default;
     virtual bool kick(int axis, double dJ) = 0;  // lab axis 0=x 1=y 2=z
+    virtual bool kick_refused() const = 0;       // the last one, since Reset
+    // hbar per key or button kick; 1 .. j_max().
+    virtual double kick_quantum() const = 0;
+    virtual void set_kick_quantum(double dJ) = 0;
     virtual ses::Vec3d axis() const = 0;         // unit molecular axis n
     virtual double j() const = 0;                // |L| (hbar)
     virtual double omega() const = 0;            // |L| / I (au)
@@ -695,8 +699,7 @@ public:
 
     // ---- lifecycle ----
     virtual const ses::Grid3D& grid() const = 0;
-    virtual void init_compute(ses_vk::DeviceContext& ctx, bool device_ok,
-                              std::int64_t free_vram_bytes) = 0;
+    virtual void init_compute(ses_vk::DeviceContext& ctx, bool device_ok) = 0;
     virtual void release_gpu() = 0;
     virtual bool compute_attempted() const = 0;
     virtual bool gpu_ok() const = 0;

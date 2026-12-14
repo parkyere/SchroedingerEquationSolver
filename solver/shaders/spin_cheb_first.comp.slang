@@ -1,6 +1,7 @@
 // Chebyshev bootstrap: T_1 = (H/R) T_0 = hbuf/R, and result = c0 T_0 + c1 T_1
 // (T_0 = state). CONTRACT: vkcheck check_spin_chebyshev.
 import complex;
+import dispatch;
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<Complex, Std430DataLayout> stateb;
 [[vk::binding(1, 0)]] RWStructuredBuffer<Complex, Std430DataLayout> hbuf;
@@ -18,7 +19,7 @@ struct Params {
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
-    uint m = tid.x;
+    uint m = cell_index(tid);
     if (m >= params.n) {
         return;
     }

@@ -9,9 +9,8 @@ module;
 #include <string>
 #include <utility>
 #include <vector>
-#include <volk.h>
 export module ses.scenario.spins_director;
-export import ses.scenario;
+export import ses.scenario.overlay_director;
 export import ses.spinlattice;
 export import ses.spinexact;
 import ses.vec;
@@ -21,7 +20,6 @@ import ses.vk.spin_engine;
 // Heisenberg spin lattice: mean-field product (no entanglement) vs exact 2^16.
 // CONTRACT: tests/spin_director_test.cpp, tests/spinlattice_test.cpp +
 // tests/spinexact_test.cpp (core) + --selftest-spins.
-// volk.h textually first: VK_* macros never cross module boundaries.
 
 
 export namespace ses_shell {
@@ -38,7 +36,7 @@ constexpr double kSlPitch = 8.0;
 constexpr double kSlJ = 0.5;
 constexpr double kSlAlpha = 0.05;
 
-class SpinsDirector final : public ScenarioDirector, public SpinsApi {
+class SpinsDirector final : public OverlayOnlyDirector, public SpinsApi {
 public:
     SpinsDirector() {
         lat_.nx = kSlN;
@@ -146,8 +144,7 @@ public:
     // ---- lifecycle / frame ----
     const ses::Grid3D& grid() const override { return grid_; }
     // GPU exact accelerator; on any failure gpu_ready_ stays false and CPU carries it.
-    void init_compute(ses_vk::DeviceContext& ctx, bool device_ok,
-                      std::int64_t) override {
+    void init_compute(ses_vk::DeviceContext& ctx, bool device_ok) override {
         compute_attempted_ = true;
         if (device_ok && gpu_.initialize(ctx)) {
             if (gpu_mf_.initialize(ctx)) {
@@ -168,22 +165,17 @@ public:
         gpu_mf_.destroy();
         gpu_ready_ = false;
     }
-    bool compute_attempted() const override { return compute_attempted_; }
-    // Both modes run on their GPU engine; the CPU fallback still carries the
-    // scene when there is no device, so this stays false (GPU not required).
-    bool gpu_ok() const override { return false; }
+    // Both modes run on their GPU engine; gpu_ok() stays false: the CPU
+    // fallback still carries the scene when there is no device.
     bool steps_on_gpu() const override { return gpu_ready_; }
 
     void run_frame() override {
-        if (gpu_ready_ && (gpu_.device_lost() || gpu_mf_.device_lost())) {
-            leave_gpu_with_its_last_state();
+        const int n = std::exchange(pending_steps_, 0);
+        if (gpu_ready_ && (gpu_lost() || (n > 0 && !step_on_gpu(n)))) {
+            leave_gpu_with_its_last_state();  // this frame's n still to do
         }
-        if (pending_steps_ > 0) {
-            const int n = pending_steps_;
-            pending_steps_ = 0;
-            if (gpu_ready_ && !step_on_gpu(n)) {
-                leave_gpu_with_its_last_state();  // this frame's n still to do
-            }
+        // The shell halts on a lost device: nothing steps, the clock stands.
+        if (n > 0 && !gpu_lost()) {
             if (!gpu_ready_) {
                 for (int k = 0; k < n; ++k) {
                     if (exact_mode_) {
@@ -205,12 +197,7 @@ public:
             title_dirty_ = true;
         }
     }
-    void tick() override {
-        const int per_tick = steps_per_tick_x1() * time_scale_;
-        pending_steps_ = pending_after_tick(pending_steps_, per_tick);
-    }
 
-    void do_set_real_time() override {}
     void reset_simulation() override { seed_random(); }
     // [M]: Born-project every site onto +-B_hat (or +-z at B = 0).
     void measure_now() override {
@@ -264,7 +251,6 @@ public:
         display_changed_ = true;
         title_dirty_ = true;
     }
-    void toggle_view_mode() override {}
     bool handle_key(char key) override {
         switch (key) {
             case '2': seed_random(); return true;
@@ -275,9 +261,6 @@ public:
         }
     }
 
-    bool solving() const override { return false; }
-    bool scene_ready() const override { return true; }
-    double sim_time() const override { return sim_time_; }
     double sim_dt() const override { return kSlDt; }
     // Exact mode supplies fewer steps per tick (CPU fallback cost); the
     // baseline must say so or the perf readout lies by 2.5x.
@@ -285,28 +268,7 @@ public:
         return exact_mode_ ? kSlExactSteps : kSlStepsPerTick;
     }
 
-    // ---- display (overlay-only) ----
-    bool cloud() const override { return false; }
-    double peak() const override { return 1.0; }
-    VkImageView psi_volume_view() override { return VK_NULL_HANDLE; }
-    float next_flash_intensity() override { return 0.0f; }
-    bool take_volume_written() override {
-        return std::exchange(display_changed_, false);
-    }
-    bool take_volume_dirty() override { return false; }
-    bool take_mesh_dirty() override { return false; }
-    void mark_display_dirty() override { display_changed_ = true; }
-    bool take_title_dirty() override {
-        return std::exchange(title_dirty_, false);
-    }
-    const std::vector<float>& psi_staging() const override {
-        return no_staging_;
-    }
-    const ses::Mesh& mesh() const override { return no_mesh_; }
-    const std::vector<ses::Rgb>& colors() const override {
-        return no_colors_;
-    }
-
+    // ---- display ----
     std::string title_text() override {
         std::string s = strf(
             "16 interacting spins [{}]  |  t = {:.1f} au  J = {:+.2f}  "
@@ -395,8 +357,7 @@ private:
         }
         refresh_bloch();
         rebuild_arrows();
-        sim_time_ = 0.0;
-        pending_steps_ = 0;
+        restart_clock();
         display_changed_ = true;
         title_dirty_ = true;
     }
@@ -411,6 +372,8 @@ private:
                 ses::spinor_from_bloch(d.x, d.y, d.z);
         }
     }
+
+    bool gpu_lost() const { return gpu_.device_lost() || gpu_mf_.device_lost(); }
 
     // Evolve + Bloch-reduce on device; only 48 floats read back. Exact mode:
     // the whole frame's dt in one Chebyshev expansion; mean-field: Strang.
@@ -557,19 +520,11 @@ private:
     double b_[3] = {0.0, 0.0, 0.2};
     double j_ = kSlJ;
     double alpha_ = kSlAlpha;
-    double sim_time_ = 0.0;
-    int pending_steps_ = 0;
     std::uint64_t frames_ = 0;
-    bool display_changed_ = true;
-    bool title_dirty_ = true;
-    bool compute_attempted_ = false;
     std::string note_;
     std::mt19937 rng_{20260722u};
     std::vector<std::vector<float>> rings_;
     std::vector<std::vector<float>> arrows_;
-    ses::Mesh no_mesh_;
-    std::vector<ses::Rgb> no_colors_;
-    std::vector<float> no_staging_;
 };
 
 }  // namespace ses_shell

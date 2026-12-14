@@ -24,8 +24,6 @@
 #include <dipole_kick_spv.h>
 #include <mean_force_spv.h>
 #include <dipole_spv.h>
-#include <pack_half_spv.h>
-#include <unpack_half_spv.h>
 #include <spin_site_gate_spv.h>
 #include <spin_bond_gate_spv.h>
 #include <spin_fused_gate_spv.h>
@@ -69,6 +67,7 @@ import ses.observables;
 import ses.rotor;
 import ses.vk.engine_blobs;
 import ses.emission;
+import ses.oscillator3d;
 import ses.spinexact;
 import ses.vk.spin_engine;
 import ses.lattice2d;
@@ -277,7 +276,7 @@ public:
                 ses_vk::barrier_compute_to_compute(cb);
             }
             passes_[i].kernel.bind(cb, passes_[i].set);
-            vkCmdDispatch(cb, passes_[i].groups, 1, 1);
+            ses_vk::dispatch_rows(cb, passes_[i].groups);
         }
         move_images(cb, VK_IMAGE_LAYOUT_GENERAL,
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -446,6 +445,39 @@ bool check_scale(ses_vk::DeviceContext& ctx) {
     const bool pass = max_err < 1e-5;
     std::printf("scale kernel (raw Vulkan): max |gpu - cpu| = %.3e  [%s]\n",
                 max_err, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// Past one row of workgroups (cell_index): every element is visited once, and
+// the overfull last row stops at n.
+bool check_dispatch_rows(ses_vk::DeviceContext& ctx) {
+    const std::size_t n =
+        std::size_t{ses_vk::kRowGroups} * ses_vk::kWorkgroupSize + 1000;
+    const std::size_t tail = 4096;
+    std::vector<float> in(2 * (n + tail));
+    for (std::size_t i = 0; i < in.size(); ++i) {
+        in[i] = static_cast<float>(i % 1021 + 1);
+    }
+    struct alignas(16) Params {
+        std::uint32_t n;
+        float scale;
+        float pad0, pad1;
+    };
+    KernelFixture fx(ctx);
+    const int data = fx.input(in);
+    const int ubo =
+        fx.uniform(Params{static_cast<std::uint32_t>(n), 2.0f, 0.0f, 0.0f});
+    fx.pass(k_scale_spv, {{0, data}, {1, ubo}}, ses_vk::group_count(n));
+    const std::vector<float> out = fx.run(data);
+    if (out.empty()) return false;
+    std::size_t wrong = 0;
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        wrong += out[i] != (i < 2 * n ? 2.0f : 1.0f) * in[i];
+    }
+    const bool pass = wrong == 0;
+    std::printf("dispatch rows (raw Vulkan): %zu cells in %u workgroups, %zu "
+                "wrong values  [%s]\n",
+                n, ses_vk::group_count(n), wrong, pass ? "PASS" : "FAIL");
     return pass;
 }
 
@@ -750,42 +782,6 @@ bool check_dipole(ses_vk::DeviceContext& ctx) {
     const bool pass = rel < 1e-4;
     std::printf("dipole <to|r|from> (raw Vulkan): rel err = %.3e  [%s]\n", rel,
                 pass ? "PASS" : "FAIL");
-    return pass;
-}
-
-// fp16 storage codec roundtrip: pack fp32 -> half, unpack half -> fp32. Two
-// dispatches, the second reading what the first wrote. Tolerance is fp16
-// storage precision.
-bool check_fp16_roundtrip(ses_vk::DeviceContext& ctx) {
-    const std::size_t n = 4096;
-    std::vector<std::complex<double>> src_d(n);
-    for (std::size_t i = 0; i < n; ++i) {
-        const double x = static_cast<double>(i);
-        src_d[i] = std::complex<double>{0.5 * std::sin(0.05 * x),
-                                        0.5 * std::cos(0.03 * x)};
-    }
-    const std::vector<float> src_f = to_rg32f(src_d);
-
-    struct alignas(16) Params {
-        std::uint32_t n, pad0, pad1, pad2;
-    };
-    KernelFixture fx(ctx);
-    const int src = fx.input(src_f);
-    const int half = fx.storage(n * sizeof(std::uint32_t));
-    const int dst = fx.storage(src_f.size() * sizeof(float));
-    const int ubo = fx.uniform(Params{static_cast<std::uint32_t>(n), 0, 0, 0});
-    fx.pass(k_pack_half_spv,
-            {{0, src}, {1, ubo}, {6, half}}, ses_vk::group_count(n));
-    fx.pass(k_unpack_half_spv,
-            {{0, dst}, {1, ubo}, {6, half}}, ses_vk::group_count(n));
-    const std::vector<float> out = fx.run(dst);
-    if (out.empty()) return false;
-    const double max_err = compare_interleaved(out, src_d).max_err;
-    const bool pass = max_err < 5e-3;
-    std::printf(
-        "fp16 pack/unpack roundtrip (raw Vulkan): max |gpu - cpu| = %.3e  "
-        "[%s]\n",
-        max_err, pass ? "PASS" : "FAIL");
     return pass;
 }
 
@@ -2987,7 +2983,7 @@ bool check_engine_force(ses_vk::DeviceContext& ctx) {
         std::printf("mean force (raw Vulkan): enable_mean_force FAIL\n");
         return false;
     }
-    const ses::Vec3d gpu = engine.mean_force();
+    const ses::Vec3d gpu = engine.mean_force().value_or(ses::Vec3d{});
     const ses::Vec3d cpu = ses::mean_potential_gradient(psi0, v, g);
     double rel = worst_of(0.0, gpu.x / cpu.x - 1.0);
     rel = worst_of(rel, gpu.y / cpu.y - 1.0);
@@ -2996,6 +2992,120 @@ bool check_engine_force(ses_vk::DeviceContext& ctx) {
     std::printf("engine mean force (raw Vulkan): <grad V> = (%.4f, %.4f, %.4f),"
                 " worst component rel err = %.3e  [%s]\n",
                 cpu.x, cpu.y, cpu.z, rel, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// mean_force(nuclei): the analytic pull of as many nuclei as it takes, unequal
+// and of both signs, the first ON a cell (r = 0), against
+// ses::coulomb_mean_force. The engine's own V is 0: the kernel must not read
+// it. One nucleus too many is refused.
+bool check_engine_nuclear_force(ses_vk::DeviceContext& ctx) {
+    const ses::Grid1D ax{-20.0, 20.0, 64};
+    const ses::Grid3D g{ax, ax, ax};
+    const ses::Field3D psi0 = ses::gaussian_wavepacket(
+        g, ses::Vec3d{0.7, -0.4, 0.3}, ses::Vec3d{1.3, 1.1, 1.6},
+        ses::Vec3d{0.5, 0.0, -0.8});
+    std::vector<ses::Nucleus> nuclei{{{ax.coord(33), ax.coord(31), 0.0}, 1.0}};
+    for (int i = 1; i <= static_cast<int>(ses_vk::kMaxNuclei); ++i) {
+        nuclei.push_back({{0.35 * i * std::cos(2.4 * i),
+                           0.35 * i * std::sin(2.4 * i), 0.3 * i - 2.0},
+                          (i % 3 == 0 ? -0.5 : 1.0) * (1 + i % 4)});
+    }
+    ses_vk::Engine engine;
+    if (!engine.initialize(ctx, g, ses_vk::engine_blobs(64),
+                           std::vector<double>(psi0.data().size(), 0.0), 0.02,
+                           psi0.data()) ||
+        !engine.enable_mean_force()) {
+        std::printf("engine nuclear force (raw Vulkan): setup FAIL\n");
+        return false;
+    }
+    const bool refused = !engine.mean_force(nuclei);
+    nuclei.pop_back();
+    const std::optional<ses::Vec3d> gpu = engine.mean_force(nuclei);
+    const ses::Vec3d cpu = ses::coulomb_mean_force(psi0, nuclei);
+    const double rel = gpu ? rel_err(*gpu, cpu) : 1.0;
+    const bool pass = refused && rel < 1e-5;
+    std::printf("engine nuclear force (raw Vulkan): %zu nuclei, <grad V> = "
+                "(%.4f, %.4f, %.4f), rel err = %.3e, one more refused %d  [%s]\n",
+                nuclei.size(), cpu.x, cpu.y, cpu.z, rel, refused ? 1 : 0,
+                pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// mean_quanta, damp_quanta (one step, and a long theta split in several) and
+// lower_quantum_from against ses.oscillator3d, on either FFT: a lopsided packet,
+// a box of three lengths, w != 1, a complex direction. Reading <N> gives psi
+// back; a dead handle and the projection seam touch nothing.
+bool check_engine_oscillator(ses_vk::DeviceContext& ctx) {
+    const char* name = "engine oscillator (raw Vulkan)";
+    constexpr double kOmega = 0.4;
+    constexpr double kLong = 4.0;
+    const ses::Grid3D g{ses::Grid1D{-12.0, 12.0, 64},
+                        ses::Grid1D{-11.0, 13.0, 64},
+                        ses::Grid1D{-10.0, 11.0, 64}};
+    const ses::Field3D psi0 = ses::gaussian_wavepacket(
+        g, ses::Vec3d{1.1, -0.7, 0.9}, ses::Vec3d{1.3, 1.1, 1.6},
+        ses::Vec3d{0.5, -0.3, 0.8});
+    const ses::Field3D state = ses::gaussian_wavepacket(
+        g, ses::Vec3d{-0.6, 1.2, 0.4}, ses::Vec3d{1.5, 1.2, 1.0},
+        ses::Vec3d{-0.2, 0.7, 0.4});
+    const ses::DipoleMatrixElement c{{0.5, 0.1}, {-0.3, 0.6}, {0.2, -0.4}};
+    ses_vk::Engine engine;
+    if (!engine.initialize(ctx, g, ses_vk::engine_blobs(64),
+                           std::vector<double>(psi0.data().size(), 0.0), 0.02,
+                           psi0.data())) {
+        return fail(name, "init");
+    }
+    const int handle = engine.create_state_buffer(state.data());
+    if (handle < 0 || ses::quanta_damping(g, kOmega, kLong).steps < 2) {
+        return fail(name, "setup");
+    }
+    const double n = ses::mean_quanta(psi0, kOmega);
+    ses::Field3D damped = psi0;
+    ses::damp_quanta(damped, kOmega, 0.3);
+    ses::Field3D long_damped = psi0;
+    ses::damp_quanta(long_damped, kOmega, kLong);
+    ses::Field3D lowered = state;
+    ses::lower_quantum(lowered, kOmega, c);
+
+    bool pass = true;
+    for (const bool vkfft : {false, true}) {
+        engine.set_use_vkfft(vkfft);
+        std::vector<float> out;
+        // Worst |gpu - want| over want's largest value.
+        const auto off = [&](const ses::Field3D& want) {
+            if (!engine.readback(out)) {
+                return std::numeric_limits<double>::infinity();
+            }
+            const ErrStats s = compare_interleaved(out, want.data());
+            return s.max_err / s.max_mag;
+        };
+        if (!engine.upload_state(psi0.data())) {
+            return fail(name, "upload");
+        }
+        const double n_err = worst_of(
+            0.0, engine.mean_quanta(kOmega).value_or(std::nan("")) - n);
+        double worst = off(psi0);
+        bool ran = engine.damp_quanta(kOmega, 0.3);
+        worst = worst_of(worst, off(damped));
+        ran = engine.upload_state(psi0.data()) &&
+              engine.damp_quanta(kOmega, kLong) && ran;
+        worst = worst_of(worst, off(long_damped));
+        ran = engine.lower_quantum_from(handle, kOmega, c) && ran;
+        worst = worst_of(worst, off(lowered));
+
+        ctx.fault.project = true;
+        const bool refused = !engine.mean_quanta(kOmega) &&
+                             !ctx.fault.project &&
+                             !engine.lower_quantum_from(handle + 1, kOmega, c);
+        worst = worst_of(worst, off(lowered));
+        const bool ok = ran && refused && n_err < 1e-6 && worst < 1e-5;
+        std::printf("%s: %s: <N> = %.6f, |gpu - cpu| = %.1e; damped, long "
+                    "damped, lowered: worst rel err = %.2e, refusals %d  [%s]\n",
+                    name, vkfft ? "VkFFT" : "line FFT", n, n_err, worst,
+                    refused ? 1 : 0, ok ? "PASS" : "FAIL");
+        pass = pass && ok;
+    }
     return pass;
 }
 
@@ -3186,67 +3296,6 @@ bool check_engine_dipole_between(ses_vk::DeviceContext& ctx) {
                 rel, pass ? "PASS" : "FAIL");
     engine.release_state(from_h);
     engine.release_state(to_h);
-    return pass;
-}
-
-// fp16 atlas consumers: the same eigenstate synthesized fp32-resident and
-// fp16-packed must agree through the tested fp32 consumers (inner_with_psi
-// and dipole_between decode fp16 to scratch on demand). Tolerance is fp16
-// storage precision.
-bool check_engine_fp16_consumers(ses_vk::DeviceContext& ctx) {
-    const ses::Grid1D axis{-4.0, 4.0, 8};
-    const ses::Grid3D g{axis, axis, axis};
-    const std::vector<double> v =
-        ses::soft_coulomb_potential(g, 1.0, 1.0, ses::Vec3d{});
-    ses::Field3D psi0 = ses::gaussian_wavepacket(g, ses::Vec3d{0.5, 0.3, 0.0},
-                                                 ses::Vec3d{1.4, 1.4, 1.4},
-                                                 ses::Vec3d{});
-    ses_vk::Engine engine;
-    if (!engine.initialize(ctx, g, ses_vk::engine_blobs(8), v, 0.02, psi0.data())) {
-        std::printf("fp16 consumers (raw Vulkan): engine init FAIL\n");
-        return false;
-    }
-    const ses::RadialGrid rg{8.0, 1599};
-    std::vector<double> vr(static_cast<std::size_t>(rg.n));
-    for (int i = 0; i < rg.n; ++i) {
-        vr[static_cast<std::size_t>(i)] = 0.5 * rg.r(i) * rg.r(i);
-    }
-    const ses::RadialState s0 =
-        ses::radial_eigenstate(rg, ses::radial_hamiltonian(rg, vr, 0), 0);
-    const ses::RadialState p0 =
-        ses::radial_eigenstate(rg, ses::radial_hamiltonian(rg, vr, 1), 0);
-    const int s_f32 =
-        engine.synthesize_state(s0.u, 0, 0, rg.h(), rg.rmax, rg.n).handle;
-    const int s_f16 =
-        engine.synthesize_state_half(s0.u, 0, 0, rg.h(), rg.rmax, rg.n).handle;
-    const int p_f32 =
-        engine.synthesize_state(p0.u, 1, 0, rg.h(), rg.rmax, rg.n).handle;
-    if (s_f32 < 0 || s_f16 < 0 || p_f32 < 0) {
-        std::printf("fp16 consumers (raw Vulkan): synthesize FAIL\n");
-        return false;
-    }
-
-    // inner_with_psi: fp32 vs fp16 of the SAME state.
-    const std::complex<double> i32 = engine.inner_with_psi(s_f32);
-    const std::complex<double> i16 = engine.inner_with_psi(s_f16);
-    const double inner_err = worst_of(std::abs(i32.real() - i16.real()),
-                                      i32.imag() - i16.imag());
-
-    // dipole_between: (fp16 to | fp32 from) vs (fp32 to | fp32 from).
-    const ses::DipoleMatrixElement d32 = engine.dipole_between(s_f32, p_f32);
-    const ses::DipoleMatrixElement d16 = engine.dipole_between(s_f16, p_f32);
-    double dip_err = 0.0;
-    const std::complex<double> a[3] = {d32.x, d32.y, d32.z};
-    const std::complex<double> b[3] = {d16.x, d16.y, d16.z};
-    for (int c = 0; c < 3; ++c) {
-        dip_err = worst_of(dip_err, a[c].real() - b[c].real());
-        dip_err = worst_of(dip_err, a[c].imag() - b[c].imag());
-    }
-    const double worst = std::max(inner_err, dip_err);
-    const bool pass = worst < 3e-3;  // fp16 storage precision
-    std::printf(
-        "fp16 atlas consumers (raw Vulkan): max |fp32 - fp16| = %.3e  [%s]\n",
-        worst, pass ? "PASS" : "FAIL");
     return pass;
 }
 
@@ -3620,20 +3669,15 @@ bool check_engine_bridge(ses_vk::DeviceContext& ctx) {
 
 // The feat_* flags are create_device's support query, and it asks for exactly
 // what they say: Vulkan cannot read the enabled set back. A device without one
-// fails here, not later inside a fast path or a render shader.
-// (shaderDemoteToHelperInvocation: SPIR-V 1.6 lowers `discard` to it.)
+// fails here, not later at a barrier, a render pass or a stage timing.
 bool check_device_features(ses_vk::DeviceContext& ctx) {
-    const bool pass = ctx.feat_timeline_semaphore && ctx.feat_synchronization2 &&
-                      ctx.feat_dynamic_rendering && ctx.feat_host_query_reset &&
-                      ctx.feat_storage16 && ctx.feat_demote_to_helper;
-    std::printf("device feature negotiation (Pascal floor): timeline=%d "
-                "sync2=%d dynRender=%d hostQueryReset=%d storage16=%d "
-                "demoteToHelper=%d  [%s]\n",
-                ctx.feat_timeline_semaphore ? 1 : 0,
+    const bool pass = ctx.feat_synchronization2 && ctx.feat_dynamic_rendering &&
+                      ctx.feat_host_query_reset;
+    std::printf("device feature negotiation: sync2=%d dynRender=%d "
+                "hostQueryReset=%d  [%s]\n",
                 ctx.feat_synchronization2 ? 1 : 0,
                 ctx.feat_dynamic_rendering ? 1 : 0,
-                ctx.feat_host_query_reset ? 1 : 0, ctx.feat_storage16 ? 1 : 0,
-                ctx.feat_demote_to_helper ? 1 : 0, pass ? "PASS" : "FAIL");
+                ctx.feat_host_query_reset ? 1 : 0, pass ? "PASS" : "FAIL");
     return pass;
 }
 
@@ -3975,9 +4019,9 @@ bool check_fault_deflation_inner(ses_vk::DeviceContext& ctx) {
     return refused("begin", &Injector::begin_fail_after, false) && submit;
 }
 
-// synthesize_state / synthesize_state_half: a failed submit anywhere in the
-// chain (radial upload, synth, norm, scale; + fp16 pack) must not hand out a
-// handle -- an unnormalized or unpacked state is not a state.
+// synthesize_state: a failed submit anywhere in the chain (radial upload,
+// synth, norm, scale) must not hand out a handle -- an unnormalized state is
+// not a state.
 bool check_fault_synth_submit(ses_vk::DeviceContext& ctx) {
     const char* name = "fault synth submit";
     FaultRig rig;
@@ -3993,33 +4037,25 @@ bool check_fault_synth_submit(ses_vk::DeviceContext& ctx) {
         u[static_cast<std::size_t>(i)] = r * std::exp(-r);
     }
     bool pass = true;
-    for (int half = 0; half < 2; ++half) {
-        // fp32: upload, synth, norm, scale; fp16 adds the pack submit.
-        const int n_submits = half != 0 ? 5 : 4;
-        for (int k = 0; k < n_submits; ++k) {
-            ctx.fault.submit_fail_after = k;
-            const ses_vk::Engine::SynthResult r =
-                half != 0 ? e.synthesize_state_half(u, 0, 0, h_radial,
-                                                    n_radial * h_radial,
-                                                    n_radial)
-                          : e.synthesize_state(u, 0, 0, h_radial,
-                                               n_radial * h_radial, n_radial);
-            const bool consumed = ctx.fault.submit_fail_after < 0;
-            ctx.fault.submit_fail_after = -1;
-            const bool latched = take_latch(ctx);
-            const bool ok = consumed && latched && r.handle < 0;
-            if (!ok) {
-                std::printf("%s (raw Vulkan): %s submit #%d: consumed %d, "
-                            "latched %d, handle %d\n",
-                            name, half != 0 ? "fp16" : "fp32", k, consumed,
-                            latched, r.handle);
-            }
-            pass = pass && ok;
+    constexpr int kSubmits = 4;  // upload, synth, norm, scale
+    for (int k = 0; k < kSubmits; ++k) {
+        ctx.fault.submit_fail_after = k;
+        const ses_vk::Engine::SynthResult r = e.synthesize_state(
+            u, 0, 0, h_radial, n_radial * h_radial, n_radial);
+        const bool consumed = ctx.fault.submit_fail_after < 0;
+        ctx.fault.submit_fail_after = -1;
+        const bool latched = take_latch(ctx);
+        const bool ok = consumed && latched && r.handle < 0;
+        if (!ok) {
+            std::printf("%s (raw Vulkan): submit #%d: consumed %d, latched %d, "
+                        "handle %d\n",
+                        name, k, consumed, latched, r.handle);
         }
+        pass = pass && ok;
     }
     e.destroy();
-    std::printf("%s (raw Vulkan): every submit of the fp32 and fp16 chains "
-                "refuses a handle  [%s]\n",
+    std::printf("%s (raw Vulkan): every submit of the chain refuses a handle  "
+                "[%s]\n",
                 name, pass ? "PASS" : "FAIL");
     return pass;
 }
@@ -5292,19 +5328,16 @@ bool check_engine_synth_guard(ses_vk::DeviceContext& ctx) {
         u[static_cast<std::size_t>(i)] = r * std::exp(-r);
     }
     const auto made = [&](const std::vector<double>& table) {
-        const ses_vk::Engine::SynthResult full =
-            e.synthesize_state(table, 0, 0, h, kRadial * h, kRadial);
-        const ses_vk::Engine::SynthResult half =
-            e.synthesize_state_half(table, 0, 0, h, kRadial * h, kRadial);
-        return (full.handle >= 0 ? 1 : 0) + (half.handle >= 0 ? 1 : 0);
+        return e.synthesize_state(table, 0, 0, h, kRadial * h, kRadial).handle >=
+               0;
     };
-    const int good = made(u);
-    const int brief = made({u.begin(), u.end() - 1});
-    const int zero = made(std::vector<double>(kRadial, 0.0));
-    const int nan = made(std::vector<double>(
+    const bool good = made(u);
+    const bool brief = made({u.begin(), u.end() - 1});
+    const bool zero = made(std::vector<double>(kRadial, 0.0));
+    const bool nan = made(std::vector<double>(
         kRadial, std::numeric_limits<double>::quiet_NaN()));
-    const bool pass = good == 2 && brief == 0 && zero == 0 && nan == 0;
-    std::printf("%s (raw Vulkan): states made from a good table %d, short %d, "
+    const bool pass = good && !brief && !zero && !nan;
+    std::printf("%s (raw Vulkan): state made from a good table %d, short %d, "
                 "zero %d, NaN %d  [%s]\n",
                 name, good, brief, zero, nan, pass ? "PASS" : "FAIL");
     return pass;
@@ -5371,13 +5404,13 @@ int main() {
         {"device_features", check_device_features},
         {"phase_multiply", check_phase_multiply},
         {"scale", check_scale},
+        {"dispatch_rows", check_dispatch_rows},
         {"norm_peak", check_norm_peak},
         {"weighted_norm", check_weighted_norm},
         {"inner_product", check_inner_product},
         {"dipole_kick", check_dipole_kick},
         {"mean_force", check_mean_force},
         {"dipole", check_dipole},
-        {"fp16_roundtrip", check_fp16_roundtrip},
         {"line_fft", check_line_fft},
         {"fft3", check_fft3},
         {"spin_step", check_spin_step},
@@ -5414,10 +5447,11 @@ int main() {
         {"engine_synth", check_engine_synth},
         {"engine_synth_guard", check_engine_synth_guard},
         {"engine_force", check_engine_force},
+        {"engine_nuclear_force", check_engine_nuclear_force},
+        {"engine_oscillator", check_engine_oscillator},
         {"engine_project", check_engine_project},
         {"engine_projection_index_guard", check_engine_projection_index_guard},
         {"engine_dipole_between", check_engine_dipole_between},
-        {"engine_fp16_consumers", check_engine_fp16_consumers},
         {"engine_mcwf_axpy", check_engine_mcwf_axpy},
         {"engine_reinit", check_engine_reinit},
         {"engine_small_grid_readback", check_engine_small_grid_readback},

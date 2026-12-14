@@ -90,24 +90,32 @@ struct DeviceContext {
     // Validation-layer ERROR count; harnesses check it is still zero after GPU
     // work (catches a barrier/usage bug even when the numbers came out right).
     std::atomic<int> validation_errors{0};
-    // Set on first engine submit/fence failure; further submits skip and the
-    // director falls back to the CPU path.
+    // Latched by lose(): further submits are refused and the shell stops the
+    // scene (loss_notice).
     bool device_lost = false;
+    VkResult loss_cause = VK_SUCCESS;  // the first failure
+    void lose(VkResult why) noexcept {
+        if (!device_lost) {
+            device_lost = true;
+            loss_cause = why;
+        }
+    }
     // Fault-injection seam for the failure-path selftests: each flag is
     // ONE-SHOT and consumed where the real failure would be detected
     // (`project` re-arms `begin` for the deposit's own begin), so the
     // production error handling is what gets exercised.
     // Unarmed cost: one bool test per site. vkcheck arms it; in the app only
-    // the arcs --selftest-probe-fault (begin) and --selftest-project-fault
-    // (project) do.
+    // the arcs --selftest-probe-fault (begin), --selftest-project-fault
+    // (project) and --selftest-gpu-loss (submit) do.
     struct FaultInjector {
         int submit_fail_after = -1;  // >= 0: the (n+1)-th next submit fails
+        VkResult submit_result = VK_ERROR_DEVICE_LOST;  // ... with this
         int begin_fail_after = -1;   // >= 0: the (n+1)-th next OneShot begin fails
         bool begin = false;          // next OneShot begin fails
         bool vkfft = false;          // next VkFFTAppend fails
         bool async_begin = false;    // next step_async begin fails
         bool async_end = false;      // next step_async end fails
-        bool project = false;  // the first project_psi to reach its begin fails there
+        bool project = false;  // the first project_psi or mean_quanta to reach its begin fails there
         bool take_submit() noexcept {
             if (submit_fail_after < 0) {
                 return false;
@@ -139,13 +147,10 @@ struct DeviceContext {
     // create_device enables ONLY the supported subset. synchronization2 (and
     // dynamicRendering for a presenting device) are hard requirements: every
     // barrier is vkCmdPipelineBarrier2, which volk leaves NULL on a pre-1.3
-    // device; the rest are optional fast paths.
-    bool feat_timeline_semaphore = false;
+    // device. hostQueryReset is optional: without it there are no stage times.
     bool feat_synchronization2 = false;
     bool feat_dynamic_rendering = false;
     bool feat_host_query_reset = false;
-    bool feat_storage16 = false;
-    bool feat_demote_to_helper = false;
     float timestamp_period = 1.0f;  // ns per timestamp tick
     std::uint32_t timestamp_valid_bits = 0;  // compute-queue width; 0 = no HW timestamps
     char device_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE] = {};
@@ -330,28 +335,19 @@ struct DeviceContext {
 
         // PROBE phys_dev support, then ENABLE only that subset. pEnabledFeatures
         // stays null; features ride the pNext chain of
-        // VkPhysicalDeviceVulkan1{1,2,3}Features.
+        // VkPhysicalDeviceVulkan1{2,3}Features.
         VkPhysicalDeviceVulkan13Features probe13{};
         probe13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         VkPhysicalDeviceVulkan12Features probe12{};
         probe12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
         probe12.pNext = &probe13;
-        VkPhysicalDeviceVulkan11Features probe11{};
-        probe11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
-        probe11.pNext = &probe12;
         VkPhysicalDeviceFeatures2 probe{};
         probe.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-        probe.pNext = &probe11;
+        probe.pNext = &probe12;
         vkGetPhysicalDeviceFeatures2(phys_dev, &probe);
-        // timeline, storage16 and demote: negotiated, but no baked shader or
-        // engine uses them.
-        feat_timeline_semaphore = probe12.timelineSemaphore == VK_TRUE;
         feat_host_query_reset = probe12.hostQueryReset == VK_TRUE;
         feat_synchronization2 = probe13.synchronization2 == VK_TRUE;
         feat_dynamic_rendering = probe13.dynamicRendering == VK_TRUE;
-        feat_storage16 = probe11.storageBuffer16BitAccess == VK_TRUE;
-        feat_demote_to_helper =
-            probe13.shaderDemoteToHelperInvocation == VK_TRUE;
         const bool feat_storage_img_ext =
             probe.features.shaderStorageImageExtendedFormats == VK_TRUE;
         // A 1.3 instance happily creates a device on a 1.2 physical device
@@ -373,21 +369,14 @@ struct DeviceContext {
         en13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         en13.synchronization2 = feat_synchronization2 ? VK_TRUE : VK_FALSE;
         en13.dynamicRendering = feat_dynamic_rendering ? VK_TRUE : VK_FALSE;
-        en13.shaderDemoteToHelperInvocation =
-            feat_demote_to_helper ? VK_TRUE : VK_FALSE;
         VkPhysicalDeviceVulkan12Features en12{};
         en12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-        en12.timelineSemaphore = feat_timeline_semaphore ? VK_TRUE : VK_FALSE;
         en12.hostQueryReset = feat_host_query_reset ? VK_TRUE : VK_FALSE;
         en12.pNext = &en13;
-        VkPhysicalDeviceVulkan11Features en11{};
-        en11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
-        en11.storageBuffer16BitAccess = feat_storage16 ? VK_TRUE : VK_FALSE;
-        en11.pNext = &en12;
         VkPhysicalDeviceFeatures2 en_feat{};
         en_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         en_feat.features.shaderStorageImageExtendedFormats = VK_TRUE;
-        en_feat.pNext = &en11;
+        en_feat.pNext = &en12;
         dci.pNext = &en_feat;
 
         if (vkCreateDevice(phys_dev, &dci, nullptr, &device) != VK_SUCCESS) {

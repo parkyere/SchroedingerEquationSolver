@@ -9,9 +9,8 @@ module;
 #include <string>
 #include <utility>
 #include <vector>
-#include <volk.h>
 export module ses.scenario.spin_director;
-export import ses.scenario;
+export import ses.scenario.overlay_director;
 export import ses.spin;
 import ses.vec;
 
@@ -21,7 +20,6 @@ import ses.vec;
 // RED flux only.
 // CONTRACT: tests/spin_director_test.cpp, tests/spin_test.cpp (core) +
 // --selftest-spin.
-// volk.h textually first: VK_* macros never cross module boundaries.
 
 
 export namespace ses_shell {
@@ -40,7 +38,7 @@ constexpr int kSpFlux = 28;
 constexpr double kSpFluxR = 16.0;     // tracer shell radius
 constexpr double kSpFluxSpeed = 0.12; // Bohr per frame
 
-class SpinDirector final : public ScenarioDirector, public SpinApi {
+class SpinDirector final : public OverlayOnlyDirector, public SpinApi {
 public:
     SpinDirector() {
         rebuild_sphere();
@@ -120,13 +118,6 @@ public:
 
     // ---- lifecycle / frame ----
     const ses::Grid3D& grid() const override { return grid_; }
-    void init_compute(ses_vk::DeviceContext&, bool, std::int64_t) override {
-        compute_attempted_ = true;
-    }
-    void release_gpu() override {}
-    bool compute_attempted() const override { return compute_attempted_; }
-    bool gpu_ok() const override { return false; }
-
     void run_frame() override {
         const bool stepped = pending_steps_ > 0;
         if (stepped) {
@@ -151,12 +142,7 @@ public:
             title_dirty_ = true;
         }
     }
-    void tick() override {
-        const int per_tick = kSpStepsPerTick * time_scale_;
-        pending_steps_ = pending_after_tick(pending_steps_, per_tick);
-    }
 
-    void do_set_real_time() override {}
     void reset_simulation() override { reset_state(); }
     void measure_now() override {
         const ses::Vec3d nv = ses::unit_or_z({b_[0], b_[1], b_[2]});
@@ -174,7 +160,6 @@ public:
         echo_stage_ = EchoStage::Idle;
         state_changed();
     }
-    void toggle_view_mode() override {}
     bool handle_key(char key) override {
         switch (key) {
             case '2': reset_state(); return true;
@@ -186,33 +171,10 @@ public:
         }
     }
 
-    bool solving() const override { return false; }
-    bool scene_ready() const override { return true; }
-    double sim_time() const override { return sim_time_; }
     double sim_dt() const override { return kSpDt; }
     int steps_per_tick_x1() const override { return kSpStepsPerTick; }
 
-    // ---- display (overlay-only scene) ----
-    bool cloud() const override { return false; }
-    double peak() const override { return 1.0; }
-    VkImageView psi_volume_view() override { return VK_NULL_HANDLE; }
-    float next_flash_intensity() override { return 0.0f; }
-    bool take_volume_written() override {
-        return std::exchange(display_changed_, false);
-    }
-    bool take_volume_dirty() override { return false; }
-    bool take_mesh_dirty() override { return false; }
-    void mark_display_dirty() override { display_changed_ = true; }
-    bool take_title_dirty() override {
-        return std::exchange(title_dirty_, false);
-    }
-    const std::vector<float>& psi_staging() const override {
-        return no_staging_;
-    }
-    const ses::Mesh& mesh() const override { return no_mesh_; }
-    const std::vector<ses::Rgb>& colors() const override {
-        return no_colors_;
-    }
+    // ---- display ----
     // A glassy Bloch sphere surface at the origin (same style as the lattice
     // sites), so the single spin reads as a sphere, not bare wireframe rings.
     int marker_count() const override { return 1; }
@@ -331,9 +293,8 @@ private:
         echo_stage_ = EchoStage::Idle;
         echo_peak_ = 0.0;
         outcome_ = 0;
-        sim_time_ = 0.0;
+        restart_clock();
         rf_t0_ = 0.0;
-        pending_steps_ = 0;
         note_.clear();
         state_changed();
     }
@@ -549,14 +510,9 @@ private:
     int echo_left_ = 0;
     double echo_peak_ = 0.0;
     int outcome_ = 0;
-    double sim_time_ = 0.0;
-    int pending_steps_ = 0;
     std::uint64_t frames_ = 0;
     bool flux_dirty_ = true;
     bool arrows_dirty_ = true;
-    bool display_changed_ = true;
-    bool title_dirty_ = true;
-    bool compute_attempted_ = false;
     std::string note_;
     std::mt19937 rng_{20260721u};     // physics draws (measurement, echo)
     std::mt19937 fx_rng_{20260724u};  // display tracers: never touches the
@@ -570,9 +526,6 @@ private:
     std::vector<float> b_flux_;
     std::vector<double> e_pos_;
     std::vector<double> b_pos_;
-    ses::Mesh no_mesh_;
-    std::vector<ses::Rgb> no_colors_;
-    std::vector<float> no_staging_;
 };
 
 }  // namespace ses_shell

@@ -331,10 +331,7 @@ public:
             return false;
         }
         // Nothing can be submitted once the device is lost (OneShot::begin
-        // refuses below), and the uploads ahead of it would still run: a
-        // director that fell back to the CPU hands over a fresh volume every
-        // tick, and each would allocate a 3D image, copy the field into the
-        // staging buffer, fail to submit and destroy the image again.
+        // refuses below): skip the uploads ahead of it too.
         if (ctx_->device_lost) {
             return false;
         }

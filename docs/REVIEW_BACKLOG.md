@@ -46,26 +46,22 @@ for any testable logic.
   resize and a minimize/restore.
 
 - **[verify] Leaving the GPU path (2026-11-20/21).** Every director leaves it
-  at the next `run_frame` after `device_lost` latches (the 2D scenes when they
-  next step, the only time they check the latch), and every one but spins at
-  the first failure of an upload / readback / download it cannot run without
-  (2D scenes: each step loop finishes its batch on the CPU from the last good
-  `psi_`; landau2d / doubleslit2d keep the GPU path when the boot upload of
-  `psi_` is refused (`psi_` stays dirty) and leave if the first batch's
-  re-upload fails too; spins only on the latch: its engines' `upload` and step
-  calls return `void`, and a failed `begin` latches no `device_lost`; the 3D
-  base family through `BaseDirector::leave_gpu_path` and its
-  `after_leaving_gpu` hook, which the potential / field-table / state upload
-  failures share; H2+ also returns its rotor to the boot axis, the only one
-  the CPU steps in). On a live device the exit gives back what only the GPU
-  path used -- surface buffers, relax tables, the molecule scenes' cached
-  states, hydrogen's deflation set and jump scratch; on a latched one the
-  handles are forgotten instead. All compile-checked only -- a failure cannot
-  be provoked without a device. The vkcheck fault seam (`ctx.fault`) could
-  drive a director-level check: two arcs (2026-12-07) arm it from the app,
+  at the first failure of an upload / readback / download it cannot run without
+  on a LIVE device (2D scenes: each step loop finishes its batch on the CPU from
+  the last good `psi_`; landau2d / doubleslit2d keep the GPU path when the boot
+  upload of `psi_` is refused (`psi_` stays dirty) and leave if the first
+  batch's re-upload fails too; the 3D base family through
+  `BaseDirector::leave_gpu_path` and its `after_leaving_gpu` hook, which the
+  potential / field-table / state upload failures share; H2+ also returns its
+  rotor to the boot axis, the only one the CPU steps in). The exit gives back
+  what only the GPU path used -- surface buffers, relax tables, the molecule
+  scenes' cached states, hydrogen's deflation set and jump scratch. The 2D
+  scenes' and spins' refusals are tested (`planar_director_gpu_test`,
+  `spin_director_test`); the 3D exits are compile-checked only. The fault seam
+  (`ctx.fault`) could drive them: two arcs (2026-12-07) arm it from the app,
   `--selftest-probe-fault` its `begin` flag around the 3D psi probes' readback
-  and `--selftest-project-fault` its `project` flag around a state
-  projection's deposit (hydrogen, the trap). A failed `begin` latches no
+  and `--selftest-project-fault` its `project` flag around a state projection's
+  deposit and the trap's `<N>` reading. A failed `begin` latches no
   `device_lost`: the caller sees the failure (`ensure_cpu_current` /
   `project_psi` return false) and the scene keeps the GPU path, so neither
   exercises an exit.
@@ -81,26 +77,14 @@ for any testable logic.
   left as it was: hydrogen continues an excited relax as a GROUND relax on
   the CPU (labelled so), the molecule scenes go back to real time.
 
-- **[decision] After the `device_lost` latch the fallback is not visible.**
-  `SceneRenderer::render` returns at once when the latch is set, while the
-  presenter (a `stalled()` latch of its own) keeps presenting: the panel and
-  title follow the CPU simulation, the scene image stays the last frame, and
-  the 3D scenes grind 256^3 CPU steps on the UI thread for a picture nobody
-  sees. Only a headless run, or a presenter that stalled itself, exits with
-  code 1. Proposed direction (external review, 2026-11-21; not
-  implemented -- it needs a device and an app build to check): split by
-  CAUSE, not by owner.
-  - A real `VK_ERROR_DEVICE_LOST` takes every queue of the `VkDevice` with it,
-    so a latch per owner (engine vs renderer) cannot bring drawing back: stop
-    the clock, say "GPU lost" in the panel/title, and do not step on the CPU.
-  - A fence TIMEOUT (a slow GPU on a long batch, 2026-10-09 A) leaves the
-    device alive, yet sets the same latch and takes the renderer down with
-    the engine. Do not latch `device_lost` for it; the engine then needs a
-    "stalled" state of its own, because the one-shot command buffer is still
-    pending and must not be reset.
-  - Allocation / upload failures already leave the device alive and unlatched:
-    the directors go to the CPU and the renderer draws it (the Surface view
-    and the device-only modes follow since 2026-11-21).
+- **[verify] A lost GPU stops the scene (decided 2026-12-14).** Any failure that
+  latches `DeviceContext::device_lost` -- a real loss, a 10 s fence timeout, a
+  refused submit -- halts the shell: the clock stands still, the last picture
+  stays (unless its own render was what failed), and the panel and the window
+  title give the cause and ask for a restart (`loss_notice`); a presenter that
+  stalled says the same in a message box and exits. `--selftest-gpu-loss` judges
+  it on an INJECTED submit failure; a real driver reset or a real timeout has
+  never been provoked here.
 
 - **[accuracy] H2+ m > 0 orbitals next to the bond axis (2026-11-21).** The
   baked table has 256 uniform xi nodes up to 43.7, i.e. 0.17 apart, and the
@@ -134,6 +118,7 @@ for any testable logic.
 감사)에서 리뷰 워크플로가 확정했으나 **설계 결단이 필요한** 항목. 확정 버그(스트릭
 나선 반전, 기울기 오라클, 주석)는 처리 완료. A(회전자 총에너지 계약 = dt 수렴 +
 2 mHa)·B(EigenstateFlush 0.98)·C(h/2 에너지 2 mHa)는 추천대로 확정(2026-09-26).
+E(방사 판독은 핵의 해석 힘)도 추천대로 확정(2026-12-14).
 각 항목: 현상/증거 → 물리적 의미 → 옵션과 트레이드오프 → 추천 → 비용/계약.
 
 ### D. MCWF no-jump 감쇠의 8상태 절단
@@ -153,27 +138,6 @@ for any testable logic.
 - **추천**: (a). **계약(RED)**: vkcheck `mcwf_axpy` 25항 청크 결과 == CPU
   `ses::nojump_damped_amplitudes`(이미 단위 테스트됨) 전 상태 적용값; 디렉터 심은
   기존 `apply_mcwf_damping` 경로에 후보 수 25인 인구 벡터로 순회 검증.
-
-### E. Larmor 방사 판독의 중심차분 스텐실 (대역제한 V에서 9% 저평가)
-- **위치**: `solver/shaders/mean_force.comp`(셰이더 내 주기 중심차분),
-  `vk_engine.ixx` `enable_mean_force`/`mean_force`(이제 `v_buf_`를 직접 읽음), 소비자 `base_director.ixx`
-  `run_real_time_batch`(`radiated_power_`), `hydrogen_director.ixx` 동일; 타이틀
-  "emit P".
-- **증거(리뷰 재현)**: 1s+p_z 중첩·단일 대역제한 핵·h=0.3125: 해석 ⟨∇V⟩_z 0.25942,
-  스텐실 0.24768(비 0.955 → P 비 **0.912**), 격자 정확 d⟨p⟩/dt 0.25955(1.0005).
-  h=0.156: 스텐실 비 0.9865. 원인: sin(kh)/(kh) 전달함수가 Nyquist까지 내용이 있는
-  대역제한 V를 깎음(회전자 힘에서 24% 저평가와 같은 기전; 회전자는 (b3)에서 해석
-  힘으로 해결됨).
-- **물리적 의미**: 표시 전용(P 값)이며 점프·상태에 무영향. 하지만 "Ehrenfest 가속"
-  숫자가 격자 진실과 9% 다름.
-- **옵션**: (a) 중심 목록(≤16, 전하 Z 포함) UBO를 받는 **해석 힘 커널**
-  (`two_center_force` 일반화; `coulomb_mean_force` 합) → 수소(1)·H2+(2, 회전 시
-  갱신)·벤젠(12)·러더퍼드(1)에 적용, 비Coulomb 씬(HO·우물·2D)은 스텐실 유지;
-  (b) 스펙트럴 기울기(FFT·ik) 커널 — 임의 V에 격자 정확(1.0005), VkFFT 스크래치 3회/판독
-  (판독은 타이틀 주기당 1회라 감당 가능); (c) 유지 + 라벨("stencil, −9% at h=0.31").
-- **추천**: (a) — 단순하고 Coulomb 씬에 정확; (b)는 일반성이 장점이나 스크래치 관리
-  필요. **계약(RED)**: vkcheck `mean_force(centers)` vs CPU `coulomb_mean_force` 합
-  1e-5; 수소 아크에 "P 판독 = 해석값 ±1%".
 
 ### F. 점프 라벨이 조건부 방향을 지움
 - **위치**: `hydrogen_director.ixx` `on_decay_jump` →
@@ -234,10 +198,6 @@ for any testable logic.
 커밋 메시지에 있다. 우선순위순.
 
 ### A. 이식성·정합성 버그 (NVIDIA 밖에서 드러남)
-- **[solver] 1D 디스패치 수가 Vulkan 보장 한계(65 535)를 넘는다.** 256³의 셀 커널은
-  65 536 그룹이라 `maxComputeWorkGroupCount[0]`이 그보다 작은 장치에서는 부팅 경고만
-  낸다. 처방: `cell_index(gid) = gid.x + (gid.y << 23)`을 셰이더 공용 모듈에 두고(gid.y = 0
-  이면 지금과 같다) 호스트는 `vkCmdDispatch(min(n, 32768), ceil(n / 32768), 1)`로.
 - **[solver] 제출 간 가시성 규칙이 두 가지.** `Recorder{cb, true}`(배치 첫
   디스패치 무배리어)는 "이전 제출은 펜스 완료"를 전제하나 `norm_and_peak`·
   `project_psi`·`scale` 등은 선행 배리어를 둔다. `upload_raw`는 compute→transfer
@@ -246,8 +206,7 @@ for any testable logic.
   `measure_exact`·`chebyshev_step` 동일).
 - **[solver] 실패 경로 정합성.** `transition_volume`은 기록 시점에 레이아웃
   메모를 갱신해 미제출 배치가 메모를 어긋나게 함(실패한 배치 뒤의 표시 flip과
-  synth/normalize의 성공 오보고는 이번에 수정). `vkWaitForFences` TIMEOUT을
-  device-lost와 동일 취급(느린 GPU에서 10 s 배치는 손실이 아님).
+  synth/normalize의 성공 오보고는 이번에 수정).
 - **[viz] 엔진→렌더러 교차 큐 읽기에 가시성 연산이 없다**(컴퓨트 전용 큐는
   FRAGMENT/VERTEX_INPUT 스테이지를 이름할 수 없음) → `render()` cb 첫머리에 전역
   `VkMemoryBarrier2` 하나. 스왑체인 재생성 시 `oldSwapchain` 미전달.
@@ -260,8 +219,6 @@ for any testable logic.
   Néel 곱상태 출발), gates 6.1e-5/4.6e-3 ≈ 1.3 % → chebyshev·gates부터 `ErrStats::tol(0, rel)`로.
 - 마칭큐브 knife-edge 가드 `1e-9·peak`는 fp32 1 ulp(≈1.5e-8·peak)보다 작아
   정확-개수 단언이 잠재적 flaky → ≥1e-7·peak.
-- fp16 왕복 허용 오차 5e-3(|x|<0.5의 법정 오차는 RTE 1.2e-4·RTZ 2.4e-4); `check_engine_bridge`처럼
-  `f16_quantize`(RTE) 또는 RTZ 양자화와의 비트 일치를 요구할 것(RTE 단독은 RTZ 구현에서 거짓 FAIL).
 - `spin_fused_gate`/`spin_permute`는 베이크·검증되지만 런타임 소비자가 없음("Stage 2/3"
   주석은 정정됨). `check_lattice2d_size_guard`는 거부를 동작으로 이미
   단언(가드 제거 시 비트 비교 FAIL)하고, 2026-11-21부터는 `set_lattice`의 반환값으로도
@@ -412,8 +369,6 @@ for any testable logic.
 - **[scenario]** `hydrogen_director.ixx` `upload_field_tables`의 메모 앞 `engine_.wait_async()`는 중복(`set_potential`→`upload_raw`가 먼저 드레인)이고 주석이 말하는 'upload_raw 순서 없음' 위험은 이미 닫혔다; 메모 적중(Reset)에도 드레인 → 호출과 주석 삭제.
 - **[scenario]** `molecular_seed.ixx`의 `molecular_orbital_seed`/`MolOrbital`은 테스트 밖 사용처가 없는 데드 코드(`molecule_director`는 `random_molecular_seed`만 씀)이고 결합축 x를 가정하나 H2+ 씬은 핵을 (0,0,±d)·회전자 축 z에 둔다; 그런데도 `molecular_seed_test` 4개(32³×800스텝 relax 3회 포함)가 고정 → 함수·열거형과 해당 테스트 삭제(쓸 계획이면 결합축 인자).
 - **[scenario]** `ScenarioDirector::mark_display_dirty()`는 7개 패밀리가 구현하는 순수 가상 훅인데 부르는 곳은 harmonic1d와 `--selftest-*` 아크뿐이다 → 쓰는 디렉터의 비가상 헬퍼로 내릴지 결단(아크가 쓰는 동안은 인터페이스에 필요).
-- **[core]** `ses.vram_budget`(`choose_state_precision`)은 프로덕션 사용자가 없다: 테스트 4개와
-  디렉터가 읽지 않는 `free_vram_bytes` 인자만 남았다 → 체인째 제거할지 결단.
 - **[scenario]** corral·qdot의 relax 배치가 `4 * n` 스텝이라는 배율을 리터럴로 둔다 → 이름 있는
   상수로.
 - **[solver]** `Engine::set_relax_tables` 두 오버로드의 매개변수 `cell_volume`은 무시된다 → 엔진,
@@ -440,8 +395,6 @@ for any testable logic.
   거울 3개 D2h뿐이라 D6h 섹터 사영은 근사).
 - **[scenario]** `Reset (R)`이 캐시된 사다리 상태를 두 체인 모두 버린다(`after_reset`→`free_state_buffers`, σ 12 + π 6; σ 12상태를 다시 오르는 데 ~310 s, 18상태 전부는 진단 실행 한 번에 997 s(부팅 포함)) → Reset은 psi만 되돌리고 캐시는 geometry 변경에서만 버릴지 결단.
 - **[viz/tests]** 반투명 마커 합성(`volume.frag.slang` 레이어 목록 `kMaxLayers = 8`, `marker_col.w`)에 픽셀 수준 계약이 없다: 검증은 `--dump-frame` BMP를 눈으로 본 것뿐이다(`--selftest-benzene-shell`의 프레임 판독은 Surface 뷰의 유리 껍질만 잰다) → 같은 판독(`grab_frame`·`changed_pixels`)으로 Cloud 뷰 구 중심 픽셀의 opacity 1 / 0.5 / 0 단언.
-- **[app]** `--selftest-trapdecay`는 확률적이다: 가상 시계의 정해진 창 안에 허용 점프가 한 번도
-  추첨되지 않으면 `photons = 0`으로 실패한다 → 추첨 수 또는 시뮬레이션 시간으로 창을 정할 것.
 - **[core/scenario]** 사다리 계단 k의 잔차는 같은 대칭 섹터의 아래 계단들만 디플레이트한 연산자 P U P의 것이다: 같은 섹터의 아래 선행 계단 하나가 허용오차를 놓쳐 혼합이면, 위 계단의 잔차가 작아도 H의 고유상태라는 보증이 아니다. 지금은 라벨의 판정 상속(`sector_certified`: 같은 트랙·같은 D2h 거울 섹터에서 놓친 계단과 그 위만 `~unconverged`; 직교 섹터 계단은 선행 이완도 판정 상속도 하지 않는다)으로 표시만 보수적으로 한다. `MoleculeApi::converged(k)`는 그 계단 자신의 플래그만 읽는다 → 계단마다 디플레이션 없는 탐침 블록(U 한 블록 뒤 ‖(U − θ)ψ‖)으로 직접 재면 상속 없이 계단별 판정이 된다.
 - **[scenario]** 허용오차를 놓친 계단은 다시 이완할 길이 없다: `prepared`로 캐시돼 이후 요청은 `show_cached`만 타고, `Reset (R)`은 18상태(σ 12 + π 6)를 모두 버린다 → 플래그된 계단에 한해 캐시 상태에서 재시작하는 재이완을 둘지 결단(같은 체인에서 그 위 계단의 캐시는 함께 버려야 함).
 - **[scenario]** `cancel_relax`의 복원 분기(직교화 구간에서 끊기면 psi를 q_0로 되돌리고 `show_device_psi`로 화면을 갱신)는 게이트가 없다: `--selftest-benzene-ring`은 막 시작한 relax(첫 Reduce 전, 복원 없음)를 키 1과 M으로 끊는 경우만 지나고, 아크는 시퀀서 phase를 겨눌 수 없다 → `MoleculeApi`에 작업 벡터 여부 탐침을 두고 직교화 구간에서 키 1 → `shown() == -1`·real time 후 norm 보존·화면 peak 갱신을 단언.
@@ -520,28 +473,15 @@ Coulomb를 CPU에서 따로 푼 거울 섹터 LOBPCG(상자만 ±7.5×±7.5×±3
 - **[tests]** Surface 뷰에서 캐시된 계단으로 옮길 때(De-excite·패널 행 클릭) 메시가 새 psi로 바뀌는지를 보는 아크가 없다. 동작은 맞다: `show_cached`→`show_device_psi`→`write_display_texture`가 Surface에서 `mc_dirty_`를 세우고, `run_frame`은 일시정지 중에도 매 프레임 돌아 그다음 `run_frame`에서 다시 추출한다(D 키·아크 콜백은 `run_frame` 앞이라 같은 프레임, 패널의 De-excite 버튼·행 클릭은 `run_frame` 뒤라 다음 프레임; 2026-12-06 진단 실행: 일시정지·Surface에서 계단 8 → 7 De-excite 뒤 화면이 새로 추출한 계단 7과 디더 ±1 안에서 같았고, 행 클릭 두 번 모두 메시가 바뀌었다). `--selftest-benzene-ring`의 Surface 레그는 Tab을 한 번 누르고, 이어지는 Excite가 relax를 시작하며 Cloud로 되돌리므로 그 아크의 캐시 이동은 모두 Cloud에서 일어난다 → `--selftest-benzene-shell`처럼 프레임 판독(`grab_frame`·`changed_pixels`)으로 Surface에서 캐시 이동 전후 프레임이 바뀌는지 단언.
 - **[scenario]** 감쇠와 레이저가 함께 켜진 타이틀 틱에서 시행이 점프하면(psi 재구성) 같은 틱의 레이저 판독(제목의 P(1s)·P(2pz), `laser_ground_population`·`laser_excited_population`)은 점프 전 deposit을 읽는다: 다음 타이틀 틱까지 이미 없는 상태를 보인다(Rabi 피크는 점프 전 실제 값과의 max라 그대로 맞다). 이 변경 전부터의 순서다 → 점프한 틱은 판독용으로 다시 deposit(실패하면 NaN)하거나 그 틱의 판독을 NaN으로.
 - **[solver]** `project_psi`는 `vmaInvalidateAllocation`의 결과를 보지 않는다(엔진과 vkcheck의 다른 호출도 모두 같다). staging이 호스트 비일관(non-coherent) 메모리에 놓이고 invalidate가 메모리 부족으로 실패하면 이전 deposit의 캐시 라인을 읽고도 성공을 돌려줄 수 있다 → 모든 readback에서 결과를 검사할지 결단.
-- **[scenario/physics]** 건너뛴 시행 뒤의 시행은 보류한 구간 전체를 자기 틱의 진폭으로 한 번에 추첨한다. 대체한 추첨들 사이에 무점프 감쇠(MCWF, 기본 켜짐)가 감쇠율이 섞인 중첩의 점유를 옮겼을 자리에서는 점프 확률이 O((γT)²) 높고(타이틀 구간 6.4 au(×16, 틱마다 제 프레임)의 (2s + 2pz)/√2: 보류 0.551, 정규 두 번 0.477, 정확한 MCWF 0.399; 선행 오차는 정규 주기의 두 배), 구동·정적 장·흡수체가 점유를 옮겼을 자리에서는 어느 쪽으로든 다르다. 그런 것 없는 고유상태 하나와 트랩(무점프 감쇠 없음)에서는 같다 → 정확한 무점프 생존 Σ|c_n|²e^{−Γ_n t}에서 대기 시간을 뽑으면 보류와 정규 주기의 편향이 함께 사라진다.
+- **[scenario/physics]** 건너뛴 시행 뒤의 시행은 보류한 구간 전체를 자기 틱의 진폭으로 한 번에 추첨한다. 대체한 추첨들 사이에 무점프 감쇠(MCWF, 기본 켜짐)가 감쇠율이 섞인 중첩의 점유를 옮겼을 자리에서는 점프 확률이 O((γT)²) 높고(타이틀 구간 6.4 au(×16, 틱마다 제 프레임)의 (2s + 2pz)/√2: 보류 0.551, 정규 두 번 0.477, 정확한 MCWF 0.399; 선행 오차는 정규 주기의 두 배), 구동·정적 장·흡수체가 점유를 옮겼을 자리에서는 어느 쪽으로든 다르다. 그런 것 없는 고유상태 하나와 트랩(`photon_loss_interval`은 구간 길이와 무관하게 정확하다)에서는 같다 → 정확한 무점프 생존 Σ|c_n|²e^{−Γ_n t}에서 대기 시간을 뽑으면 보류와 정규 주기의 편향이 함께 사라진다.
 - **[scenario/physics]** 새 상태가 들어서도 마지막 시행(또는 건너뛴 틱) 뒤에 쌓인 부분 구간은 버리지 않고 새 psi의 다음 시행이 덮는다(이 변경 전부터; 이 변경은 보류한 구간만 버린다). 이완 배치는 감쇠 시간을 쌓지도 시행하지도 않으므로 이완 전에 쌓인 부분 구간도 이완된 psi로 넘어간다. 거꾸로 감쇠를 끄면 대기 구간은 더 쌓이지 않고, 다시 켤 때 남은 대기 구간이 시행 없이 버려진다: 끄기 전 감쇠가 켜진 채 쌓인 부분 구간의 위험이 사라진다(이 변경 전부터; 이 변경은 버린 양을 기록할 뿐이다) → 새 상태에서 대기 구간 전체를 버릴지, 측정이면 그 측정의 deposit으로 이 구간의 시행을 먼저 치를지(그 구간의 위험은 측정 전 상태의 것), 감쇠를 끌 때 그 구간을 먼저 시행할지 결단.
 - **[app]** 건너뛴 감쇠 시행은 stderr 한 줄과 `projection_audit()` 카운터에만 남고 제목에는 표시가 없다(취소된 측정은 제목에 `cancelled (projection failed)`) → 연속 건너뜀을 제목에 보일지 결단.
 
-## 2026-12-13 전수 검수 — 사용자 결정 대기 (수정분은 git log 참조)
+## 2026-12-13 전수 검수 — 2026-12-14 사용자 결정 뒤에 남은 것 (수정분은 git log 참조)
 
-위 D~J, 벤젠 기하, `Engine` 분할, `BaseDirector` 계층 재설계, 65 535 그룹 한계(2026-10-09 A)와 겹치는 것은 그 항목에 있다.
+위 D~J, 벤젠 기하, `Engine` 분할, `BaseDirector` 계층 재설계와 겹치는 것은 그 항목에 있다.
 
-- **[scenario/physics] 트랩 감쇠의 범위**: 무점프 감쇠는 들어갔고, psi의 99% 이상이 N ≤ 3 사다리에 있을 때만
-  시행한다(그 밖은 제목에 HELD). 보류를 없애려면 점프를 격자 하강 연산자 `a_q = sqrt(w/2)(q + d_q/w)`로 바꾼다.
-- **[scenario] 트랩의 E 키**: (a) 껍질 N 사영, (b) 부호 있는 m까지 측정, (c) 현행 유지.
-- **[scenario/physics] H2⁺ 회전자의 기본 킥 +1ħ**: 격자 에그박스 장벽이 +1ħ의 회전 에너지보다 높아 축이 갇힌다.
-  기본 킥을 키우거나, 해석 힘(결단 E)과 함께 푼다.
-- **[scenario] `ManifoldDirector` 중간 클래스**(수소·트랩이 나눠 가진 매니폴드 글루)와 **`OverlayOnlyDirector`**
-  (line1d·spin·spins의 스텁 블록)를 둘지.
-- **[solver/viz] 유선의 표시 속도 상한 `kFlowVelVmax` = 3.0**: 러더퍼드 기본 패킷(k0 = 7.07)이 잘려 감속이 안 보인다.
-  전체 상한을 pi/h로 올리면 모든 장면의 마디 근처 유선이 길어지므로, 빠른 패킷 장면만 올리는 쪽을 추천.
-- **[solver/tests] vkcheck가 쓰지 않는 기능을 필수로 단언**: `storage16`, `demote`, `timeline`. 앱은 쓰지 않으니
-  협상과 단언에서 함께 빼도 되는지.
-- **[core/tests] 커밋된 테스트만 쓰는 코드의 은퇴**: `shell_soup`/`ShellBall`/`kShellStride`(테스트 3개),
-  `ladder_seed`/`pi_seed`(6개), `lowest_mirror_sector`/`KrylovPlan::purify`, `Engine::synthesize_into_psi`(vkcheck),
-  Bloch 장면의 `RingMean`/`kBl1dRingFull`(1개), ses 모듈을 하나도 쓰지 않는 `complex_test.cpp`(12개).
-- **[scenario] `bool` 사다리 API의 은퇴**: `ladder(Rung)`/`ho_ladder(Rung)`가 생겨 패널은 그쪽을 쓴다.
-  `bool` 오버로드는 커밋된 테스트 때문에 남아 있다.
+- **그대로 두기로 한 것**: `ManifoldDirector` 중간 클래스(수소·트랩이 나눠 가진 매니폴드 글루)는 두지 않는다.
+  커밋된 테스트만 쓰는 `lowest_mirror_sector`/`KrylovPlan::purify`, `Engine::synthesize_into_psi`(vkcheck),
+  `bool` 사다리 오버로드(패널은 `ladder(Rung)`/`ho_ladder(Rung)`를 쓴다)는 남긴다.
 - **[scenario, 선택] 표시**: Bloch 위상 화살표를 길이 게이지로, B가 켜졌을 때의 emit P(GPU의 ⟨p⟩, ⟨r⟩ 필요).

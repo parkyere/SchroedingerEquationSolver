@@ -15,6 +15,10 @@ public int3 unflatten_moddiv(uint idx, int nx, int ny) {
     return int3(fi % nx, (fi / nx) % ny, fi / (nx * ny));
 }
 
+// Bin f of an n-point FFT as a signed frequency. 2f<n (not f<n/2): keeps DC=0
+// at n=1; matches CPU fftfreq contract.
+public int signed_freq(int f, int n) { return (2 * f < n) ? f : f - n; }
+
 public float3 cell_pos(int3 ijk, float3 box_min, float3 cell_h) {
     return box_min + float3(ijk) * cell_h;
 }

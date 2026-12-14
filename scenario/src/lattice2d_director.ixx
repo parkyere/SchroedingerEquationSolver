@@ -94,13 +94,15 @@ inline bool rung_fits_lattice(const ses::Field3D& raised, double energy,
 
 // A plane state on a GPU propagator (ses_vk::Engine or Lattice2DEngine). psi on
 // the CPU is always the last good state: at the first call the device refuses,
-// the scene leaves it for good and the CPU propagator resumes from psi.
+// the scene leaves it for good and the CPU propagator resumes from psi -- unless
+// the device is lost: the shell halts, so the batch and the clock end there.
 template <class EngineT>
 class PlanarEngine {
 public:
     EngineT engine;
     bool active = false;
     bool dirty = true;  // psi edited on the CPU since the last upload
+    bool lost = false;  // left because the device is
 
     void adopt(bool holds_scene) {
         active = holds_scene;
@@ -110,6 +112,7 @@ public:
         }
     }
     void leave() {
+        lost = lost || engine.device_lost();
         engine.destroy();
         active = false;
         dirty = true;
@@ -135,7 +138,7 @@ public:
         return true;
     }
     // batch() advances the device state (false = refused), then psi = result.
-    // False = psi is untouched: the caller runs the batch on the CPU.
+    // False = psi is untouched: the caller runs the batch on the CPU (if !lost).
     template <class Batch>
     [[nodiscard]] bool run(ses::Field3D& psi, Batch&& batch) {
         if (!sync_up(psi)) {
@@ -179,8 +182,7 @@ class Lattice2DDirectorBase : public ScenarioDirector {
 public:
     // ---- lifecycle ----
     const ses::Grid3D& grid() const override { return disp_grid_; }
-    void init_compute(ses_vk::DeviceContext& ctx, bool device_ok,
-                      std::int64_t /*free_vram*/) final {
+    void init_compute(ses_vk::DeviceContext& ctx, bool device_ok) final {
         compute_attempted_ = true;
         do_init_compute(ctx, device_ok);
     }

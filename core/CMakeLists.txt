@@ -8,7 +8,6 @@ target_sources(sesolver_core
     PUBLIC FILE_SET CXX_MODULES FILES
         src/marching_cubes_tables.ixx
         src/colormap.ixx
-        src/vram_budget.ixx
         src/flow.ixx
         src/cross_section.ixx
         src/camera.ixx
@@ -37,6 +36,7 @@ target_sources(sesolver_core
         src/observables.ixx
         src/bloch.ixx
         src/ladder.ixx
+        src/oscillator3d.ixx
         src/lattice2d.ixx
         src/heightfield.ixx
         src/phasor.ixx

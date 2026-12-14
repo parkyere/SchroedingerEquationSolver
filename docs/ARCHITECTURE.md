@@ -96,6 +96,9 @@ Four director families implement the seam:
 | `Lattice2DDirectorBase` (+ two standalone directors) | corral, qdot, billiard, qpc, carpet (base); double slit, Landau (standalone) | Peierls lattice on one z-plane (CPU, or the 2D/3D GPU engines per scene); the base scenes draw \|ψ\|² as a CPU-built height-field mesh, the two standalone ones replicate the plane into a thin volume slab for the raymarcher |
 | `SpinDirector` / `SpinsDirector` | spin, spins | Pauli two-level CPU stage; 2¹⁶ exact state vector on the GPU spin engine vs CPU mean field |
 
+`Line1DDirector` and the two spin directors derive from `OverlayOnlyDirector`:
+curves and markers only, no cloud, volume or mesh.
+
 Contracts every family obeys:
 
 - **Pacing:** `tick()` supplies at most ONE tick's worth of steps
@@ -112,6 +115,10 @@ Contracts every family obeys:
   completes, a jump) keeps it.
 - **Scene props are renderer-only hints** (marker spheres, overlay curves,
   boot camera); physics never reads them.
+- **A lost GPU stops the scene** (driver loss or a 10 s fence timeout): the
+  shell halts the clock and says why; nothing steps on the CPU for a picture
+  that can no longer be drawn. A refused upload or allocation on a live device
+  still moves the scene to its CPU path.
 
 ## Time dependence & gauge fields
 
@@ -170,8 +177,13 @@ Strang tables:
   a fixed post-collapse imaginary-time flush (cusp-junk removal, contract
   in `tests/eigenstate_flush_test.cpp`). Between jumps, optional MCWF
   no-jump damping. One shared display-acceleration factor keeps relative
-  lifetimes physical. The emission core lives in `BaseDirector` (hydrogen and
-  the 3D trap); the spectrometer strip is hydrogen-only.
+  lifetimes physical. The emission core lives in `BaseDirector`; the
+  spectrometer strip is hydrogen-only.
+- **The 3D trap loses quanta, not orbitals:** every gap is ω, so a photon
+  (n̂, λ) applies the one collective operator ê*·a to the grid state itself
+  (`ses.oscillator3d`), and no photon applies e^{−θN}, exact as three Gaussians
+  around one FFT pair. Any state decays right, on the tracked ladder or not: a
+  coherent packet keeps swinging with amplitude e^{−Γt/2}.
 
 ## Reuse boundary (purist reinvention)
 
@@ -238,9 +250,7 @@ Explicitly *not* reused: GLM, Qt, FFTW, Eigen/BLAS/LAPACK, OpenMP.
   `-Z/r` and reproduce the textbook spectrum. Softening instead would push
   `E(1s)` from -13.6 eV up to ~-9 eV. **No soft-Coulomb in any scene**
   (a standing project rule; vkcheck fixtures and the bench still use it).
-- **VRAM policy:** every resident state is fp32. `ses.vram_budget` (the fp32 /
-  fp16 decision from the `VK_EXT_memory_budget` probe) has no production user
-  left (REVIEW_BACKLOG).
+- **VRAM policy:** every resident state is fp32.
 
 ## Validation strategy
 

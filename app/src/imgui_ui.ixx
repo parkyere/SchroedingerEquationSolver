@@ -36,8 +36,6 @@ constexpr const char* kAxisNames[3] = {"x", "y", "z"};
 constexpr const char* kBAxisNames[3] = {"Bx", "By", "Bz"};
 
 struct UiState {
-    float rotor_dj = 1.0f;  // hbar per kick button
-    bool kick_refused = false;
     ses::CrossSection section;
     ses_shell::SliderHold held;
 };
@@ -214,6 +212,18 @@ void end_panel(ShellT& shell) {
     ImGui::PushTextWrapPos(0.0f);
     ImGui::TextUnformatted(shell.status_text().c_str());
     ImGui::PopTextWrapPos();
+    ImGui::End();
+}
+
+// Replaces the scene's panel once the GPU is lost: the notice alone.
+template <typename ShellT>
+void draw_halt_panel(ShellT& shell) {
+    ImGui::SetNextWindowPos(ImVec2(8, 8), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(430, 0), ImGuiCond_FirstUseEver);
+    ImGui::Begin("Controls", nullptr, ImGuiWindowFlags_NoCollapse);
+    ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 110, 90, 255));
+    ImGui::TextWrapped("%s", shell.status_text().c_str());
+    ImGui::PopStyleColor();
     ImGui::End();
 }
 
@@ -662,6 +672,7 @@ void draw_h2plus_panel(ShellT& shell, UiState& ui, ses_shell::MoleculeApi& ml,
     if (ImGui::Button("Pause (Space)")) shell.toggle_pause();
     ImGui::SameLine();
     if (ImGui::Button("Face z (Z)")) shell.snap_camera_z();
+    ImGui::PushTextWrapPos(0.0f);
     // No bond-length slider: rigid Born-Oppenheimer, R = the baked atlas R.
     if (ml.prepared(0)) {
         ImGui::Text("R fixed at 1.875 bohr (atlas R; R_e = 1.997); "
@@ -669,7 +680,6 @@ void draw_h2plus_panel(ShellT& shell, UiState& ui, ses_shell::MoleculeApi& ml,
                     (ml.energy(0) + ml.nuclear_repulsion()) * kHaToEv);
     }
     ImGui::Separator();
-    ImGui::PushTextWrapPos(0.0f);
     ImGui::TextUnformatted("Rigid rotation (Ehrenfest nuclei, real proton mass; "
                            "the electron follows in the moving potential)");
     const int jm = ro.j_max();
@@ -700,32 +710,34 @@ void draw_h2plus_panel(ShellT& shell, UiState& ui, ses_shell::MoleculeApi& ml,
                           "turn at 256^3: many quanta per kick makes it "
                           "watchable.");
     }
-    // Keys X/Y add ONE hbar; the slider scales the buttons only.
-    const float dj_max = static_cast<float>(std::max(1, jm));
-    ui.rotor_dj = std::clamp(ui.rotor_dj, 1.0f, dj_max);
-    panel_slider("hbar per kick", ui.rotor_dj, 1.0f, dj_max, "%.0f");
-    const double dj = static_cast<double>(ui.rotor_dj);
-    const auto kick_button = [&](const char* label, int axis, double dJ) {
+    const auto kick_button = [&ro](const char* label, int axis, double dJ) {
         if (ImGui::Button(label)) {
-            ui.kick_refused = !ro.kick(axis, dJ);
+            ro.kick(axis, dJ);
         }
         ImGui::SameLine();
     };
     ImGui::BeginDisabled(jm <= 0);  // every kick is refused until the cap is known
+    if (const std::optional<double> v =
+            director_slider(ui, "hbar per kick", ro.kick_quantum(), 1.0,
+                            std::max(1, jm), "%.0f")) {
+        ro.set_kick_quantum(*v);
+    }
+    const double dj = ro.kick_quantum();
     kick_button("+Lx", 0, dj);
     kick_button("-Lx", 0, -dj);
     kick_button("+Ly", 1, dj);
     kick_button("-Ly", 1, -dj);
     ImGui::EndDisabled();
-    ImGui::TextUnformatted("(X / Y keys: +1 hbar)");
+    ImGui::TextUnformatted("(X / Y keys: +Lx / +Ly)");
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Add nuclear angular momentum about the lab x / y "
                           "axis.\nA linear molecule carries none along its own "
                           "axis (that is the electron's Lambda).");
     }
-    if (ui.kick_refused) {
-        ImGui::TextUnformatted("last button kick refused: |L| would pass J_max, "
-                               "or the ion is not in real time on the GPU");
+    if (ro.kick_refused()) {
+        ImGui::TextUnformatted("last kick refused: J_max not known yet, |L| "
+                               "would pass it, or the ion is not in real time "
+                               "on the GPU");
     }
     ImGui::TextUnformatted("residual grid egg-box (h = 0.31): <H_el> wobbles "
                            "~0.3 mHa; J conserved to 0.2% per quarter turn for "

@@ -67,7 +67,6 @@ import ses.view_state;
 import ses.vk.render_blobs;
 import app.imgui_ui;
 import ses.vk.present;
-import ses.vk.vram_probe;
 
 namespace {
 
@@ -289,13 +288,13 @@ public:
         last_tick_ = headless_ ? 0 : SDL_GetTicks();
         while (!exit_requested_) {
             pump_events();
-            // Engine-only latch in a window: the scene goes on on the CPU and the
-            // panel still draws. Nothing can be shown, or judged, here.
-            if (headless_ ? vk_ctx_.device_lost : presenter_.stalled()) {
+            // Nothing can be shown, or judged, any more. A window whose
+            // presenter still works shows the halted scene instead.
+            if (headless_ ? halted() && !loss_armed_ : presenter_.stalled()) {
                 fail_fatal("Vulkan device",
-                           "The GPU device was lost or stopped responding. "
-                           "Please restart the program.");
+                           ses_vk::loss_notice(vk_ctx_.loss_cause).c_str());
             }
+            tell_halt_once();
             apply_pending_scene();
             // The window flag, not the pixel size: SDL on Windows reports the
             // LAST size while minimized.
@@ -323,7 +322,7 @@ public:
                 // No ticks before init_compute: a fresh 3D director would
                 // take a 256^3 CPU-fallback step on this thread that its GPU
                 // path discards a moment later (ticks are dropped, not owed).
-                if (!paused_ && compute_init_done_) {
+                if (!paused_ && compute_init_done_ && !halted()) {
                     director_->tick();
                     ticked_ = true;
                 }
@@ -337,14 +336,12 @@ public:
             // for one presented frame so the seconds-long init isn't behind a
             // black window.
             if (!compute_init_done_ && (headless_ || presented_once_)) {
-                director_->init_compute(
-                    vk_ctx_, true,
-                    ses_shell::query_free_vram_bytes(vk_ctx_.phys_dev));
+                director_->init_compute(vk_ctx_, true);
                 compute_init_done_ = true;
                 refresh_status();
             }
 
-            if (compute_init_done_) {
+            if (compute_init_done_ && !halted()) {
                 // Compute half runs before any render (offscreen engine frames
                 // must not interleave a render), once per frame even while
                 // paused (Key E works paused). Physics arcs skip rendering.
@@ -353,7 +350,9 @@ public:
                 if (director_->take_title_dirty()) {
                     refresh_status();
                 }
-                if (can_present || (headless_ && needs_render_)) {
+                // Lost in run_frame: the last picture stays.
+                if (!halted() &&
+                    (can_present || (headless_ && needs_render_))) {
                     render_scene_offscreen();
                 }
             }
@@ -385,7 +384,11 @@ public:
             ImGui_ImplVulkan_NewFrame();
             ImGui_ImplSDL3_NewFrame();
             ImGui::NewFrame();
-            draw_scene_panel(scene_index_, *this);
+            if (halted()) {
+                app::draw_halt_panel(*this);
+            } else {
+                draw_scene_panel(scene_index_, *this);
+            }
             // Refresh when a panel/key control dirtied the director or interacted
             // while paused, without re-evaluating title_text() on every idle frame.
             if (director_->take_title_dirty() || ImGui::IsAnyItemActive() ||
@@ -561,6 +564,15 @@ public:
     // fails there.
     void arm_project_fault(bool on) { vk_ctx_.fault.project = on; }
     bool project_fault_armed() const { return vk_ctx_.fault.project; }
+    // --selftest-gpu-loss: the next one-shot submit fails like a fence
+    // timeout, and the headless run lives on to judge the halt.
+    void arm_gpu_loss() {
+        loss_armed_ = true;
+        vk_ctx_.fault.submit_result = VK_TIMEOUT;
+        vk_ctx_.fault.submit_fail_after = 0;
+    }
+    bool halted() const { return vk_ctx_.device_lost; }
+    bool picture_shown() const { return last_render_ok_; }
 
 private:
     [[noreturn]] void fail_fatal(const char* stage, const char* detail) {
@@ -573,13 +585,27 @@ private:
         std::exit(EXIT_FAILURE);
     }
 
+    // GPU lost: the clock and the last picture stand still from here, and the
+    // panel and the window title say why.
+    void tell_halt_once() {
+        if (!halted() || halt_told_) {
+            return;
+        }
+        halt_told_ = true;
+        refresh_status();
+        std::fprintf(stderr, "%s\n", status_text_.c_str());
+        if (window_ != nullptr) {
+            SDL_SetWindowTitle(window_, status_text_.c_str());
+        }
+    }
+
     // Deferred scene switch: director owns live GPU work, so wait for compute
     // init, idle the device before teardown, then re-run the SAME deferred
     // compute-init path. presented_once_ is already set, so that runs in this
     // same iteration: the blocking init (plan compile, radial solve) freezes
     // the old scene's last frame; only the chunked atlas build stays live.
     void apply_pending_scene() {
-        if (pending_scene_ < 0 || !compute_init_done_) {
+        if (pending_scene_ < 0 || !compute_init_done_ || halted()) {
             return;
         }
         const int idx = pending_scene_;
@@ -587,15 +613,11 @@ private:
         if (idx == scene_index_) {
             return;
         }
-        if (vk_ctx_.device_lost) {  // no renderer can be built any more
-            std::fprintf(stderr, "scene: GPU lost -- staying in %s\n",
-                         scene_table_name(scene_index_));
-            return;
-        }
         std::fprintf(stderr, "scene: switching to %s\n", scene_table_name(idx));
-        if (vkDeviceWaitIdle(vk_ctx_.device) != VK_SUCCESS) {
-            fail_fatal("Vulkan device",
-                       "wait-idle failed before scene switch");
+        if (const VkResult idle = vkDeviceWaitIdle(vk_ctx_.device);
+            idle != VK_SUCCESS) {
+            vk_ctx_.lose(idle);  // the old scene stays, halted
+            return;
         }
         director_->release_gpu();
         director_ = make_scene_director(idx);
@@ -609,7 +631,9 @@ private:
             if (!vk_renderer_.initialize(vk_ctx_, director_->grid(),
                                          ses_vk::render_blobs())) {
                 fail_fatal("render resources",
-                           "renderer re-init after scene switch failed");
+                           halted()
+                               ? ses_vk::loss_notice(vk_ctx_.loss_cause).c_str()
+                               : "renderer re-init after scene switch failed");
             }
         }
         ui_ = app::UiState{};  // sliders must not carry stale field values
@@ -677,6 +701,10 @@ private:
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             ImGui_ImplSDL3_ProcessEvent(&e);
+            if (halted() && e.type != SDL_EVENT_QUIT &&
+                e.type != SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+                continue;  // no scene left to steer
+            }
             switch (e.type) {
                 case SDL_EVENT_QUIT:
                     request_exit(exit_code_);
@@ -827,7 +855,10 @@ private:
         }
     }
 
-    void refresh_status() { status_text_ = director_->title_text(); }
+    void refresh_status() {
+        status_text_ = halted() ? ses_vk::loss_notice(vk_ctx_.loss_cause)
+                                : director_->title_text();
+    }
 
     void set_distance(double bohr) {
         constexpr double kMin = 4.0;
@@ -901,8 +932,7 @@ private:
         if (in.cloud) {
             if (director_->take_volume_dirty()) {
                 // Until compute init has been ATTEMPTED, don't allocate the
-                // 268 MB fallback texture -- it would be orphaned and deflate
-                // the VRAM-budget probe.
+                // 268 MB fallback texture: it would be orphaned.
                 if (director_->compute_attempted() && !director_->gpu_ok()) {
                     in.volume_staging = &director_->psi_staging();
                 }
@@ -995,6 +1025,8 @@ private:
     bool shutdown_done_ = false;
     bool last_render_ok_ = false;
     bool exit_requested_ = false;
+    bool loss_armed_ = false;
+    bool halt_told_ = false;
     bool ticked_ = false;  // the sim advanced in this loop iteration
     int exit_code_ = 0;
     std::uint64_t last_tick_ = 0;

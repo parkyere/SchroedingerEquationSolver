@@ -2,6 +2,7 @@
 // pair, half_n = 2^(N-1) via insert-zero-bit index (no idle threads).
 // data: fp32 Complex (float2). CONTRACT: vkcheck check_spin_step.
 import complex;
+import dispatch;
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<Complex, Std430DataLayout> data;
 
@@ -18,7 +19,7 @@ struct Params {
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
-    uint t = tid.x;
+    uint t = cell_index(tid);
     if (t >= params.half_n) {
         return;
     }

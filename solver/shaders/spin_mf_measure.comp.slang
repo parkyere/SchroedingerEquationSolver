@@ -4,6 +4,7 @@
 // of ses::spin_measure. CONTRACT: vkcheck check_spin_mf_measure.
 import complex;
 import spin;
+import dispatch;
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<float4, Std430DataLayout> spinors;
 [[vk::binding(1, 0)]] RWStructuredBuffer<float, Std430DataLayout> bloch;
@@ -18,7 +19,7 @@ struct Axis {
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
-    uint i = tid.x;
+    uint i = cell_index(tid);
     if (i >= axis.n_sites) {
         return;
     }

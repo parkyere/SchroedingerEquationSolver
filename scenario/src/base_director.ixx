@@ -7,7 +7,6 @@ module;
 #include <utility>
 #include <algorithm>
 #include <cmath>
-#include <cstdint>
 #include <cstdio>
 #include <limits>
 #include <optional>
@@ -29,6 +28,7 @@ export import ses.potential;
 export import ses.colormap;
 export import ses.scenario.atom_model;
 import ses.measurement;
+import ses.oscillator3d;
 import ses.parallel;
 import ses.photon_display;
 
@@ -139,6 +139,55 @@ private:
     int buf_;  // -1 = no memory: every synth_over into it fails
 };
 
+// The engine's psi under ses::photon_loss_interval.
+class LossyPsi {
+public:
+    LossyPsi(ses_vk::Engine& engine, double omega)
+        : engine_(&engine), omega_(omega) {}
+
+    std::optional<double> quanta() { return engine_->mean_quanta(omega_); }
+    bool hold() {
+        held_.emplace(*engine_);
+        if (!capture(*held_)) {
+            held_.reset();
+        }
+        return held_.has_value();
+    }
+    bool damp(double theta) { return engine_->damp_quanta(omega_, theta); }
+    bool keep() {
+        if (!kept_) {
+            kept_.emplace(*engine_);
+        }
+        return capture(*kept_);
+    }
+    std::optional<double> lower(const ses::DipoleMatrixElement& c) {
+        if (!engine_->lower_quantum_from(kept_->get(), omega_, c)) {
+            return std::nullopt;
+        }
+        const ses_vk::Engine::NormPeak np = engine_->norm_and_peak();
+        return np.ok ? std::optional<double>{np.sum} : std::nullopt;
+    }
+
+    // After a refusal: psi as hold() found it, normalized; nothing changed
+    // before one.
+    void put_back() {
+        if (held_) {
+            (void)engine_->copy_into_psi(held_->get());
+        }
+    }
+
+private:
+    // into <- psi, normalized.
+    bool capture(const ScratchState& into) {
+        return into.get() >= 0 && engine_->capture_psi_to_state(into.get()) >= 0;
+    }
+
+    ses_vk::Engine* engine_;
+    double omega_;
+    std::optional<ScratchState> held_;
+    std::optional<ScratchState> kept_;
+};
+
 class BaseDirector : public ScenarioDirector {
 public:
     // Stages nothing: only the CPU path reads the staged volume or mesh
@@ -150,8 +199,7 @@ public:
 
     // Engine / mean-force setup failure demotes to CPU; absorber failure only
     // drops the mask.
-    void init_compute(ses_vk::DeviceContext& ctx, bool device_ok,
-                      std::int64_t /*free_vram_bytes*/) override {
+    void init_compute(ses_vk::DeviceContext& ctx, bool device_ok) override {
         compute_attempted_ = true;
         gpu_ok_ = device_ok &&
                   engine_.initialize(ctx, sim_.grid(),
@@ -179,6 +227,7 @@ public:
                              scene_name());
             }
         }
+        engine_.set_flow_speed_limit(flow_speed_limit());
         on_gpu_ready();
         adopt_gpu_path();
     }
@@ -192,13 +241,6 @@ public:
 
     void run_frame() override {
         photon_streaks_.advance_and_build(display_ticks_);
-        // The CPU takes over from its last copy of psi: a lost device's
-        // cannot be read back.
-        if (gpu_ok_ && engine_.device_lost()) {
-            std::fprintf(stderr, "%s: GPU device lost -- falling back to CPU\n",
-                         scene_name());
-            leave_gpu_path();
-        }
         if (!use_gpu_path()) {
             return;
         }
@@ -407,7 +449,7 @@ public:
             s += "NO ABSORBER (periodic box)   ";
         }
         if (stepping_ == BaseStepping::RealTime && use_gpu_path()) {
-            s += strf("emit P = {:.2e} au   ", radiated_power_);
+            s += emitted_power_label() + "   ";
         }
         s += strf("norm = {:.6f}   [{}, {}, {} {}^3]  1=real {}R=reset tab=view "
                   "[ ]=density M=pos",
@@ -449,6 +491,14 @@ protected:
     virtual bool relax_allowed() const { return true; }
     // |q| in the dipole acceleration q a (m = 1) of the emitted power.
     virtual double projectile_charge() const { return 1.0; }
+    // The nuclei that make up V; none: V is something else.
+    virtual std::vector<ses::Nucleus> nuclei() const { return {}; }
+    // <grad V> = -r_ddot (au) of the shown psi; nullopt: not read.
+    virtual std::optional<ses::Vec3d> mean_force() {
+        return engine_.mean_force(nuclei());
+    }
+    // Top speed (au) of the flow streaks.
+    virtual double flow_speed_limit() const { return ses_vk::kFlowSpeedLimit; }
 
     static bool take(bool& flag) { return std::exchange(flag, false); }
 
@@ -548,10 +598,11 @@ protected:
         }
     }
 
-    // Leave the GPU path for good (lost device, failed upload); the CPU psi is
-    // the truth from here. Live device: GPU-only VRAM goes back BEFORE the
-    // restage allocates. Lost device: release nothing (each would wait on it).
-    // The engine core stays: the renderer still has its volume views bound.
+    // Leave the GPU path for good (a refused upload or allocation); the CPU psi
+    // is the truth from here. GPU-only VRAM goes back BEFORE the restage
+    // allocates, except on a device lost in this very frame (each release would
+    // wait on it; the shell stops the scene next). The engine core stays: the
+    // renderer still has its volume views bound.
     void leave_gpu_path() {
         if (!gpu_ok_) {
             return;  // already on the CPU (and the engine may never have been up)
@@ -614,9 +665,14 @@ protected:
     }
 
     void read_radiated_power() {
-        const double q = projectile_charge();
-        const ses::Vec3d a = engine_.mean_force();
-        radiated_power_ = ses::larmor_power({q * a.x, q * a.y, q * a.z});
+        const std::optional<ses::Vec3d> a = mean_force();
+        radiated_power_ = a ? ses::larmor_power(projectile_charge() * *a)
+                            : std::numeric_limits<double>::quiet_NaN();
+    }
+    std::string emitted_power_label() const {
+        return std::isnan(radiated_power_)
+                   ? std::string("emit P n/a")
+                   : strf("emit P = {:.2e} au", radiated_power_);
     }
 
     virtual void run_real_time_batch() {
@@ -742,21 +798,36 @@ protected:
         return true;
     }
 
-    // Born-sample an energy eigenstate from the projected populations and
-    // collapse onto it; -1 = outside the tracked manifold (projected OUT),
-    // nullopt = the projection, the collapse or that removal failed: no draw,
-    // psi untouched. An outcome is a new state, evolved in real time; the caller
-    // labels it (and flushes n >= 0), or calls cancel_measurement() on nullopt.
+    // The first state with the energy of s: what names its shell.
+    static int shell_of(const AtomModel& atom, int s) {
+        int first = 0;
+        while (std::abs(atom.state_energy(first) - atom.state_energy(s)) >
+               ses::kFreqGroupTol) {
+            ++first;
+        }
+        return first;
+    }
+
+    // Born-sample an energy and keep psi's part in that shell, its
+    // superposition with it; returns shell_of() the outcome, -1 = outside the
+    // tracked manifold (projected OUT), nullopt = the projection, the collapse
+    // or that removal failed: no draw, psi untouched. An outcome is a new
+    // state, evolved in real time; the caller labels it (and flushes n >= 0),
+    // or calls cancel_measurement() on nullopt.
     std::optional<int> measure_energy_collapse(AtomModel& atom) {
         if (!engine_.project_psi()) {
             return std::nullopt;
         }
-        std::vector<double> pop(static_cast<std::size_t>(atom.n_states()));
+        std::vector<std::complex<double>> amp(
+            static_cast<std::size_t>(atom.n_states()));
+        std::vector<double> pop(amp.size());  // per shell_of()
         double pop_sum = 0.0;
         for (int s = 0; s < atom.n_states(); ++s) {
-            const double p = atom.project_population(engine_, s);
-            pop[static_cast<std::size_t>(s)] = p;
-            pop_sum += p;
+            const std::complex<double> c =
+                atom.project_state_amplitude(engine_, s);
+            amp[static_cast<std::size_t>(s)] = c;
+            pop[static_cast<std::size_t>(shell_of(atom, s))] += std::norm(c);
+            pop_sum += std::norm(c);
         }
         // A fully bound state has no continuum outcome.
         if (pop_sum > 0.0 && 1.0 - pop_sum <= kPopNoiseFloor) {
@@ -768,7 +839,16 @@ protected:
         const std::mt19937 undrawn = rng_;
         std::uniform_real_distribution<double> uniform(0.0, 1.0);
         const int n = ses::sample_energy_eigenstate(pop, uniform(rng_));
-        if (!(n >= 0 ? put_eigenstate(atom, n) : project_manifold_out(atom))) {
+        std::vector<int> states;
+        std::vector<std::complex<double>> cs;
+        for (int s = 0; s < atom.n_states(); ++s) {
+            if (shell_of(atom, s) == n) {
+                states.push_back(s);
+                cs.push_back(amp[static_cast<std::size_t>(s)]);
+            }
+        }
+        if (!(n >= 0 ? superpose_into_psi(atom, states, cs)
+                     : project_manifold_out(atom))) {
             rng_ = undrawn;
             return std::nullopt;
         }
@@ -808,7 +888,6 @@ protected:
         decay_accum_dt_ -= decay_held_dt_;
         decay_dropped_dt_ += decay_held_dt_;
         decay_held_dt_ = 0.0;
-        held_tracked_.reset();
         on_new_state();
     }
 
@@ -837,13 +916,10 @@ protected:
         decay_held_dt_ = 0.0;
     }
 
-    // ---- collective decay (hydrogen + trap share ONE trial pipeline) ----
+    // ---- collective decay (hydrogen; the trap: run_photon_loss_trial) ----
 
     // Scene hooks around run_collective_decay_trial / flush_collapse_error.
     virtual void on_decay_jump(const ses::IntervalJump&) {}  // label/tally/log
-    // Least tracked population a trial may rebuild psi from; below it the
-    // trial is held. 0: the untracked rest does not radiate (continuum).
-    virtual double decay_min_tracked() const { return 0.0; }
     virtual bool collapse_flush_allowed() const { return true; }
     virtual int ground_flush_index() const { return 0; }
     virtual void after_collapse_flush(int /*target*/, double /*energy*/) {}
@@ -893,11 +969,11 @@ protected:
     };
 
     // One frequency-resolved collective trial on the accumulated interval:
-    // project tracked amplitudes (held below decay_min_tracked(): no draw, psi
-    // untouched) -> ses::group_by_gap -> ses::collective_decay_interval ->
-    // rebuild psi (refused: draws taken back, the trial skipped) -> flush (one
-    // shell only) -> flash -> one streak + on_decay_jump per
-    // arrival. After a failed project_psi(): skip_decay_trial instead.
+    // project tracked amplitudes -> ses::group_by_gap ->
+    // ses::collective_decay_interval -> rebuild psi (refused: draws taken back,
+    // the trial skipped) -> flush (one shell only) -> flash -> one streak +
+    // on_decay_jump per arrival. After a failed project_psi(): skip_decay_trial
+    // instead. The untracked rest does not radiate.
     // first_state: projection loop start (hydrogen skips the stable ground).
     // pop_out (n_states doubles, optional): |amp|^2 tap for the MCWF no-jump
     // branch. RNG CONTRACT: every draw goes through ONE uniform dist fed to
@@ -908,7 +984,6 @@ protected:
         assert(engine_.projection_valid());  // and of the CURRENT psi
         const int n = atom.n_states();
         std::vector<std::complex<double>> amps(static_cast<std::size_t>(n));
-        double tracked = 0.0;
         for (int s = first_state; s < n; ++s) {
             amps[static_cast<std::size_t>(s)] =
                 atom.project_state_amplitude(engine_, s);
@@ -916,14 +991,7 @@ protected:
                 pop_out[static_cast<std::size_t>(s)] =
                     std::norm(amps[static_cast<std::size_t>(s)]);
             }
-            tracked += std::norm(amps[static_cast<std::size_t>(s)]);
         }
-        if (tracked < decay_min_tracked()) {
-            decay_held_dt_ = decay_accum_dt_;
-            held_tracked_ = tracked;
-            return {};
-        }
-        held_tracked_.reset();
         const std::vector<ses::FreqGroup> groups =
             ses::group_by_gap(atom.grouped_channels(), ses::kFreqGroupTol);
         std::uniform_real_distribution<double> uniform(0.0, 1.0);
@@ -969,45 +1037,46 @@ protected:
         return {.jumped = true, .trial_dt = trial_dt};
     }
 
-    // The no-photon branch of a trial: psi += (e^{-gamma_n dt/2} - 1) c_n |n>
-    // over the tracked states, renormalized (ses::nojump_damped_amplitudes on
-    // the grid state).
-    void apply_no_jump_damping(AtomModel& atom, double dt) {
-        assert(engine_.projection_valid());  // and of the CURRENT psi
-        std::vector<double> gamma(static_cast<std::size_t>(atom.n_states()));
-        for (const ShellChannel& ch : atom.channels()) {
-            gamma[static_cast<std::size_t>(ch.from)] += ch.gamma_display;
+    // ---- photon loss of the isotropic trap ----
+
+    // One trial on the accumulated interval: ses::photon_loss_interval on psi
+    // itself, at the rate gamma per quantum of w = omega. Photons: a new state,
+    // flash and one streak each; no flush (nor its tables), the operators act on
+    // the grid state. False = a step was refused: psi and the draws put back, the
+    // trial skipped.
+    bool run_photon_loss_trial(double omega, double gamma) {
+        engine_.release_relax_tables();
+        LossyPsi psi(engine_, omega);
+        std::uniform_real_distribution<double> uniform(0.0, 1.0);
+        const std::mt19937 undrawn = rng_;
+        const double trial_dt = decay_accum_dt_;
+        const std::optional<std::vector<ses::PhotonRecord>> photons =
+            ses::photon_loss_interval(psi, gamma, trial_dt,
+                                      [&] { return uniform(rng_); });
+        // Without photons a refused norm is the next title tick's to pin.
+        if (!photons || (!renormalize_psi() && !photons->empty())) {
+            psi.put_back();
+            rng_ = undrawn;
+            skip_decay_trial();
+            return false;
         }
-        std::vector<ses_vk::Engine::McwfTerm> terms;
-        for (int s = 0; s < atom.n_states(); ++s) {
-            const std::complex<double> c =
-                atom.project_state_amplitude(engine_, s);
-            const double loss =
-                std::expm1(-0.5 * gamma[static_cast<std::size_t>(s)] * dt);
-            ses_vk::Engine::McwfTerm t{};
-            if (loss < 0.0 && std::norm(c) >= kPopNoiseFloor &&
-                atom.mcwf_term(s, loss * c, &t)) {
-                terms.push_back(t);
-            }
+        cpu_is_truth_ = false;
+        decay_accum_dt_ = 0.0;
+        decay_held_dt_ = 0.0;
+        decay_tried_dt_ += trial_dt;
+        if (photons->empty()) {
+            return true;
         }
-        if (terms.empty()) {
-            return;
+        new_state();
+        write_display_texture();
+        flash_ticks_ = kBaseFlashTicks;
+        for (const ses::PhotonRecord& photon : *photons) {
+            ++photon_count_;
+            photon_streaks_.spawn(photon, omega);
         }
-        constexpr std::size_t kSlots = ses_vk::kMcwfSlots;
-        const ses::RadialGrid& rg = atom.radial_grid();
-        for (std::size_t at = 0; at < terms.size(); at += kSlots) {
-            const std::vector<ses_vk::Engine::McwfTerm> batch(
-                terms.begin() + static_cast<std::ptrdiff_t>(at),
-                terms.begin() + static_cast<std::ptrdiff_t>(
-                                    std::min(at + kSlots, terms.size())));
-            if (!engine_.mcwf_axpy(batch, rg.h(), rg.rmax, rg.n)) {
-                std::fprintf(stderr, "%s: no-jump damping refused for %zu "
-                                     "states over %.3f au\n",
-                             scene_name(), batch.size(), dt);
-            }
-        }
-        // Refused: the next title tick pins the norm.
-        (void)renormalize_psi();
+        std::fprintf(stderr, "%s: photon #%lld\n", scene_name(), photon_count_);
+        title_dirty_ = true;
+        return true;
     }
 
     // THE synth-accumulate idiom (seeds, partial-measure rebuild, jumps):
@@ -1312,7 +1381,7 @@ protected:
     double gpu_time_ = 0.0;
     double norm_display_ = 1.0;
     double relax_energy_display_ = 0.0;
-    double radiated_power_ = 0.0;  // au
+    double radiated_power_ = 0.0;  // au; NaN: not read
     double relax_prev_energy_ = 0.0;
     int relax_plateau_ = 0;
     int relax_steps_since_poll_ = 0;
@@ -1339,8 +1408,7 @@ protected:
     // Shared decay/flash/measure scene state (hydrogen + trap).
     bool decay_on_ = false;
     double decay_accum_dt_ = 0.0;  // pending: not yet tried or dropped
-    double decay_held_dt_ = 0.0;   // part of pending a skipped/held trial left
-    std::optional<double> held_tracked_;  // tracked population a held trial saw
+    double decay_held_dt_ = 0.0;   // part of pending a skipped trial left
     double decay_tried_dt_ = 0.0;  // sim time consumed by decay trials
     double decay_dropped_dt_ = 0.0;  // accrued, no trial will consume it
     long long measures_cancelled_ = 0;

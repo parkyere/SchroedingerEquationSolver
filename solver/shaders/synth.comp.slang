@@ -4,6 +4,7 @@ import complex;
 import ylm;
 import grid;
 import radial_sample;
+import dispatch;
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<Complex, Std430DataLayout> psi;
 [[vk::binding(5, 0)]] StructuredBuffer<float, Std430DataLayout> u;
@@ -25,7 +26,7 @@ struct Params {
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
-    uint idx = tid.x;
+    uint idx = cell_index(tid);
     if (idx >= params.n) {
         return;
     }

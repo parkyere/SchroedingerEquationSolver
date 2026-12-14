@@ -1,4 +1,4 @@
-// Complex == bare float2 (re, im) under Std430; buffers bind as Complex or float2 interchangeably (see pack_half / physics kernels).
+// Complex == bare float2 (re, im) under Std430; buffers bind as Complex or float2 interchangeably.
 module complex;
 
 public static const float kPi = 3.14159265358979323846;

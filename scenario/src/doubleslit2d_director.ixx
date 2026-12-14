@@ -165,8 +165,7 @@ public:
     const ses::Grid3D& grid() const override { return disp_grid_; }
     // Edge CAP on the GPU too, no renorm: the screen column is tapped per step,
     // the plane comes down once per batch.
-    void init_compute(ses_vk::DeviceContext& ctx, bool device_ok,
-                      std::int64_t /*free_vram*/) override {
+    void init_compute(ses_vk::DeviceContext& ctx, bool device_ok) override {
         compute_attempted_ = true;
         gpu_.adopt(device_ok && gpu_.engine.initialize(ctx) && push_scene());
         if (gpu_.active) {
@@ -184,7 +183,6 @@ public:
             const int n = pending_steps_;
             pending_steps_ = 0;
             step_batch(n);
-            sim_time_ += n * kDs2dDt;
             dirt_.mark_display();
             dirt_.staging_dirty = true;
         }
@@ -371,6 +369,9 @@ private:
                 gpu_.leave();
             }
         }
+        if (gpu_.lost) {
+            return;
+        }
         if (!stepped_gpu) {
             for (int s = 0; s < n; ++s) {
                 prop_->step(psi_);
@@ -389,6 +390,7 @@ private:
                 }
             }
         }
+        sim_time_ += n * kDs2dDt;
         // From the batch ends, not per step: the GPU path has only those.
         const double loss = cap_loss_right(psi_, mask_, kDs2dWallHi);
         absorbed_right_ += batch_sum(cap_loss_, loss, n);

@@ -1,5 +1,6 @@
 // marching-cubes density input
 import complex;
+import dispatch;
 
 [[vk::binding(0, 0)]] StructuredBuffer<Complex, Std430DataLayout> psi;
 [[vk::binding(1, 0)]] RWStructuredBuffer<float, Std430DataLayout> den;
@@ -12,7 +13,7 @@ struct Params {
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
-    uint idx = tid.x;
+    uint idx = cell_index(tid);
     if (idx >= params.n) {
         return;
     }

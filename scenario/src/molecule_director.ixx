@@ -293,6 +293,15 @@ protected:
     virtual std::vector<double> charges() const {
         return std::vector<double>(centers().size(), 1.0);
     }
+    std::vector<ses::Nucleus> nuclei() const override {
+        const std::vector<ses::Vec3d> c = centers();
+        const std::vector<double> q = charges();
+        std::vector<ses::Nucleus> out;
+        for (std::size_t i = 0; i < c.size(); ++i) {
+            out.push_back({c[i], q[i]});
+        }
+        return out;
+    }
     // Deflation-chain seed for state k.
     virtual ses::Field3D state_seed(int /*k*/) const { return ground_seed(); }
     virtual ses::KrylovPlan krylov_plan() const {
@@ -469,7 +478,7 @@ protected:
                     break;
             }
             if (engine_.device_lost()) {
-                return;  // run_frame leaves the GPU path next frame
+                return;  // the shell stops the scene
             }
         }
         norm_display_ = 1.0;
@@ -764,6 +773,8 @@ constexpr double kH2pMu = 0.5 * kH2pProtonMassAu;   // two protons
 // E_1s(n) of the lattice varies by this with the bond direction (max - min
 // about x; 64^3, h = 0.3125, R = 1.875): a rotor with J^2/2I below it librates.
 constexpr double kH2pEggBoxHa = 2.5e-4;
+// hbar per kick at boot: J^2/2I = 15 mHa, a turn in ~2000 au.
+constexpr double kH2pKickHbar = 10.0;
 constexpr double kH2pScheduleMinTurn = 1e-9;  // rad: below, V is static
 constexpr double kH2pScanRMin = 1.0;         // E(R) scan for the cap
 constexpr double kH2pScanRStep = 0.15;
@@ -809,29 +820,20 @@ public:
 
     // ---- RotorApi: the ion rotates in place (CONTRACT: --selftest-rotor) ----
     bool kick(int axis, double dJ) override {
-        if (!use_gpu_path() || stepping_ != BaseStepping::RealTime) {
-            return false;
-        }
-        // Cap still computing: refuse, never join() on the UI thread.
+        kick_refused_ = !try_kick(axis, dJ);
+        return !kick_refused_;
+    }
+    bool kick_refused() const override { return kick_refused_; }
+    double kick_quantum() const override {
         const int jm = jmax_.load();
-        if (jm <= 0) {
-            return false;
+        return jm > 0 ? std::min(kick_quantum_, static_cast<double>(jm))
+                      : kick_quantum_;
+    }
+    void set_kick_quantum(double dJ) override {
+        if (std::isfinite(dJ)) {
+            kick_quantum_ = std::max(dJ, 1.0);
+            title_dirty_ = true;
         }
-        settle_rotor();
-        if (!use_gpu_path()) {
-            return false;
-        }
-        ses::Vec3d a{};
-        switch (axis) {
-            case 0: a.x = 1.0; break;
-            case 1: a.y = 1.0; break;
-            case 2: a.z = 1.0; break;
-            default: return false;
-        }
-        const bool ok =
-            ses::rotor_kick(rotor_, a, dJ, static_cast<double>(jm));
-        title_dirty_ = true;
-        return ok;
     }
     ses::Vec3d axis() const override { return rotor_.n; }
     double j() const override { return ses::length(rotor_.L); }
@@ -854,8 +856,8 @@ public:
 
     bool handle_key(char key) override {
         switch (key) {
-            case 'X': kick(0, 1.0); return true;
-            case 'Y': kick(1, 1.0); return true;
+            case 'X': kick(0, kick_quantum()); return true;
+            case 'Y': kick(1, kick_quantum()); return true;
             default: return MoleculeDirectorBase::handle_key(key);
         }
     }
@@ -1150,8 +1152,9 @@ protected:
                       ? strf("{:.3f} (dE = {:.3f} Ha)", omega() / gap, gap)
                       : std::string{"n/a"});
         s += strf("  [rigid R; J conserved to 0.2%/quarter turn for J >= 20, "
-                  "J < {:.1f} only librates (grid egg-box)]  X/Y = +1 hbar",
-                  std::sqrt(2.0 * rotor_.inertia * kH2pEggBoxHa));
+                  "J < {:.1f} only librates (grid egg-box)]  X/Y = +{:.0f} hbar",
+                  std::sqrt(2.0 * rotor_.inertia * kH2pEggBoxHa),
+                  kick_quantum());
         return s;
     }
 
@@ -1175,6 +1178,32 @@ private:
         const std::vector<ses::Vec3d> c = centers();
         balls_ = {ball(c[0], 0.4, 0.95f, 0.95f, 0.95f),
                   ball(c[1], 0.4, 0.95f, 0.95f, 0.95f)};
+    }
+
+    bool try_kick(int axis, double dJ) {
+        if (!use_gpu_path() || stepping_ != BaseStepping::RealTime) {
+            return false;
+        }
+        // Cap still computing: refuse, never join() on the UI thread.
+        const int jm = jmax_.load();
+        if (jm <= 0) {
+            return false;
+        }
+        settle_rotor();
+        if (!use_gpu_path()) {
+            return false;
+        }
+        ses::Vec3d a{};
+        switch (axis) {
+            case 0: a.x = 1.0; break;
+            case 1: a.y = 1.0; break;
+            case 2: a.z = 1.0; break;
+            default: return false;
+        }
+        const bool ok =
+            ses::rotor_kick(rotor_, a, dJ, static_cast<double>(jm));
+        title_dirty_ = true;
+        return ok;
     }
 
     // An exposed orbital: analytic MO + real-partner index (m>0 has cos-phi and
@@ -1382,6 +1411,7 @@ private:
         rotor_.n = ses::Vec3d{0.0, 0.0, 1.0};
         rotor_.L = ses::Vec3d{};
         rotor_.inertia = kH2pMu * kH2pR * kH2pR;
+        kick_refused_ = false;
         e1_ = ses::Vec3d{1.0, 0.0, 0.0};
     }
 
@@ -1394,6 +1424,8 @@ private:
     // prepares 1sigma_g in on_gpu_ready, the CPU path shows make()'s seed.
     int cur_ = -1;
     ses::RigidRotor rotor_;
+    double kick_quantum_ = kH2pKickHbar;
+    bool kick_refused_ = false;
     ses::Vec3d e1_{1.0, 0.0, 0.0};  // azimuth reference, parallel-transported
     std::vector<int> flush_deflate_;  // lower members' GPU handles, in flight
     std::vector<double> flush_v_;     // V along the live axis, tables only

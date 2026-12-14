@@ -63,6 +63,7 @@ inline constexpr ArcSpec kArcSpecs[] = {
     {"selftest-dw1d", "doublewell1d", false},
     {"selftest-efield", nullptr, false},
     {"selftest-energy", nullptr, false},
+    {"selftest-gpu-loss", "tunnel", true},
     {"selftest-h2p", "h2plus", false},
     {"selftest-h2p-orbitals", "h2plus", false},
     {"selftest-rotor", "h2plus", false},
@@ -1043,9 +1044,9 @@ void probe_fault_h2p_leg(ShellT* shell, const char* name) {
 
 // ---- --selftest-project-fault ----------------------------------------------
 
-// The project seam fails the one-shot begin of the first project_psi to reach
-// it, whatever one-shots run before; nothing latches, so the scene keeps the
-// GPU path.
+// The project seam fails the one-shot begin of the first project_psi (the
+// trap's trials: mean_quanta) to reach it, whatever one-shots run before;
+// nothing latches, so the scene keeps the GPU path.
 
 constexpr double kProjectFaultClockTol = 1e-6;  // au
 // Fields set for one act, a relax exit or a real-time switch, and undone in
@@ -2667,8 +2668,7 @@ void register_verification_arcs(ShellT* the_shell) {
             });
         }},
 
-        // >= 1 photon expected (tau_display ~ 8 au vs the window). Contract:
-        // tests/trap_ladder_test.cpp.
+        // >= 1 photon expected (tau_display = 14 au vs the window).
         {"--selftest-trapdecay", +[](ShellT* shell, const char* name) {
             shell->sched().after(320, [shell, name] {
                 shell->press('5');  // 1p_z: one rung above ground
@@ -2681,9 +2681,9 @@ void register_verification_arcs(ShellT* the_shell) {
                     const auto finish = [shell, name, baseline, streak] {
                         const long long fresh =
                             shell->director().photon_count() - baseline;
-                        // 1p_z has one way down.
+                        // 1p_z has one quantum to give.
                         const bool ground =
-                            title_has(shell, "hw -> 0s");
+                            title_has(shell, "<N> = 0.00");
                         const bool pass = fresh >= 1 && *streak && ground;
                         std::fprintf(stderr,
                                      "%s: photons = %lld, streak %d, landed on "
@@ -4288,6 +4288,38 @@ void register_verification_arcs(ShellT* the_shell) {
                 h->debug_prepare_superposition(kS2, kP2Z);
                 shell->sched().after(800, [shell, name] {
                     project_fault_probe_leg(shell, name);
+                });
+            });
+        }},
+
+        // A lost GPU stops the scene: the clock and the last picture stand
+        // still (no CPU steps), a scene switch is refused, and the status line
+        // says why and asks for a restart.
+        {"--selftest-gpu-loss", +[](ShellT* shell, const char* name) {
+            selftest_scene_wait_running(shell, "tunnel", 0, [shell, name](
+                                                                bool runs) {
+                const int scene = shell->scene_index();
+                shell->arm_gpu_loss();
+                shell->measure_now();  // its read-back is the next submit
+                const double t0 = shell->director().sim_time();
+                shell->request_scene("spin");
+                shell->sched().after(1000, [shell, name, runs, scene, t0] {
+                    const double ran = shell->director().sim_time() - t0;
+                    const bool lost = shell->halted();
+                    const bool stayed = shell->scene_index() == scene;
+                    const bool picture = shell->picture_shown();
+                    const std::string& said = shell->status_text();
+                    const bool told =
+                        said.find("10 s") != std::string::npos &&
+                        said.find("restart") != std::string::npos;
+                    const bool pass = runs && lost && ran == 0.0 && stayed &&
+                                      picture && told;
+                    std::fprintf(stderr,
+                                 "%s: lost %d, the clock ran %.3f au, scene "
+                                 "kept %d, picture kept %d, told '%s'  [%s]\n",
+                                 name, lost, ran, stayed, picture,
+                                 said.c_str(), pass ? "PASS" : "FAIL");
+                    shell->request_exit(pass ? 0 : 1);
                 });
             });
         }},

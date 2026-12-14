@@ -4,6 +4,7 @@
 // the GPU mirror of ses::apply_fused. qpack = qubit list, 4 bits each (k<=6).
 // CONTRACT: vkcheck check_spin_fused_gate.
 import complex;
+import dispatch;
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<Complex, Std430DataLayout> state;
 [[vk::binding(1, 0)]] RWStructuredBuffer<Complex, Std430DataLayout> gmat;
@@ -19,7 +20,7 @@ struct Params {
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
-    uint t = tid.x;
+    uint t = cell_index(tid);
     if (t >= params.n_orbits) {
         return;
     }

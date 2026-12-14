@@ -26,6 +26,7 @@
 #endif
 
 import complex;
+import dispatch;
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<Complex, Std430DataLayout> data;
 
@@ -45,7 +46,7 @@ uint bit_reverse(uint v) { return reversebits(v) >> uint(32 - FFT_LOG2N); }
 [shader("compute")]
 [numthreads(FFT_NHALF, 1, 1)]
 void main(uint3 grp : SV_GroupID, uint3 lid : SV_GroupThreadID) {
-    int l = int(grp.x);
+    int l = int(line_index(grp));
     if (l >= params.n_lines) {
         return;
     }

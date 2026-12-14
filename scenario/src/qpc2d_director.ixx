@@ -198,6 +198,8 @@ protected:
                                                   &gained);
             })) {
             transmitted_ += gained;
+        } else if (gpu_.lost) {
+            return;
         } else {
             for (int s = 0; s < n; ++s) {
                 prop_->step(psi_, 1);

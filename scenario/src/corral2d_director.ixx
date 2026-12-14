@@ -276,6 +276,9 @@ protected:
                         left -= c;
                     }
                 }
+                if (gpu_.lost) {
+                    return;
+                }
                 if (!gpu) {
                     std::vector<const ses::Field3D*> lower;
                     lower.reserve(captured_.size());
@@ -325,6 +328,8 @@ protected:
                 gpu_.dirty = !gpu_.engine.scale(
                     static_cast<float>(1.0 / std::sqrt(raw_n2)));
             }
+        } else if (gpu_.lost) {
+            return;
         } else {
             for (int s2 = 0; s2 < n; ++s2) {
                 prop_->step(psi_, 1);

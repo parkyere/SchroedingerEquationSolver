@@ -8,8 +8,10 @@ file(MAKE_DIRECTORY "${_ses_solver_spv_dir}")
 set(_ses_solver_hdrs "")
 foreach(_k IN ITEMS phase_multiply scale norm_peak norm_finalize scale_buf
         inner_product
-        dipole_kick mean_force two_center_potential two_center_force
-        dipole pack_half unpack_half conj_scale
+        dipole_kick mean_force nuclear_force
+        oscillator_mul oscillator_sum
+        two_center_potential two_center_force
+        dipole conj_scale
         shear axpy copy_state synth project_deposit
         bridge_store bridge_load flow_velocity
         half_mul kin_mul relax_kin_mul damp_mul phase_damp_mul weighted_norm
@@ -42,8 +44,7 @@ target_sources(ses_solver
         src/vk_engine.ixx
         src/engine_blobs.ixx
         src/spin_engine.ixx
-        src/lattice2d_engine.ixx
-        src/vram_probe.ixx)
+        src/lattice2d_engine.ixx)
 target_compile_features(ses_solver PUBLIC cxx_std_20)
 add_dependencies(ses_solver ses_solver_spv)
 target_include_directories(ses_solver PRIVATE "${_ses_solver_spv_dir}")

@@ -4,6 +4,7 @@
 // packed 4 bits/qubit into two uints (b<8 -> plo, else phi). This is the
 // local/global reorder pass. CONTRACT: vkcheck check_spin_permute.
 import complex;
+import dispatch;
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<Complex, Std430DataLayout> src;
 [[vk::binding(1, 0)]] RWStructuredBuffer<Complex, Std430DataLayout> dst;
@@ -19,7 +20,7 @@ struct Params {
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
-    uint j = tid.x;
+    uint j = cell_index(tid);
     if (j >= params.n) {
         return;
     }

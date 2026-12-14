@@ -334,6 +334,9 @@ protected:
                 const int run = std::min(left, need);
                 if (!gpu_.run(psi_,
                               [&] { return gpu_.engine.relax(run); })) {
+                    if (gpu_.lost) {
+                        return;
+                    }
                     prop_->relax(psi_, run);
                 }
                 left -= run;
@@ -360,6 +363,9 @@ protected:
         while (left > 0) {
             const int chunk = std::min(left, 8);
             if (!gpu_.run(psi_, [&] { return gpu_.engine.step(chunk); })) {
+                if (gpu_.lost) {
+                    return;
+                }
                 prop_->step(psi_, chunk);
             }
             sim_time_ += chunk * kQd2dDt;

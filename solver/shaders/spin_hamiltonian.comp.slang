@@ -3,6 +3,7 @@
 // single-flip (field) + nb double-flip (bond off-diagonal) + diagonal terms.
 // fp32 mirror of ses::hamiltonian_apply. CONTRACT: vkcheck check_spin_hamiltonian.
 import complex;
+import dispatch;
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<Complex, Std430DataLayout> inbuf;
 [[vk::binding(1, 0)]] RWStructuredBuffer<Complex, Std430DataLayout> outbuf;
@@ -17,7 +18,7 @@ struct Params {
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
-    uint m = tid.x;
+    uint m = cell_index(tid);
     if (m >= params.n) {
         return;
     }

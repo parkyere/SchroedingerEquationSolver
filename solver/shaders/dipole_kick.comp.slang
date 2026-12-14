@@ -2,6 +2,7 @@
 // float4 not float3: std140 16-byte alignment.
 import complex;
 import grid;
+import dispatch;
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<Complex, Std430DataLayout> psi;
 
@@ -19,7 +20,7 @@ struct Params {
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
-    uint idx = tid.x;
+    uint idx = cell_index(tid);
     if (idx >= params.n) {
         return;
     }

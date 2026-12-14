@@ -1,5 +1,6 @@
 // Gather one x-column of the 2D lattice state into slot `slot` of a flat tap buffer.
 import complex;
+import dispatch;
 
 [[vk::binding(0, 0)]] StructuredBuffer<Complex, Std430DataLayout> state;
 [[vk::binding(1, 0)]] RWStructuredBuffer<Complex, Std430DataLayout> taps;
@@ -12,7 +13,7 @@ struct Params {
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
-    uint j = tid.x;
+    uint j = cell_index(tid);
     if (j >= params.ny) {
         return;
     }

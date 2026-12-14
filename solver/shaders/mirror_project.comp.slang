@@ -4,6 +4,7 @@
 // and writes chi(g) * avg back to the distinct cells of its own orbit.
 import complex;
 import grid;
+import dispatch;
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<Complex, Std430DataLayout> psi;
 
@@ -29,7 +30,7 @@ int mirror_idx(int idx, int len, int s) {
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
-    uint flat = tid.x;
+    uint flat = cell_index(tid);
     if (flat >= params.n) {
         return;
     }

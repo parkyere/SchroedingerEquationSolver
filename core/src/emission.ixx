@@ -179,6 +179,15 @@ inline std::vector<DipoleMatrixElement> shell_dipole_vectors(
     return d;
 }
 
+// Uniform on the sphere: cos(theta), then phi.
+template <class U01>
+inline Vec3d uniform_direction(U01&& u01) {
+    const double ct = 1.0 - 2.0 * u01();
+    const double st = std::sqrt(std::max(0.0, 1.0 - ct * ct));
+    const double phi = 2.0 * std::numbers::pi * u01();
+    return {st * std::cos(phi), st * std::sin(phi), ct};
+}
+
 // Defined after the collective machinery; declared here so the calls below
 // bind by ordinary lookup, not ADL-at-instantiation.
 template <class U01>
@@ -363,12 +372,8 @@ inline PhotonRecord sample_photon_emission(
     if (!(bound > 0.0)) {
         return PhotonRecord{Vec3d{0.0, 0.0, 1.0}, +1};  // forbidden guard
     }
-    constexpr double kPi = std::numbers::pi;
     while (true) {
-        const double ct = 1.0 - 2.0 * u01();
-        const double st = std::sqrt(std::max(0.0, 1.0 - ct * ct));
-        const double phi = 2.0 * kPi * u01();
-        const Vec3d n{st * std::cos(phi), st * std::sin(phi), ct};
+        const Vec3d n = uniform_direction(u01);
         double w[2];  // lambda = +1, -1
         for (int i = 0; i < 2; ++i) {
             const DipoleMatrixElement e = helicity_vector(n, i == 0 ? +1 : -1);

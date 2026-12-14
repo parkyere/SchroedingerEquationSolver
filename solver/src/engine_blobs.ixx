@@ -21,6 +21,9 @@ module;
 #include <copy_state_spv.h>
 #include <synth_spv.h>
 #include <mean_force_spv.h>
+#include <nuclear_force_spv.h>
+#include <oscillator_mul_spv.h>
+#include <oscillator_sum_spv.h>
 #include <two_center_potential_spv.h>
 #include <two_center_force_spv.h>
 #include <dipole_spv.h>
@@ -28,8 +31,6 @@ module;
 #include <bridge_store_spv.h>
 #include <bridge_load_spv.h>
 #include <flow_velocity_spv.h>
-#include <pack_half_spv.h>
-#include <unpack_half_spv.h>
 #include <mirror_project_spv.h>
 #include <weighted_norm_spv.h>
 #include <fft_line8_spv.h>
@@ -74,6 +75,9 @@ inline EngineKernels engine_blobs(int n) {
         .copy = k_copy_state_spv,
         .synth = k_synth_spv,
         .force = k_mean_force_spv,
+        .nuclear_force = k_nuclear_force_spv,
+        .oscillator_mul = k_oscillator_mul_spv,
+        .oscillator_sum = k_oscillator_sum_spv,
         .two_center = k_two_center_potential_spv,
         .two_center_force = k_two_center_force_spv,
         .dipole = k_dipole_spv,
@@ -81,8 +85,6 @@ inline EngineKernels engine_blobs(int n) {
         .bridge_store = k_bridge_store_spv,
         .bridge_load = k_bridge_load_spv,
         .flow_velocity = k_flow_velocity_spv,
-        .pack = k_pack_half_spv,
-        .unpack = k_unpack_half_spv,
         .mirror_project = k_mirror_project_spv,
         .weighted_norm = k_weighted_norm_spv,
     };

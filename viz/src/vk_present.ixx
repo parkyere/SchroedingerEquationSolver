@@ -148,7 +148,7 @@ public:
         if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
             std::fprintf(stderr, "vk: acquire image %s\n",
                          ses_vk::vk_result_str(r));
-            stall();
+            stall(r);
             return false;
         }
         acquired_ = true;
@@ -251,7 +251,7 @@ public:
         const VkResult sr = vkQueueSubmit(ctx_->queue, 1, &si, fence_);
         if (sr != VK_SUCCESS) {
             std::fprintf(stderr, "vk: present-blit submit %s\n", ses_vk::vk_result_str(sr));
-            stall();
+            stall(sr);
             return false;
         }
         // The submit now waits on acquire_sem_, so the image is consumed. Any
@@ -263,7 +263,7 @@ public:
         if (wr != VK_SUCCESS) {
             std::fprintf(stderr, "vk: present-blit fence wait %s\n",
                          ses_vk::vk_result_str(wr));
-            stall();
+            stall(wr);
             return false;
         }
 
@@ -279,7 +279,7 @@ public:
             resize_requested_ = true;
         } else if (r != VK_SUCCESS) {
             std::fprintf(stderr, "vk: queue present %s\n", ses_vk::vk_result_str(r));
-            stall();
+            stall(r);
         }
         return true;
     }
@@ -287,9 +287,9 @@ public:
 private:
     // The frame's cb, fence or acquire semaphore may still be pending: no more
     // frames from here, and the device is lost to its other users.
-    void stall() {
+    void stall(VkResult why) {
         stalled_ = true;
-        ctx_->device_lost = true;
+        ctx_->lose(why);
     }
 
     // A failed call reports, stalls and returns false.
@@ -298,7 +298,7 @@ private:
             return true;
         }
         std::fprintf(stderr, "vk: %s %s\n", what, ses_vk::vk_result_str(r));
-        stall();
+        stall(r);
         return false;
     }
 

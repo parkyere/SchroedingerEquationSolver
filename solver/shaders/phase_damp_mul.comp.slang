@@ -1,6 +1,7 @@
 // Fused kick+absorber: diagonal factors commute -> exact single pass.
 // coef = -dt full kick (merged half kicks) or -dt/2 trailing half kick.
 import complex;
+import dispatch;
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<Complex, Std430DataLayout> psi;
 [[vk::binding(1, 0)]] StructuredBuffer<float, Std430DataLayout> v;
@@ -15,7 +16,7 @@ struct Params {
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
-    uint i = tid.x;
+    uint i = cell_index(tid);
     if (i >= params.n) {
         return;
     }
