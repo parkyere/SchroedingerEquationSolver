@@ -1,6 +1,7 @@
 // PlanarEngine contract: a GPU batch the device refuses without a loss did not
 // run, so the CPU runs it -- or the clock advances over a frozen psi. Each case
-// compares a refused frame with a director that never had a device.
+// compares a refused frame with a director that never had a device. After a loss
+// nothing runs: the shell halts.
 
 #include <gtest/gtest.h>
 
@@ -8,8 +9,10 @@
 
 import ses.scenario.billiard2d_director;
 import ses.scenario.corral2d_director;
+import ses.scenario.doubleslit2d_director;
 import ses.scenario.landau2d_director;
 import ses.scenario.qdot2d_director;
+import ses.scenario.qpc2d_director;
 import ses.vec;
 import ses.vk.device;
 
@@ -27,7 +30,7 @@ protected:
     ses_vk::DeviceContext ctx;
 };
 
-void one_frame(ses_shell::Lattice2DDirectorBase& d) {
+void one_frame(ses_shell::ScenarioDirector& d) {
     d.tick();
     d.run_frame();
 }
@@ -67,12 +70,12 @@ TEST_F(PlanarDirectorGpu, QdotRunsARefusedBatchOnTheCpu) {
         ctx.fault.begin = false;
     };
 
-    gpu.init_compute(ctx, true, 0);
+    gpu.init_compute(ctx, true);
     refused_frame();  // relaxing
     EXPECT_NEAR(gpu.qdot()->energy_meas(), cpu.qdot()->energy_meas(), 1e-3);
 
     gpu.release_gpu();
-    gpu.init_compute(ctx, true, 0);
+    gpu.init_compute(ctx, true);
     put_packet(*gpu.qdot(), 8.0);
     put_packet(*cpu.qdot(), 8.0);
     refused_frame();  // real time
@@ -89,7 +92,7 @@ TEST_F(PlanarDirectorGpu, QdotRunsARefusedBatchOnTheCpu) {
 TEST_F(PlanarDirectorGpu, LandauRunsARefusedBatchOnTheCpu) {
     ses_shell::Landau2DDirector gpu;
     ses_shell::Landau2DDirector cpu;
-    gpu.init_compute(ctx, true, 0);  // uploads psi: the next begin is the batch's
+    gpu.init_compute(ctx, true);  // uploads psi: the next begin is the batch's
     ctx.fault.begin = true;
     gpu.tick();
     gpu.run_frame();
@@ -107,7 +110,7 @@ TEST_F(PlanarDirectorGpu, LandauRunsARefusedBatchOnTheCpu) {
 TEST_F(PlanarDirectorGpu, StepsOnGpuUntilTheFirstRefusal) {
     ses_shell::Landau2DDirector d;
     EXPECT_FALSE(d.steps_on_gpu());
-    d.init_compute(ctx, true, 0);
+    d.init_compute(ctx, true);
     EXPECT_TRUE(d.steps_on_gpu());
     ctx.fault.begin = true;
     d.tick();
@@ -121,7 +124,7 @@ TEST_F(PlanarDirectorGpu, StepsOnGpuUntilTheFirstRefusal) {
 TEST_F(PlanarDirectorGpu, CorralRunsARefusedRelaxBatchOnTheCpu) {
     ses_shell::Corral2DDirector gpu;
     ses_shell::Corral2DDirector cpu;
-    gpu.init_compute(ctx, true, 0);
+    gpu.init_compute(ctx, true);
     const auto frame = [&] {
         gpu.tick();
         gpu.run_frame();
@@ -158,7 +161,7 @@ void expect_refused_frame_matches_the_cpu(ses_vk::DeviceContext& ctx,
 TEST_F(PlanarDirectorGpu, BilliardRunsARefusedBatchOnTheCpu) {
     ses_shell::Billiard2DDirector gpu;
     ses_shell::Billiard2DDirector cpu;
-    gpu.init_compute(ctx, true, 0);
+    gpu.init_compute(ctx, true);
     expect_refused_frame_matches_the_cpu(ctx, gpu, cpu);
     gpu.release_gpu();
 }
@@ -166,11 +169,78 @@ TEST_F(PlanarDirectorGpu, BilliardRunsARefusedBatchOnTheCpu) {
 TEST_F(PlanarDirectorGpu, CorralRunsARefusedRealTimeBatchOnTheCpu) {
     ses_shell::Corral2DDirector gpu;
     ses_shell::Corral2DDirector cpu;
-    gpu.init_compute(ctx, true, 0);
+    gpu.init_compute(ctx, true);
     gpu.corral()->fire_packet();
     cpu.corral()->fire_packet();
     expect_refused_frame_matches_the_cpu(ctx, gpu, cpu);
     gpu.release_gpu();
+}
+
+// The next frame's batch loses the device.
+void lose_a_frame(ses_shell::ScenarioDirector& d, ses_vk::DeviceContext& ctx) {
+    ASSERT_TRUE(d.steps_on_gpu());
+    ctx.fault.submit_fail_after = 0;
+    one_frame(d);
+    EXPECT_TRUE(ctx.device_lost) << "the batch must reach the device";
+}
+
+template <class Director>
+void expect_the_clock_stops(ses_vk::DeviceContext& ctx) {
+    Director d;
+    d.init_compute(ctx, true);
+    if (ses_shell::CorralApi* c = d.corral()) {
+        c->fire_packet();  // boots relaxing
+    }
+    if (ses_shell::QdotApi* q = d.qdot()) {
+        put_packet(*q, 8.0);  // boots relaxing
+    }
+    one_frame(d);
+    const double before = d.sim_time();
+    ASSERT_GT(before, 0.0);
+    lose_a_frame(d, ctx);
+    EXPECT_EQ(d.sim_time(), before);
+    d.release_gpu();
+}
+
+TEST_F(PlanarDirectorGpu, BilliardStopsWithTheDevice) {
+    expect_the_clock_stops<ses_shell::Billiard2DDirector>(ctx);
+}
+TEST_F(PlanarDirectorGpu, CorralStopsWithTheDevice) {
+    expect_the_clock_stops<ses_shell::Corral2DDirector>(ctx);
+}
+TEST_F(PlanarDirectorGpu, DoubleSlitStopsWithTheDevice) {
+    expect_the_clock_stops<ses_shell::DoubleSlit2DDirector>(ctx);
+}
+TEST_F(PlanarDirectorGpu, LandauStopsWithTheDevice) {
+    expect_the_clock_stops<ses_shell::Landau2DDirector>(ctx);
+}
+TEST_F(PlanarDirectorGpu, QdotStopsWithTheDevice) {
+    expect_the_clock_stops<ses_shell::Qdot2DDirector>(ctx);
+}
+TEST_F(PlanarDirectorGpu, QpcStopsWithTheDevice) {
+    expect_the_clock_stops<ses_shell::Qpc2DDirector>(ctx);
+}
+
+// Imaginary time has no clock: psi shows that no batch ran.
+TEST_F(PlanarDirectorGpu, QdotStopsRelaxingWithTheDevice) {
+    ses_shell::Qdot2DDirector d;
+    d.init_compute(ctx, true);
+    one_frame(d);
+    const double before = d.qdot()->energy_meas();
+    lose_a_frame(d, ctx);
+    EXPECT_EQ(d.qdot()->energy_meas(), before);
+    d.release_gpu();
+}
+
+// Its psi is cut to the disc before every batch; the batch leaks out again.
+TEST_F(PlanarDirectorGpu, CorralStopsRelaxingWithTheDevice) {
+    ses_shell::Corral2DDirector d;
+    d.init_compute(ctx, true);
+    one_frame(d);
+    ASSERT_LT(d.corral()->confinement(), 1.0 - 1e-6);
+    lose_a_frame(d, ctx);
+    EXPECT_NEAR(d.corral()->confinement(), 1.0, 1e-12);
+    d.release_gpu();
 }
 
 }  // namespace

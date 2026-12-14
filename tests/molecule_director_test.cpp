@@ -30,7 +30,7 @@ namespace {
 //    the check would pass for the wrong reason.
 //  - A prepared orbital is named.
 //  - A position measurement collapses it into a packet: the name goes. (It
-//    also decides what a device-loss fallback restores -- a kept index would
+//    also decides what leaving the GPU path restores -- a kept index would
 //    put the orbital back over the measured packet.)
 TEST(H2PlusDirector, TheTitleNamesAnOrbitalOnlyWhileOneIsShown) {
     ses_shell::H2PlusDirector d;
@@ -128,11 +128,36 @@ TEST(H2PlusDirector, TheCoriolisGapBelongsToTheOrbitalOnShow) {
     EXPECT_NEAR(d.coriolis_gap(), 0.007628, 1e-6);
 }
 
+// Keys X / Y and the panel buttons share one kick, 10 hbar at boot: a single
+// quantum turns the ion in 20000 au, below the grid's orientation barrier.
+TEST(H2PlusDirector, TheKickQuantumIsTheScenesAndAKeyThatCannotKickSaysSo) {
+    ses_shell::H2PlusDirector d;
+    ses_shell::RotorApi* ro = d.rotor();
+    EXPECT_EQ(ro->kick_quantum(), 10.0);
+    EXPECT_NE(d.title_text().find("X/Y = +10 hbar"), std::string::npos)
+        << d.title_text();
+    ro->set_kick_quantum(1.0);
+    EXPECT_EQ(ro->kick_quantum(), 1.0);
+    EXPECT_NE(d.title_text().find("X/Y = +1 hbar"), std::string::npos)
+        << d.title_text();
+    ro->set_kick_quantum(std::numeric_limits<double>::quiet_NaN());
+    EXPECT_EQ(ro->kick_quantum(), 1.0);
+    ro->set_kick_quantum(0.0);
+    EXPECT_EQ(ro->kick_quantum(), 1.0);
+
+    EXPECT_FALSE(ro->kick_refused());
+    EXPECT_TRUE(d.handle_key('X'));  // no GPU path: nothing can turn
+    EXPECT_EQ(ro->j(), 0.0);
+    EXPECT_TRUE(ro->kick_refused());
+    d.reset_simulation();
+    EXPECT_FALSE(ro->kick_refused());
+}
+
 // ---- GPU path -------------------------------------------------------------
 
 template <typename DirectorT>
 bool boot(ses_vk::DeviceContext& ctx, DirectorT& d) {
-    d.init_compute(ctx, true, 0);
+    d.init_compute(ctx, true);
     if (!d.gpu_ok()) {
         d.release_gpu();
         return false;
@@ -267,6 +292,32 @@ TEST(MoleculeDirectorGpu, H2plusFlushFailureRestAndFreeRotation) {
     const ses_shell::SceneMarker ball = d.marker(1);
     EXPECT_NEAR(ball.y, 0.5 * 1.875 * ro->axis().y, 1e-5);
     EXPECT_NEAR(ball.z, 0.5 * 1.875 * ro->axis().z, 1e-5);
+    d.release_gpu();
+}
+
+// X adds the quantum about x, Y about y; a kick past the cap leaves |L| alone.
+TEST(MoleculeDirectorGpu, H2plusKeysKickByTheQuantumUpToTheCap) {
+    ses_vk::DeviceContext ctx;
+    SES_REQUIRE_DEVICE(ctx);
+    ses_shell::H2PlusDirector d;
+    if (!boot(ctx, d)) {
+        GTEST_SKIP() << "256^3 GPU engine unavailable";
+    }
+    ses_shell::RotorApi* ro = d.rotor();
+    d.set_real_time();  // cancels the boot flush
+    ASSERT_TRUE(wait_for_cap(*ro));
+    ASSERT_GE(ro->j_max(), 30);
+    EXPECT_TRUE(d.handle_key('X'));
+    EXPECT_NEAR(ro->j(), 10.0, 1e-3);
+    ro->set_kick_quantum(24.0);
+    EXPECT_TRUE(d.handle_key('Y'));
+    EXPECT_NEAR(ro->j(), 26.0, 1e-3);
+    EXPECT_FALSE(ro->kick_refused());
+    EXPECT_TRUE(d.handle_key('Y'));  // |(10, 48)| = 49 is past the cap
+    EXPECT_NEAR(ro->j(), 26.0, 1e-3);
+    EXPECT_TRUE(ro->kick_refused());
+    ro->set_kick_quantum(1e6);
+    EXPECT_EQ(ro->kick_quantum(), static_cast<double>(ro->j_max()));
     d.release_gpu();
 }
 

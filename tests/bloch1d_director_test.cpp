@@ -71,23 +71,4 @@ TEST(Bloch1DDirector, FreeFallKeepsItsCanonicalMomentum) {
     EXPECT_NEAR(std::arg(hop) / d.grid().x.spacing(), 0.0, 1e-3);
 }
 
-// A dispersing packet at rest (F = 0) has real z = <e^{i k1 x}>: it decays, then
-// grows back NEGATIVE when the ring refocuses at the antipode (T = pi / k1^2 =
-// 531 au at V0 = 0). That image is no motion of <x>.
-TEST(Bloch1DDirector, MeanPositionIsHeldOnceThePacketFillsTheRing) {
-    const double box = 80.0;
-    const double k1 = 2.0 * std::numbers::pi / box;
-    ses_shell::RingMean m;
-    for (const double x : {3.0, 30.0, 45.0, 70.0}) {
-        m.follow(std::polar(0.5, k1 * x), box);
-        EXPECT_NEAR(m.x, x, 1e-9);
-    }
-    EXPECT_FALSE(m.held);
-    for (const double z : {0.2, 0.01, -0.01, -0.5}) {
-        m.follow(std::polar(1.0, k1 * 70.0) * z, box);
-        EXPECT_NEAR(m.x, 70.0, 1e-9) << "z = " << z;
-    }
-    EXPECT_TRUE(m.held);
-}
-
 }  // namespace

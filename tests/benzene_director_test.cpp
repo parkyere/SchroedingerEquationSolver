@@ -50,7 +50,7 @@ struct GpuBenzene {
             return "device creation failed";
         }
         d.emplace();
-        d->init_compute(ctx, true, 0);
+        d->init_compute(ctx, true);
         return d->gpu_ok() ? nullptr : "256^3 GPU engine unavailable";
     }
 };

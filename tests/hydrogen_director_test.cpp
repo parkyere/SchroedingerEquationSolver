@@ -11,9 +11,11 @@
 #include <string>
 
 import ses.emission;
+import ses.potential;
 import ses.scenario;
 import ses.scenario.atom_model;
 import ses.scenario.hydrogen_director;
+import ses.simulation;
 import ses.vk.device;
 
 namespace {
@@ -36,7 +38,7 @@ TEST(HydrogenDirector, FieldsThatDoNotActAreNotClaimedOnTheCpuPath) {
     ses_shell::HydrogenApi* h = d.hydrogen();
     h->set_efield_e0(0.04);  // moved before the GPU was asked for
     h->set_bfield_b(0.08);
-    d.init_compute(ctx, false, 0);
+    d.init_compute(ctx, false);
     ASSERT_FALSE(d.gpu_ok());
     EXPECT_EQ(h->efield_e0(), 0.0);
     EXPECT_EQ(h->bfield_b(), 0.0);
@@ -85,7 +87,7 @@ struct Rig {
         if (ctx.create(false) != ses_vk::Boot::ok) {
             return false;
         }
-        d.init_compute(ctx, true, 0);
+        d.init_compute(ctx, true);
         for (int f = 0; f < 500 && d.gpu_ok() && !d.scene_ready(); ++f) {
             d.run_frame();
         }
@@ -186,6 +188,44 @@ TEST_F(HydrogenGpu, EmittedPowerCountsTheLaserField) {
     const double want = 2.0 / 3.0 * std::pow(ses::kFineStructureConstant, 3) *
                         e0 * e0;
     EXPECT_NEAR(number_after(title, "emit P = "), want, 0.02 * want) << title;
+}
+
+// The static field pulls too, though no nucleus carries it: a bare 1s in it
+// radiates (2/3) alpha^3 E^2 before it polarizes.
+TEST_F(HydrogenGpu, EmittedPowerCountsTheStaticField) {
+    h()->set_efield_e0(0.04);
+    for (int t = 0; t < 10; ++t) {
+        d().tick();  // one title tick, read before its steps
+    }
+    d().run_frame();
+    const std::string title = d().title_text();
+    const double want = 2.0 / 3.0 *
+                        std::pow(ses::kFineStructureConstant, 3) * 0.04 * 0.04;
+    EXPECT_NEAR(number_after(title, "emit P = "), want, 0.02 * want) << title;
+}
+
+// Never instantiated: names protected members through a derived class.
+struct HydrogenProbe : ses_shell::BaseDirector {
+    // The psi that the next frame uploads and reads its power from.
+    static const ses::Field3D& psi(ses_shell::BaseDirector& d) {
+        EXPECT_TRUE((d.*(&HydrogenProbe::ensure_cpu_current))());
+        return (d.*(&HydrogenProbe::sim_)).psi();
+    }
+};
+
+// A 1s let go by a field sloshes. Its power is that of the nucleus's own pull;
+// differences of the sampled V read it 31% low at h = 0.625.
+TEST_F(HydrogenGpu, EmittedPowerIsTheNucleusOwnPull) {
+    h()->set_efield_e0(0.1);
+    frames(40);
+    h()->set_efield_e0(0.0);
+    const ses::Vec3d pull =
+        ses::coulomb_mean_force(HydrogenProbe::psi(d()), ses::Vec3d{}, 1.0);
+    d().run_frame();
+    const std::string title = d().title_text();
+    const double want = ses::larmor_power(pull);
+    ASSERT_GT(want, 1e-10);
+    EXPECT_NEAR(number_after(title, "emit P = "), want, 0.01 * want) << title;
 }
 
 // The carrier's 1s reference is the field-free grid ground state's: a 1s
@@ -336,7 +376,7 @@ TEST(HydrogenGpuMontage, RotationLeavesTheOrbitalOnShow) {
     if (rig.ctx.create(false) != ses_vk::Boot::ok) {
         GTEST_SKIP() << "no GPU";
     }
-    rig.d.init_compute(rig.ctx, true, 0);
+    rig.d.init_compute(rig.ctx, true);
     if (!rig.d.gpu_ok()) {
         GTEST_SKIP() << "256^3 GPU engine unavailable";
     }

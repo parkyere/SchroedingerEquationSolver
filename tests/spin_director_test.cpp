@@ -242,7 +242,7 @@ TEST(SpinsDirector, GpuRefusedExactMeasurementIsNotReportedAsMeasured) {
     ASSERT_EQ(boot, ses_vk::Boot::ok);
     ses_shell::SpinsDirector d;
     ses_shell::SpinsApi* s = d.spins();
-    d.init_compute(ctx, true, 0);
+    d.init_compute(ctx, true);
     s->seed_ferro();
     s->set_exact(true);
     ASSERT_NE(d.title_text().find("(GPU)"), std::string::npos)
@@ -276,7 +276,7 @@ TEST(SpinsDirector, GpuLossDuringASeedUploadKeepsTheSeed) {
         ASSERT_EQ(boot, ses_vk::Boot::ok);
         ses_shell::SpinsDirector d;
         ses_shell::SpinsApi* s = d.spins();
-        d.init_compute(ctx, true, 0);
+        d.init_compute(ctx, true);
         s->set_exact(exact);
         d.run_frame();
         ASSERT_LT(s->magnetization(), 0.9) << "random boot seed";
@@ -304,7 +304,7 @@ TEST(SpinsDirector, GpuRefusedSeedUploadKeepsTheSeed) {
             ASSERT_EQ(boot, ses_vk::Boot::ok);
             ses_shell::SpinsDirector d;
             ses_shell::SpinsApi* s = d.spins();
-            d.init_compute(ctx, true, 0);
+            d.init_compute(ctx, true);
             s->set_exact(exact);
             d.run_frame();
             ASSERT_LT(s->magnetization(), 0.9) << "random boot seed";
@@ -354,7 +354,7 @@ TEST(SpinsDirector, GpuRefusedStepBatchIsCarriedByTheCpu) {
         ASSERT_EQ(boot, ses_vk::Boot::ok);
         ses_shell::SpinsDirector gpu;
         ses_shell::SpinsDirector cpu;  // reference: never sees a device
-        gpu.init_compute(ctx, true, 0);
+        gpu.init_compute(ctx, true);
         for (ses_shell::SpinsDirector* d : {&gpu, &cpu}) {
             d->set_exact(exact);
             if (exact) {
@@ -384,6 +384,31 @@ TEST(SpinsDirector, GpuRefusedStepBatchIsCarriedByTheCpu) {
     }
 }
 
+// After a loss the shell halts: the rest of the frame is nobody's.
+TEST(SpinsDirector, TheClockStopsWithTheDevice) {
+    for (const bool exact : {false, true}) {
+        SCOPED_TRACE(exact);
+        ses_vk::DeviceContext ctx;
+        const ses_vk::Boot boot = ctx.create(false);
+        if (boot == ses_vk::Boot::no_driver) {
+            GTEST_SKIP() << "no Vulkan driver";
+        }
+        ASSERT_EQ(boot, ses_vk::Boot::ok);
+        ses_shell::SpinsDirector d;
+        d.init_compute(ctx, true);
+        d.set_exact(exact);
+        one_frame(d);
+        ASSERT_TRUE(d.steps_on_gpu());
+        const double before = d.sim_time();
+        ASSERT_GT(before, 0.0);
+        ctx.fault.submit_fail_after = 0;
+        one_frame(d);
+        EXPECT_TRUE(ctx.device_lost) << "fault not consumed";
+        EXPECT_EQ(d.sim_time(), before);
+        d.release_gpu();
+    }
+}
+
 TEST(SpinsDirector, GpuRefusedMeanFieldMeasurementIsNotReportedAsMeasured) {
     ses_vk::DeviceContext ctx;
     const ses_vk::Boot boot = ctx.create(false);
@@ -393,7 +418,7 @@ TEST(SpinsDirector, GpuRefusedMeanFieldMeasurementIsNotReportedAsMeasured) {
     ASSERT_EQ(boot, ses_vk::Boot::ok);
     ses_shell::SpinsDirector d;
     ses_shell::SpinsApi* s = d.spins();
-    d.init_compute(ctx, true, 0);
+    d.init_compute(ctx, true);
     s->seed_ferro();  // +x, across the measured axis B = +z
 
     ctx.fault.begin_fail_after = 0;

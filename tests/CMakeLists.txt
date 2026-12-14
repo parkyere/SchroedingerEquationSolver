@@ -21,7 +21,6 @@ set(SES_CORE_TESTS
     bloch_test.cpp
     camera_test.cpp
     colormap_test.cpp
-    complex_test.cpp
     corral2d_test.cpp
     cross_section_test.cpp
     decay_test.cpp
@@ -49,6 +48,7 @@ set(SES_CORE_TESTS
     imaginary_time_test.cpp
     krylov_test.cpp
     ladder_test.cpp
+    oscillator3d_test.cpp
     lattice2d_test.cpp
     magnetic_test.cpp
     marching_cubes_test.cpp
@@ -85,7 +85,6 @@ set(SES_CORE_TESTS
     trap_ladder_test.cpp
     view_state_test.cpp
     volume_test.cpp
-    vram_budget_test.cpp
     wavepacket3_test.cpp
     wavepacket_test.cpp
 )
@@ -122,6 +121,7 @@ set(SES_SCENARIO_TESTS
     lattice2d_director_test.cpp
     line1d_director_test.cpp
     molecule_director_test.cpp
+    nuclei_test.cpp
     planar_director_gpu_test.cpp
     ptwell1d_director_test.cpp
     qdot2d_director_test.cpp
@@ -133,8 +133,11 @@ set(SES_SCENARIO_TESTS
     tunneling_director_test.cpp
     tunneling1d_director_test.cpp
 )
-# Device-free renderer decisions (ses_viz: same gate).
+# The GPU layers below the directors (ses_viz and the solver under it: same
+# gate).
 set(SES_VIZ_TESTS
+    device_loss_test.cpp
+    dispatch_rows_test.cpp
     scene_renderer_test.cpp
 )
 

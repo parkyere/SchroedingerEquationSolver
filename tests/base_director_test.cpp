@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+import ses.emission;
 import ses.field;
 import ses.grid;
 import ses.imaginary_time;
@@ -32,11 +33,13 @@ import ses.scenario.harmonic_director;
 import ses.simulation;
 import ses.vec;
 import ses.vk.device;
+import ses.wavepacket;
 
 namespace {
 
 constexpr double kOmega = 0.25;
 constexpr double kBox = 20.0;
+constexpr double kGamma = 0.07;  // photon loss of one quantum, au^-1
 
 ses::WavepacketSimulation::Config trap_config(int n, ses::Vec3d r0,
                                               ses::Vec3d k0) {
@@ -44,6 +47,24 @@ ses::WavepacketSimulation::Config trap_config(int n, ses::Vec3d r0,
     const ses::Grid3D grid{axis, axis, axis};
     return {grid, ses::harmonic_potential(grid, kOmega, ses::Vec3d{}), r0,
             ses::Vec3d{2.0, 2.0, 2.0}, k0, 0.04};
+}
+
+// The coherent packet released at x: <N> = w x^2 / 2.
+ses::WavepacketSimulation::Config coherent_config(double x) {
+    ses::WavepacketSimulation::Config cfg =
+        trap_config(64, ses::Vec3d{x, 0.0, 0.0}, ses::Vec3d{});
+    const double ground = 1.0 / std::sqrt(2.0 * kOmega);
+    cfg.sigma = ses::Vec3d{ground, ground, ground};
+    return cfg;
+}
+
+// IEEE binary16, normal numbers only.
+double half_to_double(std::uint16_t h) {
+    const double sign = (h & 0x8000u) != 0 ? -1.0 : 1.0;
+    const int exponent = (h >> 10) & 0x1f;
+    return exponent == 0 ? 0.0
+                         : sign * std::ldexp(1024.0 + (h & 0x3ffu),
+                                             exponent - 25);
 }
 
 class TrapProbe final : public ses_shell::BaseDirector {
@@ -54,6 +75,8 @@ public:
         std::vector<double> relax_v;  // empty = the scene's own V
         double charge = 1.0;
         bool relax_ok = true;
+        std::optional<double> flow_limit;  // empty = the default
+        std::vector<ses::Nucleus> nuclei;  // empty = V is no sum of nuclei
     };
     explicit TrapProbe(ses::WavepacketSimulation::Config cfg, Hooks hooks = {})
         : BaseDirector(ses::WavepacketSimulation{cfg}),
@@ -112,7 +135,36 @@ public:
         EXPECT_TRUE(engine_.project_psi());
         return run_collective_decay_trial(atom_, 0).jumped;
     }
+    // One photon-loss trial over dt (au); false = skipped.
+    bool photon_loss_trial(double dt) {
+        decay_accum_dt_ = dt;
+        return run_photon_loss_trial(kOmega, kGamma);
+    }
+    double quanta() {
+        return engine_.mean_quanta(kOmega).value_or(
+            std::numeric_limits<double>::quiet_NaN());
+    }
+    bool relax_tables() {
+        return ensure_relax_tables() && engine_.relax_tables_ready();
+    }
+    bool relax_tables_resident() const { return engine_.relax_tables_ready(); }
+    // |<f|psi>|^2 of the device psi, f normalized.
+    double overlap(const ses::Field3D& f) {
+        return probe_psi([&f](const ses::Field3D& psi) {
+            return std::norm(ses::inner_product(f, psi)) / ses::norm_sq(psi);
+        });
+    }
     double device_peak() { return engine_.norm_and_peak().peak; }
+    // v_x (au) the streaks read at the box origin.
+    double flow_at_origin() {
+        std::vector<std::uint16_t> v;
+        if (!engine_.readback_flow_velocity(v)) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        const auto m = static_cast<std::size_t>(
+            std::lround(std::cbrt(static_cast<double>(v.size() / 4))));
+        return half_to_double(v[4 * (m / 2) * (1 + m * (1 + m))]);
+    }
     void relax_before_its_first_reading() {
         stepping_ = ses_shell::BaseStepping::Relaxing;
         relax_energy_display_ = std::numeric_limits<double>::quiet_NaN();
@@ -143,6 +195,10 @@ protected:
     }
     double projectile_charge() const override { return hooks_.charge; }
     bool relax_allowed() const override { return hooks_.relax_ok; }
+    double flow_speed_limit() const override {
+        return hooks_.flow_limit.value_or(BaseDirector::flow_speed_limit());
+    }
+    std::vector<ses::Nucleus> nuclei() const override { return hooks_.nuclei; }
 
 private:
     ses::WavepacketSimulation::Config cfg_;
@@ -173,7 +229,7 @@ TEST(BaseDirectorCpu, StagingIsBuiltOnceTheCpuPathOwnsTheScene) {
     EXPECT_TRUE(d.psi_staging().empty());
     (void)d.take_volume_dirty();
     ses_vk::DeviceContext ctx;
-    d.init_compute(ctx, false, 0);
+    d.init_compute(ctx, false);
     EXPECT_FALSE(d.gpu_ok());
     EXPECT_EQ(d.psi_staging().size(), 2u * 16u * 16u * 16u);
     EXPECT_TRUE(d.take_volume_dirty());
@@ -334,7 +390,7 @@ TEST_F(BaseDirectorGpu, KeysBeforeInitComputeGetTheirGpuResources) {
     TrapProbe d(trap_config(64, ses::Vec3d{4.0, 0.0, 0.0}, ses::Vec3d{}));
     d.toggle_view_mode();
     ASSERT_TRUE(d.handle_key('2'));
-    d.init_compute(ctx, true, 0);
+    d.init_compute(ctx, true);
     ASSERT_TRUE(d.gpu_ok());
     d.tick();
     d.run_frame();
@@ -356,7 +412,7 @@ TEST_F(BaseDirectorGpu, FailedInitReturnsItsMemory) {
     const auto before = allocations();
     TrapProbe d(trap_config(64, ses::Vec3d{}, ses::Vec3d{}));
     ctx.fault.begin = true;  // the initial upload's one-shot
-    d.init_compute(ctx, true, 0);
+    d.init_compute(ctx, true);
     ASSERT_FALSE(ctx.fault.begin);
     ASSERT_FALSE(d.gpu_ok());
     EXPECT_EQ(allocations(), before);
@@ -379,14 +435,14 @@ TEST_F(BaseDirectorGpu, AFailedAbsorberIsReportedAndTheNormIsPinned) {
         trap_config(64, ses::Vec3d{4.0, 0.0, 0.0}, ses::Vec3d{});
     TrapProbe good(cfg, {.absorber = 8.0});
     const int begins =
-        begins_in(ctx, [&] { good.init_compute(ctx, true, 0); });
+        begins_in(ctx, [&] { good.init_compute(ctx, true); });
     ASSERT_TRUE(good.gpu_ok());
     EXPECT_FALSE(title_has(good, "NO ABSORBER"));
     good.release_gpu();
 
     TrapProbe d(cfg, {.absorber = 8.0});
     ctx.fault.begin_fail_after = begins - 1;  // the mask upload comes last
-    d.init_compute(ctx, true, 0);
+    d.init_compute(ctx, true);
     ASSERT_EQ(ctx.fault.begin_fail_after, -1);
     ASSERT_TRUE(d.gpu_ok());
     EXPECT_TRUE(title_has(d, "NO ABSORBER")) << d.title_text();
@@ -411,7 +467,7 @@ TEST_F(BaseDirectorGpu, AFailedAbsorberIsReportedAndTheNormIsPinned) {
 // Emit P is the shown psi's: a reset needs no title batch to replace it.
 TEST_F(BaseDirectorGpu, ResetRefreshesTheRadiatedPower) {
     TrapProbe d(trap_config(64, ses::Vec3d{6.0, 0.0, 0.0}, ses::Vec3d{}));
-    d.init_compute(ctx, true, 0);
+    d.init_compute(ctx, true);
     ASSERT_TRUE(d.gpu_ok());
     const auto title_batch = [&d] {
         for (int t = 0; t < 10; ++t) {
@@ -439,7 +495,7 @@ TEST_F(BaseDirectorGpu, ResetRefreshesTheRadiatedPower) {
 // intact instead of stepping behind an empty cloud.
 TEST_F(BaseDirectorGpu, AFailedDisplayVolumeFallsBackToTheCpu) {
     TrapProbe d(trap_config(64, ses::Vec3d{4.0, 0.0, 0.0}, ses::Vec3d{}));
-    d.init_compute(ctx, true, 0);
+    d.init_compute(ctx, true);
     ASSERT_TRUE(d.gpu_ok());
     const ses::Field3D want = d.psi();
     (void)d.take_volume_dirty();
@@ -457,7 +513,7 @@ TEST_F(BaseDirectorGpu, AFailedDisplayVolumeFallsBackToTheCpu) {
 // A failed extraction leaves the surface dirty: the next frame extracts it.
 TEST_F(BaseDirectorGpu, AFailedSurfaceExtractionIsRetried) {
     TrapProbe d(trap_config(64, ses::Vec3d{4.0, 0.0, 0.0}, ses::Vec3d{}));
-    d.init_compute(ctx, true, 0);
+    d.init_compute(ctx, true);
     ASSERT_TRUE(d.gpu_ok());
     d.run_frame();
     d.toggle_view_mode();
@@ -490,7 +546,7 @@ TEST_F(BaseDirectorGpu, AFailedSurfaceExtractionIsRetried) {
 // period (12.6 au), where the peak density is ~7x higher.
 TEST_F(BaseDirectorGpu, TheSurfaceIsCutAtTheCurrentPeak) {
     TrapProbe d(trap_config(64, ses::Vec3d{}, ses::Vec3d{}));
-    d.init_compute(ctx, true, 0);
+    d.init_compute(ctx, true);
     ASSERT_TRUE(d.gpu_ok());
     d.run_frame();
     const double launch = d.peak();
@@ -510,7 +566,7 @@ TEST_F(BaseDirectorGpu, TheSurfaceIsCutAtTheCurrentPeak) {
 // The clock runs with psi: a batch the device refused adds no time.
 TEST_F(BaseDirectorGpu, ARefusedBatchDoesNotAdvanceTheClock) {
     TrapProbe d(trap_config(64, ses::Vec3d{4.0, 0.0, 0.0}, ses::Vec3d{}));
-    d.init_compute(ctx, true, 0);
+    d.init_compute(ctx, true);
     ASSERT_TRUE(d.gpu_ok());
     d.run_frame();
     d.tick();
@@ -530,7 +586,7 @@ TEST_F(BaseDirectorGpu, ARefusedBatchDoesNotAdvanceTheClock) {
 // back to the Cloud refreshes it.
 TEST_F(BaseDirectorGpu, SurfaceBatchesLeaveTheDisplayVolumeAlone) {
     TrapProbe d(trap_config(64, ses::Vec3d{4.0, 0.0, 0.0}, ses::Vec3d{}));
-    d.init_compute(ctx, true, 0);
+    d.init_compute(ctx, true);
     ASSERT_TRUE(d.gpu_ok());
     d.run_frame();
     const auto one_batch = [&d] {  // and the frame that reclaims it
@@ -556,7 +612,7 @@ TEST_F(BaseDirectorGpu, SurfaceBatchesLeaveTheDisplayVolumeAlone) {
 // measurement off: no draw spent, and what was already taken out put back.
 TEST_F(BaseDirectorGpu, AFailedLadderRemovalCancelsTheMeasurement) {
     TrapProbe d(trap_config(64, ses::Vec3d{7.0, 0.0, 0.0}, ses::Vec3d{}));
-    d.init_compute(ctx, true, 0);
+    d.init_compute(ctx, true);
     ASSERT_TRUE(d.gpu_ok());
     ASSERT_TRUE(d.build_ladder());
     const ses::Field3D psi0 = d.psi();
@@ -599,7 +655,7 @@ TEST_F(BaseDirectorGpu, AFailedLadderRemovalCancelsTheMeasurement) {
 // psi fails, psi is the one from before.
 TEST_F(BaseDirectorGpu, AFailedCollapseCancelsTheMeasurement) {
     TrapProbe d(trap_config(64, ses::Vec3d{}, ses::Vec3d{}));  // P(0s) = 0.84
-    d.init_compute(ctx, true, 0);
+    d.init_compute(ctx, true);
     ASSERT_TRUE(d.gpu_ok());
     ASSERT_TRUE(d.build_ladder());
     const ses::Field3D psi0 = d.psi();
@@ -632,11 +688,71 @@ TEST_F(BaseDirectorGpu, AFailedCollapseCancelsTheMeasurement) {
     d.release_gpu();
 }
 
+// Key E asks which energy, not which orbital: the outcome is a whole shell N,
+// and psi's part in it stays the superposition it was. A coherent state along x
+// is n_x = N quanta in every shell: at N = 2, 2s : d_x2y2 : d_z2 = 2 : 3 : 1.
+TEST_F(BaseDirectorGpu, AnEnergyOutcomeKeepsTheSuperpositionOfItsShell) {
+    TrapProbe d(coherent_config(4.0));  // <N> = 2
+    d.init_compute(ctx, true);
+    ASSERT_TRUE(d.gpu_ok());
+    ASSERT_TRUE(d.build_ladder());
+    const ses::Field3D psi0 = d.psi();
+    d.run_frame();
+    const std::vector<std::complex<double>> before = d.amplitudes();
+    ASSERT_FALSE(before.empty());
+    const auto quanta = [](std::size_t s) {
+        const ses_shell::RadialLevelSpec& level =
+            ses_shell::kTrapLevels[ses_shell::kTrapStates[s].level];
+        return static_cast<std::size_t>(2 * level.k + level.l);
+    };
+    std::array<double, 4> weight{};
+    for (std::size_t s = 0; s < before.size(); ++s) {
+        weight[quanta(s)] += std::norm(before[s]);
+    }
+    EXPECT_NEAR(weight[2], 2.0 * std::exp(-2.0), 1e-3);
+
+    constexpr int kDraws = 48;
+    std::array<int, 4> seen{};
+    for (int draw = 0; draw < kDraws; ++draw) {
+        const std::optional<int> got = d.measure_energy();
+        ASSERT_TRUE(got.has_value());
+        if (*got >= 0) {
+            const std::size_t shell = quanta(static_cast<std::size_t>(*got));
+            SCOPED_TRACE(shell);
+            ++seen[shell];
+            const std::vector<std::complex<double>> after = d.amplitudes();
+            ASSERT_EQ(after.size(), before.size());
+            std::complex<double> kept{};
+            for (std::size_t s = 0; s < after.size(); ++s) {
+                if (quanta(s) == shell) {
+                    kept += std::conj(before[s]) * after[s];
+                }
+            }
+            EXPECT_NEAR(std::norm(kept) / weight[shell], 1.0, 5e-3);
+            if (shell == 2) {
+                EXPECT_NEAR(std::norm(after[ses_shell::kTrap2S]), 1.0 / 3.0,
+                            5e-3);
+                EXPECT_NEAR(std::norm(after[ses_shell::kTrap2DZ2]), 1.0 / 6.0,
+                            5e-3);
+            }
+        }
+        d.set_psi(psi0);
+        d.run_frame();
+    }
+    // Born, 3 sigma of 48 draws.
+    for (std::size_t n = 0; n < seen.size(); ++n) {
+        const double p = weight[n];
+        EXPECT_NEAR(seen[n], kDraws * p, 3.0 * std::sqrt(kDraws * p * (1.0 - p)))
+            << "N = " << n;
+    }
+    d.release_gpu();
+}
+
 // Half of the (cos, sin) pair of an m = +1 state is a real orbital: whichever
 // step of the build fails, psi is the one from before.
 TEST_F(BaseDirectorGpu, ASuperpositionIsBuiltWholeOrNotAtAll) {
     TrapProbe d(trap_config(64, ses::Vec3d{4.0, 0.0, 0.0}, ses::Vec3d{}));
-    d.init_compute(ctx, true, 0);
+    d.init_compute(ctx, true);
     ASSERT_TRUE(d.gpu_ok());
     ASSERT_TRUE(d.build_ladder());
     const ses::Field3D psi0 = d.psi();
@@ -668,7 +784,7 @@ TEST_F(BaseDirectorGpu, ASuperpositionIsBuiltWholeOrNotAtAll) {
 // and psi put back, the interval held for the next trial.
 TEST_F(BaseDirectorGpu, AJumpThatCannotLandIsNotCounted) {
     TrapProbe d(trap_config(64, ses::Vec3d{}, ses::Vec3d{}));
-    d.init_compute(ctx, true, 0);
+    d.init_compute(ctx, true);
     ASSERT_TRUE(d.gpu_ok());
     ASSERT_TRUE(d.build_ladder());
     d.run_frame();
@@ -695,10 +811,121 @@ TEST_F(BaseDirectorGpu, AJumpThatCannotLandIsNotCounted) {
     d.release_gpu();
 }
 
+// Photon loss asks for no ladder: 96% of this packet (<N> = 8) is above N = 3.
+// Whatever photons come, tau of loss leaves the coherent state of amplitude
+// e^{-gamma tau / 2}, and they come 8 (1 - e^{-gamma tau}) on average.
+TEST_F(BaseDirectorGpu, PhotonLossActsOnAnyState) {
+    const ses::WavepacketSimulation::Config cfg = coherent_config(8.0);
+    TrapProbe d(cfg);
+    d.init_compute(ctx, true);
+    ASSERT_TRUE(d.gpu_ok());
+    constexpr int kRuns = 12;
+    constexpr int kTrials = 3;
+    constexpr double kT = 8.0;
+    long long photons = 0;
+    for (int run = 0; run < kRuns; ++run) {
+        d.run_frame();
+        for (int i = 1; i <= kTrials; ++i) {
+            SCOPED_TRACE(i);
+            ASSERT_TRUE(d.photon_loss_trial(kT));
+            EXPECT_NEAR(d.quanta(), 8.0 * std::exp(-kGamma * kT * i), 1e-3);
+            const double x = 8.0 * std::exp(-0.5 * kGamma * kT * i);
+            EXPECT_NEAR(d.overlap(ses::gaussian_wavepacket(
+                            cfg.grid, ses::Vec3d{x, 0.0, 0.0}, cfg.sigma,
+                            ses::Vec3d{})),
+                        1.0, 1e-5);
+            d.run_frame();
+        }
+        const ses_shell::ProjectionAudit a = d.projection_audit();
+        EXPECT_EQ(a.pending_time, 0.0);
+        EXPECT_EQ(a.tried_time, kT * kTrials * (run + 1));
+        photons += d.photon_count();
+        d.reset_simulation();
+    }
+    const double mean = -kRuns * 8.0 * std::expm1(-kGamma * kT * kTrials);
+    EXPECT_NEAR(static_cast<double>(photons), mean, 3.0 * std::sqrt(mean));
+    d.release_gpu();
+}
+
+// 3p_z holds three quanta: they leave one photon each, the last into 0s, and
+// then nothing is left to emit or to draw for.
+TEST_F(BaseDirectorGpu, AStateGivesUpItsQuantaAndStops) {
+    TrapProbe d(trap_config(64, ses::Vec3d{}, ses::Vec3d{}));
+    d.init_compute(ctx, true);
+    ASSERT_TRUE(d.gpu_ok());
+    ASSERT_TRUE(d.build_ladder());
+    d.run_frame();
+    ASSERT_TRUE(d.superpose({ses_shell::kTrap3PZ}, {1.0}));
+    const long long flushes = d.projection_audit().flushes;
+    ASSERT_TRUE(d.relax_tables());
+    ASSERT_TRUE(d.photon_loss_trial(1000.0));  // gamma t = 70
+    EXPECT_EQ(d.photon_count(), 3);
+    const std::vector<std::complex<double>> left = d.amplitudes();
+    ASSERT_FALSE(left.empty());
+    EXPECT_NEAR(std::norm(left[0]), 1.0, 1e-4);
+    // The operator acts on the grid state: no sampled orbital to flush, and
+    // no tables kept for it.
+    EXPECT_EQ(d.projection_audit().flushes, flushes);
+    EXPECT_FALSE(d.relax_tables_resident());
+    d.run_frame();
+    EXPECT_GT(d.overlay_curve_count(), 0);
+
+    const std::uint64_t draw = d.projection_audit().rng_next;
+    ASSERT_TRUE(d.photon_loss_trial(1000.0));
+    EXPECT_NEAR(d.quanta(), 0.0, 1e-4);
+    EXPECT_EQ(d.photon_count(), 3);
+    EXPECT_EQ(d.projection_audit().rng_next, draw);
+    d.release_gpu();
+}
+
+// Whichever step of a trial is refused: no photon, the draws and psi put back,
+// the interval held for the next one.
+TEST_F(BaseDirectorGpu, ARefusedPhotonLossTrialLeavesNothingBehind) {
+    constexpr double kInterval = 60.0;  // au
+    TrapProbe d(trap_config(64, ses::Vec3d{}, ses::Vec3d{}));
+    d.init_compute(ctx, true);
+    ASSERT_TRUE(d.gpu_ok());
+    ASSERT_TRUE(d.build_ladder());
+    d.run_frame();
+    ASSERT_TRUE(d.superpose({1, ses_shell::kTrap2DZ2}, {0.6, 0.8}));
+    const std::vector<std::complex<double>> before = d.amplitudes();
+    ASSERT_FALSE(before.empty());
+    const std::uint64_t draw = d.projection_audit().rng_next;
+    int refused = 0;
+    while (true) {
+        SCOPED_TRACE(refused);
+        ctx.fault.begin_fail_after = refused;
+        const bool made = d.photon_loss_trial(kInterval);
+        ASSERT_EQ(ctx.fault.begin_fail_after, -1);
+        if (made) {
+            break;  // past the trial: its norm and picture
+        }
+        ++refused;
+        EXPECT_EQ(d.photon_count(), 0);
+        const ses_shell::ProjectionAudit a = d.projection_audit();
+        EXPECT_EQ(a.rng_next, draw);
+        EXPECT_EQ(a.tried_time, 0.0);
+        EXPECT_EQ(a.held_time, kInterval);
+        EXPECT_EQ(a.pending_time, kInterval);
+        EXPECT_EQ(a.trials_skipped, refused);
+        const std::vector<std::complex<double>> after = d.amplitudes();
+        ASSERT_EQ(after.size(), before.size());
+        std::complex<double> same{};
+        for (std::size_t s = 0; s < before.size(); ++s) {
+            same += std::conj(before[s]) * after[s];
+        }
+        EXPECT_NEAR(std::norm(same), 1.0, 1e-4);
+    }
+    EXPECT_GT(refused, 6);
+    EXPECT_GT(d.photon_count(), 0);
+    EXPECT_EQ(d.projection_audit().tried_time, kInterval);
+    d.release_gpu();
+}
+
 // A photon in flight and its flash belong to the state that emitted it.
 TEST_F(BaseDirectorGpu, ResetClearsThePhotonInFlight) {
     TrapProbe d(trap_config(64, ses::Vec3d{}, ses::Vec3d{}));
-    d.init_compute(ctx, true, 0);
+    d.init_compute(ctx, true);
     ASSERT_TRUE(d.gpu_ok());
     ASSERT_TRUE(d.build_ladder());
     d.run_frame();
@@ -720,7 +947,7 @@ TEST_F(BaseDirectorGpu, ResetClearsThePhotonInFlight) {
 // rotated out); project_manifold_out leaves none of the ladder behind.
 TEST_F(BaseDirectorGpu, LadderSuperpositionAndItsRemovalRoundTrip) {
     TrapProbe d(trap_config(64, ses::Vec3d{6.0, 0.0, 0.0}, ses::Vec3d{}));
-    d.init_compute(ctx, true, 0);
+    d.init_compute(ctx, true);
     ASSERT_TRUE(d.gpu_ok());
     ASSERT_TRUE(d.build_ladder());
     d.run_frame();
@@ -751,7 +978,7 @@ TEST_F(BaseDirectorGpu, RadiatedPowerScalesWithTheChargeSquared) {
     const auto power = [this](double q) {
         TrapProbe d(trap_config(64, ses::Vec3d{6.0, 0.0, 0.0}, ses::Vec3d{}),
                     {.charge = q});
-        d.init_compute(ctx, true, 0);
+        d.init_compute(ctx, true);
         EXPECT_TRUE(d.gpu_ok());
         for (int t = 0; t < 10; ++t) {
             d.tick();
@@ -766,6 +993,101 @@ TEST_F(BaseDirectorGpu, RadiatedPowerScalesWithTheChargeSquared) {
     EXPECT_NEAR(power(2.0), 4.0 * p1, 1e-12 * p1);
 }
 
+// Unequal charges, one repulsive, none on a cell; the packet sits off the
+// deepest one, as narrow as the grid carries.
+struct Nuclei {
+    std::vector<ses::Nucleus> list{{{1.3, 0.2, -0.4}, 1.0},
+                                   {{-2.1, 0.1, 0.9}, 2.0},
+                                   {{4.7, -3.2, 0.5}, -1.5}};
+    ses::WavepacketSimulation::Config config = [this] {
+        const ses::Grid1D axis{-kBox, kBox, 64};  // h = 0.625, hydrogen's
+        const ses::Grid3D grid{axis, axis, axis};
+        std::vector<double> v(static_cast<std::size_t>(grid.size()), 0.0);
+        for (const ses::Nucleus& a : list) {
+            const std::vector<double> one =
+                ses::regularized_coulomb_potential(grid, a.z, a.at);
+            for (std::size_t i = 0; i < v.size(); ++i) {
+                v[i] += one[i];
+            }
+        }
+        return ses::WavepacketSimulation::Config{
+            grid, v, ses::Vec3d{-1.6, 0.4, 0.5}, ses::Vec3d{0.7, 0.7, 0.7},
+            ses::Vec3d{}, 0.02};
+    }();
+};
+
+// Emit P takes the nuclei's own force on psi. Central differences of the
+// sampled V are another number: they lose what V holds near pi/h.
+TEST_F(BaseDirectorGpu, TheRadiatedPowerOfNucleiIsTheirOwnPull) {
+    const Nuclei at;
+    const auto power = [&](std::vector<ses::Nucleus> nuclei) {
+        TrapProbe d(at.config, {.nuclei = std::move(nuclei)});
+        d.init_compute(ctx, true);
+        EXPECT_TRUE(d.gpu_ok());
+        d.run_frame();  // the upload reads it
+        const double p = d.radiated();
+        d.release_gpu();
+        return p;
+    };
+    const TrapProbe cpu(at.config);
+    const double want =
+        ses::larmor_power(ses::coulomb_mean_force(cpu.psi(), at.list));
+    const double differences = ses::larmor_power(ses::mean_potential_gradient(
+        cpu.psi(), at.config.potential, at.config.grid));
+    ASSERT_GT(std::abs(differences - want), 0.2 * want);
+    EXPECT_NEAR(power(at.list), want, 1e-4 * want);
+    EXPECT_NEAR(power({}), differences, 1e-4 * want);
+}
+
+// Whichever submission of a title batch is refused, P is a reading of this
+// batch or no number at all, never the 0 of a force that was not read.
+TEST_F(BaseDirectorGpu, AForceThatWasNotReadShowsNoPower) {
+    const Nuclei at;
+    for (const std::vector<ses::Nucleus>& nuclei :
+         {at.list, std::vector<ses::Nucleus>{}}) {
+        TrapProbe d(at.config, {.nuclei = nuclei});
+        d.init_compute(ctx, true);
+        ASSERT_TRUE(d.gpu_ok());
+        d.run_frame();
+        int unread = 0;
+        for (int k = 0; k < 4; ++k) {
+            for (int t = 0; t < 10; ++t) {
+                d.tick();
+            }
+            ctx.fault.begin_fail_after = k;
+            d.run_frame();
+            ctx.fault = {};
+            ASSERT_TRUE(d.gpu_ok());
+            if (std::isnan(d.radiated())) {
+                ++unread;
+                EXPECT_TRUE(title_has(d, "emit P n/a")) << d.title_text();
+            } else {
+                EXPECT_GT(d.radiated(), 0.0) << "refused submission " << k;
+                EXPECT_TRUE(title_has(d, "emit P = ")) << d.title_text();
+            }
+        }
+        EXPECT_EQ(unread, 1);
+        d.release_gpu();
+    }
+}
+
+// The streaks run at the packet's own speed up to the scene's limit, 3 au
+// unless the scene says otherwise.
+TEST_F(BaseDirectorGpu, TheFlowSpeedLimitIsTheScenes) {
+    const auto speed = [this](std::optional<double> limit) {
+        TrapProbe d(trap_config(128, ses::Vec3d{}, ses::Vec3d{4.0, 0.0, 0.0}),
+                    {.flow_limit = limit});
+        d.init_compute(ctx, true);
+        EXPECT_TRUE(d.gpu_ok());
+        d.run_frame();
+        const double v = d.flow_at_origin();
+        d.release_gpu();
+        return v;
+    };
+    EXPECT_NEAR(speed({}), 3.0, 0.01);
+    EXPECT_NEAR(speed(4.5), 4.0, 0.03);
+}
+
 // The plateau is judged per imaginary time, not per wall-clock tick: at 8
 // ticks a frame the polls came 0.8 au apart and a relax from the odd 1p_z
 // (its 0s part is rounding noise) was called done at E = 2.5 w.
@@ -777,7 +1099,7 @@ TEST_F(BaseDirectorGpu, RelaxFromAnOddStateReachesTheGroundAtAnyFrameRate) {
     });
     ses::normalize(odd);
     d.set_psi(odd);
-    d.init_compute(ctx, true, 0);
+    d.init_compute(ctx, true);
     ASSERT_TRUE(d.gpu_ok());
     ASSERT_TRUE(d.handle_key('2'));
     int frames = 0;

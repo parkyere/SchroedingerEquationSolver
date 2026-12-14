@@ -6,6 +6,7 @@
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <numbers>
 #include <string>
 #include <vector>
 
@@ -46,6 +47,9 @@ struct LayerProbe : ses_shell::BaseDirector {
     }
     static double charge(const ses_shell::BaseDirector& d) {
         return (d.*(&LayerProbe::projectile_charge))();
+    }
+    static double flow_limit(const ses_shell::BaseDirector& d) {
+        return (d.*(&LayerProbe::flow_speed_limit))();
     }
 };
 
@@ -144,6 +148,15 @@ TEST(Rutherford3DDirector, AbsorberSwallowsTheBeamOverTheWholeSlider) {
 TEST(Rutherford3DDirector, RadiatesWithTheAlphaCharge) {
     const ses_shell::Rutherford3DDirector d;
     EXPECT_DOUBLE_EQ(LayerProbe::charge(d), 2.0);
+}
+
+// The streaks show the beam's own speed over the whole slider; no wave on the
+// grid is faster than pi/h.
+TEST(Rutherford3DDirector, FlowSpeedLimitIsTheGridsBandEdge) {
+    const ses_shell::Rutherford3DDirector d;
+    const double limit = LayerProbe::flow_limit(d);
+    EXPECT_DOUBLE_EQ(limit, std::numbers::pi / d.grid().x.spacing());
+    EXPECT_GT(limit, std::sqrt(2.0 * ses_shell::kRu3dEMax));
 }
 
 bool contains(const std::string& s, const char* part) {

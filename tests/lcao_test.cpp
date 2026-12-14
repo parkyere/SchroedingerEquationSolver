@@ -10,6 +10,7 @@
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <numbers>
 #include <stdexcept>
 #include <vector>
 
@@ -19,8 +20,8 @@ import ses.grid;
 import ses.imaginary_time;
 import ses.observables;
 import ses.potential;
-import ses.scenario.molecular_seed;
 import ses.vec;
+import ses.wavepacket;
 
 namespace {
 
@@ -242,6 +243,24 @@ TEST(BenzeneLcao, SpatialLocalizationAndVariationalEnergiesSeparateTheBands) {
     EXPECT_LT(energies[15], energies[17]);
 }
 
+// A guess that knows no chemistry: one real Gaussian inside the ring, off
+// every mirror plane, so that each parity sector is populated.
+Field3D blind_seed(const Grid3D& g, int k) {
+    const double theta = (2.0 * k + 1.0) * std::numbers::pi / 8.0;
+    const double rho = kRingR * (0.60 + 0.13 * (k % 3));
+    const double z0 = (k % 2 == 0 ? 0.25 : -0.25) * kRingR;
+    return ses::gaussian_wavepacket(
+        g, Vec3d{rho * std::cos(theta), rho * std::sin(theta), z0},
+        Vec3d{0.50 * kRingR, 0.50 * kRingR, 0.34 * kRingR}, Vec3d{});
+}
+
+Field3D blind_pi_seed(const Grid3D& g, int k) {
+    Field3D f = blind_seed(g, k);
+    ses::project_mirror_parity(f, 2, -1);
+    ses::normalize(f);
+    return f;
+}
+
 TEST(BenzeneLcao, DirectSectorScopedRelaxationFromLcaoBeatsBlindLadderSeeds) {
     const Grid3D g = make_grid(6.4, 64);
     const std::vector<Vec3d> carbons = snapped_hexagon(g, kRingR);
@@ -263,19 +282,19 @@ TEST(BenzeneLcao, DirectSectorScopedRelaxationFromLcaoBeatsBlindLadderSeeds) {
 
     // 1. Excited pi orbital pi 3 (k = 14, e1g_y, sector (+,-,-)): ZERO lower
     //    states in its mirror sector. Converged reference vs 1st-order LCAO vs
-    //    the legacy off-mirror pi_seed.
+    //    a blind z-odd Gaussian.
     const MirrorSector pi3_sec = ses::benzene_orbital_spec(14).sector;
     const Field3D pi3_lcao = ses::synthesize_benzene_lcao(g, carbons, kZC, 14);
     const Field3D pi3_exact =
         relax_in_sector(pi3_lcao, pi3_sec, {}, /*blocks=*/12, /*steps=*/25);
-    const Field3D pi3_blind = ses_shell::pi_seed(g, 2, kRingR);
+    const Field3D pi3_blind = blind_pi_seed(g, 4);
 
     // Before a single relaxation step, LCAO already captures the orbital shape.
     EXPECT_GT(overlap_sq(pi3_lcao, pi3_exact), 0.85);
     EXPECT_LT(overlap_sq(pi3_blind, pi3_exact), 0.35);
 
     // After just 40 steps (tau = 0.8), LCAO relaxation is already >99.5% pure
-    // eigenstate, whereas the blind pi_seed without sector locking lags behind.
+    // eigenstate, whereas the blind seed without sector locking lags behind.
     Field3D pi3_lcao_fast =
         relax_in_sector(pi3_lcao, pi3_sec, {}, /*blocks=*/2, /*steps=*/20);
     Field3D pi3_blind_fast = pi3_blind;
@@ -294,7 +313,7 @@ TEST(BenzeneLcao, DirectSectorScopedRelaxationFromLcaoBeatsBlindLadderSeeds) {
     const Field3D sig4_lcao = ses::synthesize_benzene_lcao(g, carbons, kZC, 9);
     const Field3D sig4_exact = relax_in_sector(
         sig4_lcao, sig4_sec, {&core3}, /*blocks=*/12, /*steps=*/25);
-    const Field3D sig4_blind = ses_shell::ladder_seed(g, 9, kRingR);
+    const Field3D sig4_blind = blind_seed(g, 9);
 
     EXPECT_GT(overlap_sq(sig4_lcao, sig4_exact), 0.75);
     EXPECT_LT(overlap_sq(sig4_blind, sig4_exact), 0.20);

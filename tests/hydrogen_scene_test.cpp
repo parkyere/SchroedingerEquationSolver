@@ -29,7 +29,7 @@ TEST(HydrogenSceneCpu, ARefusedDeviceStagesThePicture) {
     ses_vk::DeviceContext ctx;  // never created
     HydrogenDirector d;
     (void)d.take_volume_dirty();
-    d.init_compute(ctx, false, 0);
+    d.init_compute(ctx, false);
     ASSERT_FALSE(d.gpu_ok());
     EXPECT_EQ(d.psi_staging().size(),
               2u * static_cast<std::size_t>(d.grid().size()));
@@ -70,7 +70,7 @@ struct Rig {
         if (ctx.create(false) != ses_vk::Boot::ok) {
             return false;
         }
-        d.init_compute(ctx, true, 0);
+        d.init_compute(ctx, true);
         for (int f = 0; f < 500 && d.gpu_ok() && !d.scene_ready(); ++f) {
             d.run_frame();
         }
@@ -276,7 +276,7 @@ TEST_F(HydrogenSceneGpu, ASurfaceChosenBeforeInitGetsItsBuffers) {
     HydrogenDirector early;
     early.toggle_view_mode();
     ASSERT_FALSE(early.cloud());
-    early.init_compute(ctx(), true, 0);
+    early.init_compute(ctx(), true);
     ASSERT_TRUE(early.gpu_ok());
     EXPECT_TRUE(early.cloud() || early.surface_vbuf() != nullptr);
     (void)early.take_volume_written();
@@ -289,14 +289,14 @@ TEST_F(HydrogenSceneGpu, AFailedAbsorberIsReported) {
     int begins = 0;
     {
         HydrogenDirector good;
-        begins = begins_in(ctx(), [&] { good.init_compute(ctx(), true, 0); });
+        begins = begins_in(ctx(), [&] { good.init_compute(ctx(), true); });
         ASSERT_TRUE(good.gpu_ok());
         EXPECT_FALSE(has(good.title_text(), "NO ABSORBER"));
         good.release_gpu();
     }
     HydrogenDirector bare;
     ctx().fault.begin_fail_after = begins - 1;  // the mask upload comes last
-    bare.init_compute(ctx(), true, 0);
+    bare.init_compute(ctx(), true);
     ASSERT_EQ(ctx().fault.begin_fail_after, -1);
     ASSERT_TRUE(bare.gpu_ok());
     EXPECT_TRUE(has(bare.title_text(), "NO ABSORBER")) << bare.title_text();
@@ -309,14 +309,14 @@ TEST_F(HydrogenSceneGpu, AFailedDisplayVolumeLeavesTheStagedPictureDue) {
     int begins = 0;
     {
         HydrogenDirector good;
-        good.init_compute(ctx(), true, 0);
+        good.init_compute(ctx(), true);
         ASSERT_TRUE(good.gpu_ok());
         begins = begins_in(ctx(), [&] { good.run_frame(); });
         EXPECT_TRUE(good.gpu_ok());
         good.release_gpu();
     }
     HydrogenDirector d2;
-    d2.init_compute(ctx(), true, 0);
+    d2.init_compute(ctx(), true);
     ASSERT_TRUE(d2.gpu_ok());
     (void)d2.take_volume_dirty();
     ctx().fault.begin_fail_after = begins - 2;  // its layout, then the write

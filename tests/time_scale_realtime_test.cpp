@@ -140,7 +140,7 @@ TEST(HydrogenResetAndRotate, PausedMutationsDirtyTitleUpdatePeakAndSeparateConti
     ses_shell::HydrogenDirector d;
     ses_shell::HydrogenApi* h = d.hydrogen();
     ASSERT_NE(h, nullptr);
-    d.init_compute(ctx, true, 0);
+    d.init_compute(ctx, true);
     if (!d.gpu_ok()) {
         d.release_gpu();
         GTEST_SKIP() << "256^3 GPU engine unavailable";

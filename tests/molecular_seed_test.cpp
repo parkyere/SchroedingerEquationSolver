@@ -1,4 +1,4 @@
-// H2+ MO seeds (symmetry-resolved), random seed, ring-ladder seeds.
+// H2+ MO seeds (symmetry-resolved), random seed.
 // Deflated relax: each irrep seed -> that irrep's LOWEST orbital (symmetry
 // separates sectors; deflation clears the same-irrep tower, hence su/pu
 // deflate against {sg} only).
@@ -18,7 +18,6 @@ import ses.scenario.molecular_seed;
 import ses.field;
 import ses.grid;
 import ses.imaginary_time;
-import ses.lcao;
 import ses.observables;
 import ses.potential;
 import ses.vec;
@@ -32,8 +31,6 @@ using ses::Vec3d;
 using ses_shell::molecular_orbital_seed;
 using ses_shell::MolOrbital;
 using ses_shell::random_molecular_seed;
-
-constexpr double kRingR = ses::kBenzeneRingR;
 
 // n=32: origin at index 16; mirror of i is 32-i (i=0 has none).
 Grid3D grid() {
@@ -208,94 +205,6 @@ TEST(MolecularSeed, SeedsRelaxToTheOrderedH2plusOrbitals) {
     // pi_u KEEPS its axis-containing node through the relax (symmetry).
     const auto [node, bulk] = plane_vs_bulk(pu, 1, 16);
     EXPECT_LT(node, 0.05 * bulk) << "pi_u relaxes with its nodal plane intact";
-}
-
-// Weight of `f` in the mirror-parity sector (sx, sy, sz), signs +-1.
-double sector_weight(Field3D f, int sx, int sy, int sz) {
-    ses::project_mirror_sector(f, {sx, sy, sz});
-    return ses::norm_sq(f);
-}
-
-TEST(LadderSeed, IsRealAndNormalized) {
-    const Grid3D g = grid();
-    const Field3D f = ses_shell::ladder_seed(g, 6, kRingR);
-    EXPECT_NEAR(ses::norm_sq(f), 1.0, 1e-12);
-    for (const std::complex<double>& z : f.data()) {
-        ASSERT_EQ(z.imag(), 0.0);
-    }
-}
-
-TEST(LadderSeed, PopulatesEveryMirrorParitySector) {
-    // z-odd (pi) states and every in-plane symmetry class must be
-    // reachable by imaginary time, for every state index of the ladder.
-    const Grid3D g = grid();
-    for (int k = 0; k < 16; ++k) {
-        const Field3D f = ses_shell::ladder_seed(g, k, kRingR);
-        double total = 0.0;
-        for (int sx : {1, -1}) {
-            for (int sy : {1, -1}) {
-                for (int sz : {1, -1}) {
-                    const double w = sector_weight(f, sx, sy, sz);
-                    EXPECT_GT(w, 5e-4) << "k=" << k << " sector " << sx << sy
-                                       << sz;
-                    total += w;
-                }
-            }
-        }
-        EXPECT_NEAR(total, 1.0, 1e-9);
-    }
-}
-
-TEST(LadderSeed, ConsecutiveStatesGetDifferentSeeds) {
-    const Grid3D g = grid();
-    for (int k = 0; k < 12; ++k) {
-        const Field3D a = ses_shell::ladder_seed(g, k, kRingR);
-        const Field3D b = ses_shell::ladder_seed(g, k + 1, kRingR);
-        EXPECT_LT(std::abs(ses::inner_product(a, b)), 0.9) << "k=" << k;
-    }
-}
-
-
-// z-odd (pi) chain seed: the z-odd part of ladder_seed, normalized.
-TEST(PiSeed, IsRealZOddAndNormalized) {
-    const Grid3D g = grid();
-    for (int j = 0; j < 6; ++j) {
-        const Field3D f = ses_shell::pi_seed(g, j, kRingR);
-        EXPECT_NEAR(ses::norm_sq(f), 1.0, 1e-12) << j;
-        EXPECT_NEAR(ses::mirror_parity(f, 2), -1.0, 1e-12) << j;
-        for (const std::complex<double>& z : f.data()) {
-            ASSERT_EQ(z.imag(), 0.0);
-        }
-    }
-}
-
-TEST(PiSeed, PopulatesEveryZOddSectorAndNoZEvenOne) {
-    const Grid3D g = grid();
-    for (int j = 0; j < 8; ++j) {
-        const Field3D f = ses_shell::pi_seed(g, j, kRingR);
-        double total = 0.0;
-        for (int sx : {1, -1}) {
-            for (int sy : {1, -1}) {
-                const double odd = sector_weight(f, sx, sy, -1);
-                EXPECT_GT(odd, 5e-4)
-                    << "j=" << j << " sector " << sx << sy << "-";
-                EXPECT_LT(sector_weight(f, sx, sy, 1), 1e-24)
-                    << "j=" << j << " sector " << sx << sy << "+";
-                total += odd;
-            }
-        }
-        EXPECT_NEAR(total, 1.0, 1e-9);
-    }
-}
-
-// A quarter turn apart: overlap <= 0.64 (an eighth of a turn: >= 0.82).
-TEST(PiSeed, ConsecutiveRungsGetDifferentSeeds) {
-    const Grid3D g = grid();
-    for (int j = 0; j < 6; ++j) {
-        const Field3D a = ses_shell::pi_seed(g, j, kRingR);
-        const Field3D b = ses_shell::pi_seed(g, j + 1, kRingR);
-        EXPECT_LT(std::abs(ses::inner_product(a, b)), 0.75) << "j=" << j;
-    }
 }
 
 }  // namespace
