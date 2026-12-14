@@ -14,8 +14,8 @@ export import ses.scenario.lattice2d_director;
 import ses.potential;
 import ses.propagator;
 import ses.field;
-import ses.parallel;
 import ses.vk.engine_blobs;
+import ses.wavepacket;
 
 
 // Quantum point contact: transmission staircase vs gap width.
@@ -24,22 +24,48 @@ import ses.vk.engine_blobs;
 
 export namespace ses_shell {
 
-// half-cosine lip on gap edges (raw corners -> Gibbs fringes).
+// Wall height (0..1) at distance ay from the axis of a gap of width w:
+// half-cosine lip on the edges (raw corners -> Gibbs fringes).
+inline double qpc_wall_fraction(double ay, double w, double lip) {
+    if (ay < 0.5 * w) {
+        return 0.0;
+    }
+    if (ay < 0.5 * w + lip) {
+        const double t = (ay - 0.5 * w) / lip;
+        const double s = std::sin(0.5 * std::numbers::pi * t);
+        return s * s;
+    }
+    return 1.0;
+}
+
+// Even transverse modes of the gap below energy e (Sturm: the zeros of the even
+// solution at e). The lip widens the gap: floor(w k0 / pi) opens 0.72 bohr late.
+inline int qpc_even_channels(double w, double v0, double lip, double e) {
+    constexpr double h = 0.01;
+    const auto curvature = [&](double y) {
+        return 2.0 * h * h * (v0 * qpc_wall_fraction(y, w, lip) - e);
+    };
+    double prev = 1.0;
+    double cur = 1.0 + 0.5 * curvature(0.0);
+    int zeros = 0;
+    const int n = static_cast<int>((0.5 * w + lip + 2.0) / h);
+    for (int i = 1; i < n; ++i) {
+        const double next = (2.0 + curvature(i * h)) * cur - prev;
+        if ((next < 0.0) != (cur < 0.0)) {
+            ++zeros;
+        }
+        prev = cur;
+        cur = next;
+    }
+    return zeros;
+}
+
 inline std::vector<double> qpc_potential(const ses::Grid3D& g, double w,
                                          double wall_lo, double wall_hi,
                                          double v0, double lip) {
     std::vector<double> v(static_cast<std::size_t>(g.size()), 0.0);
-    const double pi = std::numbers::pi;
     for (int j = 0; j < g.y.n; ++j) {
-        const double ay = std::abs(g.y.coord(j));
-        double f = 1.0;
-        if (ay < 0.5 * w) {
-            f = 0.0;
-        } else if (ay < 0.5 * w + lip) {
-            const double t = (ay - 0.5 * w) / lip;
-            const double s = std::sin(0.5 * pi * t);
-            f = s * s;
-        }
+        const double f = qpc_wall_fraction(std::abs(g.y.coord(j)), w, lip);
         if (f <= 0.0) {
             continue;
         }
@@ -58,7 +84,7 @@ constexpr int kQp2dN = 512;
 constexpr int kQp2dNz = 4;
 constexpr double kQp2dZHalf = 2.0;
 constexpr double kQp2dDt = 0.01;
-constexpr double kQp2dK0 = 1.0;      // lambda/2 = pi: mode thresholds
+constexpr double kQp2dK0 = 1.0;      // even modes open at w = 2.42, 8.70
 constexpr double kQp2dWallLo = 0.0;
 constexpr double kQp2dWallHi = 1.5;
 constexpr double kQp2dWallV = 40.0;
@@ -68,7 +94,7 @@ constexpr double kQp2dGapMin = 1.0;
 constexpr double kQp2dGapMax = 10.0;
 constexpr double kQp2dLaunchX = -18.0;
 constexpr double kQp2dSigX = 4.0;
-constexpr double kQp2dSigY = 10.0;   // WIDE front: many-mode illumination
+constexpr double kQp2dSigY = 10.0;   // WIDE front, even in y: feeds the odd n only
 constexpr double kQp2dCapW = 5.0;
 constexpr double kQp2dCapW0 = 4.0;
 constexpr int kQp2dStepsPerTick = 16;
@@ -81,32 +107,13 @@ public:
         : Lattice2DDirectorBase(kQp2dBox, kQp2dN, kQp2dNz, kQp2dZHalf) {
         cap_ = ses::quadratic_cap_mask(phys_grid_, kQp2dCapW, kQp2dCapW0,
                                        kQp2dDt);
+        tally_w_ = build_tally_weights();
         rebuild_prop();
         fire();
     }
 
-    // B = 0 spectral scene: GPU runs the split-operator Engine at nz = 1 (VkFFT
-    // 2D) with batched pre-absorber weighted-norm CAP tallying + CAP damping on
-    // the device (one submission per frame instead of per-step PCIe roundtrips).
-    void init_compute(ses_vk::DeviceContext& ctx, bool device_ok,
-                      std::int64_t /*free_vram*/) override {
-        compute_attempted_ = true;
-        if (device_ok &&
-            eng_.initialize(ctx, phys_grid_, ses_vk::engine_blobs(kQp2dN),
-                            v_, kQp2dDt, psi_.data())) {
-            eng_ok_ = eng_.set_absorber(cap_) &&
-                      eng_.set_tally_weights(build_tally_weights());
-            if (!eng_ok_) {
-                eng_.destroy();
-            }
-        }
-        eng_dirty_ = false;
-    }
-    void release_gpu() override {
-        eng_.destroy();
-        eng_ok_ = false;
-        eng_dirty_ = true;
-    }
+    void release_gpu() override { gpu_.leave(); }
+    bool steps_on_gpu() const override { return gpu_.active; }
 
     QpcApi* qpc() override { return this; }
 
@@ -118,26 +125,19 @@ public:
     }
     double gap() const override { return gap_; }
     void fire() override {
-        ses::parallel_for(kQp2dN, [&](int j) {
-            const double y = phys_grid_.y.coord(j);
-            for (int i = 0; i < kQp2dN; ++i) {
-                const double x = phys_grid_.x.coord(i);
-                const double dx = x - kQp2dLaunchX;
-                psi_(i, j, 0) =
-                    std::exp(-dx * dx / (4.0 * kQp2dSigX * kQp2dSigX) -
-                             y * y / (4.0 * kQp2dSigY * kQp2dSigY)) *
-                    std::polar(1.0, kQp2dK0 * x);
-            }
-        });
-        ses::normalize(psi_);
+        psi_ = ses::gaussian_wavepacket(
+            phys_grid_, ses::Vec3d{kQp2dLaunchX, 0.0, 0.0},
+            ses::Vec3d{kQp2dSigX, kQp2dSigY, 1.0},
+            ses::Vec3d{kQp2dK0, 0.0, 0.0});
         transmitted_ = 0.0;
         disp_peak_ = 0.0;
-        eng_dirty_ = true;  // psi_ edited on the CPU: re-upload before stepping
+        gpu_.dirty = true;
         mark_fired();
     }
     double transmitted() const override { return transmitted_; }
     int open_channels() const override {
-        return static_cast<int>(gap_ * kQp2dK0 / std::numbers::pi);
+        return qpc_even_channels(gap_, kQp2dWallV, kQp2dLip,
+                                 0.5 * kQp2dK0 * kQp2dK0);
     }
 
     void reset_simulation() override { fire(); }
@@ -154,61 +154,51 @@ public:
     int steps_per_tick() const override { return kQp2dStepsPerTick; }
 
     // ---- STM-style surface display ----
-    bool cloud() const override { return false; }
-    double default_camera_azimuth() const override { return 0.35; }
-    double default_camera_elevation() const override { return 0.95; }
     double default_camera_distance() const override { return 110.0; }
 
     int overlay_curve_count() const override { return 1; }
     OverlayCurve overlay_curve(int /*i*/) const override {
-        return {wall_curve_.data(),
-                static_cast<int>(wall_curve_.size() / 3),
-                1.0f, 0.30f, 0.25f, 0.55f, true};
+        return {.xyz = wall_curve_.data(),
+                .count = static_cast<int>(wall_curve_.size() / 3),
+                .r = 1.0f, .g = 0.30f, .b = 0.25f, .a = 0.55f,
+                .fill = true};
     }
 
     std::string title_text() override {
         return strf(
             "Quantum point contact  |  t = {:.1f} au  gap = {:.1f} "
-            "(lambda/2 = {:.2f}, channels {})  transmitted {:.1f}%  "
+            "(lambda/2 = {:.2f}, even channels {})  transmitted {:.1f}%  "
             "keys: 2 fire",
             sim_time_, gap_, std::numbers::pi / kQp2dK0,
             open_channels(), 100.0 * transmitted_);
     }
 
 protected:
+    // B = 0 spectral scene: the split-operator Engine at nz = 1 (VkFFT 2D).
+    void do_init_compute(ses_vk::DeviceContext& ctx, bool device_ok) override {
+        gpu_.adopt(device_ok &&
+                   gpu_.engine.initialize(ctx, phys_grid_,
+                                          ses_vk::engine_blobs(kQp2dN), v_,
+                                          kQp2dDt, psi_.data()) &&
+                   gpu_.engine.set_absorber(cap_) &&
+                   gpu_.engine.set_tally_weights(tally_w_));
+        gpu_.dirty = false;  // initialize() uploaded the current psi_
+    }
+
     void rebuild_display() override {
         rebuild_surface(psi_, kQp2dSurfH, kQp2dMeshStride);
     }
 
-    // Right-of-wall CAP absorption tallied as transmitted fraction. On the GPU,
-    // step_and_tally batches all `n` Strang steps, pre-absorber weighted-norm
-    // tallies, and CAP damping into a single submission, followed by one
-    // end-of-frame readback for surface meshing; any failure leaves psi_ at the
-    // last known-good state and finishes on the CPU.
+    // transmitted_ = what the CAP right of the wall takes, tallied before each
+    // damping; one readback per batch.
     void do_steps(int n) override {
-        if (eng_ok_ && eng_.device_lost()) {
-            eng_ok_ = false;
-        }
-        if (eng_ok_ && eng_dirty_) {
-            if (eng_.upload_state(psi_.data())) {
-                eng_dirty_ = false;
-            } else {
-                eng_ok_ = false;
-            }
-        }
-        bool stepped = false;
-        if (eng_ok_) {
-            double gained = 0.0;
-            if (eng_.step_and_tally(n, {.absorb = true}, &gained) &&
-                eng_.readback(rb_)) {
-                unpack_interleaved(rb_.data(), psi_.data());
-                transmitted_ += gained;
-                stepped = true;
-            } else {
-                eng_ok_ = false;
-            }
-        }
-        if (!stepped) {
+        double gained = 0.0;
+        if (gpu_.run(psi_, [&] {
+                return gpu_.engine.step_and_tally(n, {.absorb = true},
+                                                  &gained);
+            })) {
+            transmitted_ += gained;
+        } else {
             for (int s = 0; s < n; ++s) {
                 prop_->step(psi_, 1);
                 apply_cap_and_tally();
@@ -219,8 +209,7 @@ protected:
 
 private:
     std::vector<double> build_tally_weights() const {
-        const double cell = phys_grid_.x.spacing() * phys_grid_.y.spacing() *
-                            phys_grid_.z.spacing();
+        const double cell = phys_grid_.cell_volume();
         std::vector<double> w(cap_.size(), 0.0);
         for (int j = 0; j < kQp2dN; ++j) {
             const std::size_t row = static_cast<std::size_t>(j) * kQp2dN;
@@ -235,19 +224,10 @@ private:
         return w;
     }
     void apply_cap_and_tally() {
-        const double cell = phys_grid_.x.spacing() * phys_grid_.y.spacing() *
-                            phys_grid_.z.spacing();
         double gained = 0.0;
-        for (int j = 0; j < kQp2dN; ++j) {
-            const std::size_t row = static_cast<std::size_t>(j) * kQp2dN;
-            for (int i = 0; i < kQp2dN; ++i) {
-                const std::size_t c = row + static_cast<std::size_t>(i);
-                const double m = cap_[c];
-                if (m < 1.0 && phys_grid_.x.coord(i) > kQp2dWallHi) {
-                    gained += std::norm(psi_.data()[c]) * (1.0 - m * m) * cell;
-                }
-                psi_.data()[c] *= m;
-            }
+        for (std::size_t c = 0; c < cap_.size(); ++c) {
+            gained += std::norm(psi_.data()[c]) * tally_w_[c];
+            psi_.data()[c] *= cap_[c];
         }
         transmitted_ += gained;
     }
@@ -257,12 +237,7 @@ private:
                            kQp2dWallV, kQp2dLip);
         prop_ = std::make_unique<ses::SplitOperator3D>(phys_grid_, v_,
                                                        kQp2dDt);
-        // Gap changed: refresh the GPU potential, or the GPU would keep
-        // stepping the old gap -- then the CPU propagator takes over (psi_ is
-        // read back every step), as billiard does.
-        if (eng_ok_ && !eng_.set_potential(v_)) {
-            eng_ok_ = false;
-        }
+        gpu_.update([&] { return gpu_.engine.set_potential(v_); });
         wall_curve_.clear();
         strip_wall_quad(wall_curve_, kQp2dWallLo, kQp2dWallHi, -kQp2dBox,
                         -0.5 * gap_);
@@ -272,11 +247,9 @@ private:
 
     std::vector<double> v_;
     std::vector<double> cap_;
+    std::vector<double> tally_w_;  // share of |psi|^2 the right CAP takes per step
     std::unique_ptr<ses::SplitOperator3D> prop_;  // CPU fallback
-    ses_vk::Engine eng_;                          // GPU: planar split-operator
-    bool eng_ok_ = false;
-    bool eng_dirty_ = true;
-    std::vector<float> rb_;                        // readback scratch
+    PlanarEngine<ses_vk::Engine> gpu_;            // planar split-operator
     std::vector<float> wall_curve_;
     double gap_ = kQp2dGap;
     double transmitted_ = 0.0;

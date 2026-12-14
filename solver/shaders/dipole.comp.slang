@@ -17,22 +17,22 @@ struct Params {
 };
 [[vk::binding(1, 0)]] ConstantBuffer<Params, Std140DataLayout> params;
 
-groupshared Complex sx[256];
-groupshared Complex sy[256];
-groupshared Complex sz[256];
+groupshared Complex sx[REDUCE_LANES];
+groupshared Complex sy[REDUCE_LANES];
+groupshared Complex sz[REDUCE_LANES];
 
 [shader("compute")]
-[numthreads(256, 1, 1)]
+[numthreads(REDUCE_LANES, 1, 1)]
 void main(uint3 gid : SV_DispatchThreadID,
           uint tid : SV_GroupIndex,
           uint3 grp : SV_GroupID) {
-    uint stride = WorkgroupCount().x * 256u;
+    uint stride = WorkgroupCount().x * REDUCE_LANES;
     Complex ax = Complex(0.0, 0.0);
     Complex ay = Complex(0.0, 0.0);
     Complex az = Complex(0.0, 0.0);
     for (uint idx = gid.x; idx < params.n; idx += stride) {
         Complex c = mul_conj(fto[idx], ffrom[idx]);
-        int3 ijk = unflatten_moddiv(idx, params.nx, params.ny);
+        int3 ijk = unflatten_pow2(idx, params.nx, params.ny);
         float3 r = cell_pos(ijk, params.box_min.xyz, params.cell_h.xyz);
         ax = ax + c * r.x;
         ay = ay + c * r.y;
@@ -43,7 +43,7 @@ void main(uint3 gid : SV_DispatchThreadID,
     sz[tid] = az;
 #define DIP_FOLD(a, b) \
     { sx[a] = sx[a] + sx[b]; sy[a] = sy[a] + sy[b]; sz[a] = sz[a] + sz[b]; }
-    REDUCE_FOLD_256(DIP_FOLD, tid);
+    REDUCE_FOLD(DIP_FOLD, tid);
     if (tid == 0u) {
         uint g = grp.x;
         partials[6u * g + 0u] = sx[0].re;

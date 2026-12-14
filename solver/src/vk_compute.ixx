@@ -1,12 +1,14 @@
 module;
 #include <volk.h>
 #include <atomic>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
 #include <source_location>
+#include <span>
 #include <vector>
 export module ses.vk.compute;
 export import ses.vk.device;
@@ -22,11 +24,10 @@ export import ses.vk.device;
 
 export namespace ses_vk {
 
-// Contract: every element-wise 1D compute shader declares local_size_x =
-// kWorkgroupSize (spin_fused_gate and the spin_mf_* site kernels use
-// kFusedWorkgroup) and is dispatched via group_count with that constant.
-// Nothing reads the SPIR-V local size back: a shader-side numthreads change
-// must be mirrored here by hand, or it silently mis-dispatches.
+// Hand mirrors of the shaders' numthreads, for callers that size a dispatch
+// with group_count: a stale one silently mis-dispatches. Element-wise 1D
+// kernels declare kWorkgroupSize, spin_fused_gate and spin_mf_* kFusedWorkgroup.
+// Kernel::dispatch_1d reads the SPIR-V instead and needs neither.
 inline constexpr std::uint32_t kWorkgroupSize = 256;
 inline constexpr std::uint32_t kFusedWorkgroup = 64;
 inline constexpr std::uint64_t kFenceTimeoutNs = 10ull * 1000 * 1000 * 1000;
@@ -42,6 +43,32 @@ struct BindingDesc {
     VkDescriptorType type;
 };
 
+// x of the module's OpExecutionMode LocalSize; 0 = it has none.
+inline std::uint32_t spirv_local_size_x(std::span<const unsigned char> spv) {
+    constexpr std::size_t kHeaderWords = 5;
+    constexpr std::uint32_t kOpExecutionMode = 16;
+    constexpr std::uint32_t kLocalSize = 17;
+    const auto word = [&spv](std::size_t i) {
+        std::uint32_t w = 0;
+        std::memcpy(&w, spv.data() + i * sizeof(w), sizeof(w));
+        return w;
+    };
+    const std::size_t words = spv.size() / sizeof(std::uint32_t);
+    std::size_t i = kHeaderWords;
+    while (i + 3 < words) {
+        const std::uint32_t op = word(i) & 0xffffu;
+        const std::uint32_t length = word(i) >> 16;
+        if (op == kOpExecutionMode && word(i + 2) == kLocalSize) {
+            return word(i + 3);
+        }
+        if (length == 0) {
+            break;  // malformed
+        }
+        i += length;
+    }
+    return 0;
+}
+
 class Kernel {
 public:
     Kernel() = default;
@@ -50,14 +77,28 @@ public:
 
     [[nodiscard]] bool create(DeviceContext& ctx, const unsigned char* spv,
                 std::size_t spv_size, std::initializer_list<BindingDesc> spec) {
-        if (spv == nullptr || spv_size == 0 || (spv_size % 4u) != 0u) {
+        if (spv == nullptr) {
+            spv_size = 0;
+        }
+        return create(ctx, std::span<const unsigned char>{spv, spv_size}, spec);
+    }
+
+    [[nodiscard]] bool create(DeviceContext& ctx,
+                              std::span<const unsigned char> spv,
+                              std::initializer_list<BindingDesc> spec) {
+        if (spv.empty() || (spv.size() % 4u) != 0u) {
             std::fprintf(stderr, "vk: invalid SPIR-V blob\n");
+            return false;
+        }
+        local_size_x_ = spirv_local_size_x(spv);
+        if (local_size_x_ == 0) {
+            std::fprintf(stderr, "vk: compute SPIR-V declares no LocalSize\n");
             return false;
         }
         VkShaderModuleCreateInfo smci{};
         smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-        smci.codeSize = spv_size;
-        smci.pCode = reinterpret_cast<const std::uint32_t*>(spv);
+        smci.codeSize = spv.size();
+        smci.pCode = reinterpret_cast<const std::uint32_t*>(spv.data());
         if (vkCreateShaderModule(ctx.device, &smci, nullptr, &module_) !=
             VK_SUCCESS) {
             std::fprintf(stderr, "vk: shader module create failed\n");
@@ -145,7 +186,13 @@ public:
                                 1, &set, 1, &dynamic_offset);
     }
 
+    // One thread per element of 0..n-1 (the shader's numthreads is (x, 1, 1)).
+    void dispatch_1d(VkCommandBuffer cb, std::uint64_t n) const {
+        vkCmdDispatch(cb, group_count(n, local_size_x_), 1, 1);
+    }
+
 private:
+    std::uint32_t local_size_x_ = 1;
     VkShaderModule module_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout dsl_ = VK_NULL_HANDLE;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
@@ -206,6 +253,7 @@ public:
     void write_image(DeviceContext& ctx, VkDescriptorSet set,
                      std::uint32_t binding, VkImageView view,
                      VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL) {
+        assert(view != VK_NULL_HANDLE);
         const VkDescriptorImageInfo info{VK_NULL_HANDLE, view, layout};
         VkWriteDescriptorSet w{};
         w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -222,6 +270,7 @@ public:
                        VkSampler sampler,
                        VkImageLayout layout =
                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        assert(view != VK_NULL_HANDLE);
         const VkDescriptorImageInfo info{sampler, view, layout};
         VkWriteDescriptorSet w{};
         w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -318,37 +367,32 @@ public:
     VkCommandBuffer cb() const { return cb_; }
 
     // Default source_location captures the caller, so a failure names which op hung.
-    bool submit_and_wait(
+    [[nodiscard]] bool submit_and_wait(
         DeviceContext& ctx,
         std::source_location loc = std::source_location::current()) {
         if (ctx.device_lost) {
             return false;
         }
-        const VkResult er = vkEndCommandBuffer(cb_);
-        if (er != VK_SUCCESS) {
-            std::fprintf(stderr, "vk: end command buffer %s in %s (%s:%u)\n",
-                         vk_result_str(er), loc.function_name(), loc.file_name(),
+        const auto fail = [&](const char* what, const char* why) {
+            std::fprintf(stderr, "vk: %s %s in %s (%s:%u)\n", what, why,
+                         loc.function_name(), loc.file_name(),
                          static_cast<unsigned>(loc.line()));
             ctx.device_lost = true;
             return false;
+        };
+        const VkResult er = vkEndCommandBuffer(cb_);
+        if (er != VK_SUCCESS) {
+            return fail("end command buffer", vk_result_str(er));
         }
         // Seam: the cb is ended but never submitted -- exactly a failed
         // vkQueueSubmit (same latch, same return; the pool reset on the next
         // begin retires the orphaned recording).
         if (ctx.fault.take_submit()) {
-            std::fprintf(stderr, "vk: INJECTED submit failure in %s (%s:%u)\n",
-                         loc.function_name(), loc.file_name(),
-                         static_cast<unsigned>(loc.line()));
-            ctx.device_lost = true;
-            return false;
+            return fail("INJECTED submit", "failure");
         }
         const VkResult fr = vkResetFences(ctx.device, 1, &fence_);
         if (fr != VK_SUCCESS) {
-            std::fprintf(stderr, "vk: fence reset %s in %s (%s:%u)\n",
-                         vk_result_str(fr), loc.function_name(), loc.file_name(),
-                         static_cast<unsigned>(loc.line()));
-            ctx.device_lost = true;
-            return false;
+            return fail("fence reset", vk_result_str(fr));
         }
         VkSubmitInfo si{};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -356,20 +400,12 @@ public:
         si.pCommandBuffers = &cb_;
         const VkResult sr = vkQueueSubmit(queue_, 1, &si, fence_);
         if (sr != VK_SUCCESS) {
-            std::fprintf(stderr, "vk: queue submit %s in %s (%s:%u)\n",
-                         vk_result_str(sr), loc.function_name(), loc.file_name(),
-                         static_cast<unsigned>(loc.line()));
-            ctx.device_lost = true;
-            return false;
+            return fail("queue submit", vk_result_str(sr));
         }
         const VkResult wr = vkWaitForFences(ctx.device, 1, &fence_, VK_TRUE,
                                             kFenceTimeoutNs);
         if (wr != VK_SUCCESS) {
-            std::fprintf(stderr, "vk: fence wait %s in %s (%s:%u)\n",
-                         vk_result_str(wr), loc.function_name(), loc.file_name(),
-                         static_cast<unsigned>(loc.line()));
-            ctx.device_lost = true;
-            return false;
+            return fail("fence wait", vk_result_str(wr));
         }
         return true;
     }
@@ -522,13 +558,15 @@ enum class CopyDir { to_device, to_host };
     return shot.submit_and_wait(ctx, loc);
 }
 
-// Image layout transition (one mip, one layer, color aspect), synchronization2.
+// Image layout transition (one mip, one layer), synchronization2.
 inline void image_layout_barrier(VkCommandBuffer cb, VkImage img,
                                  VkImageLayout from, VkImageLayout to,
                                  VkPipelineStageFlags2 src_stage,
                                  VkAccessFlags2 src_access,
                                  VkPipelineStageFlags2 dst_stage,
-                                 VkAccessFlags2 dst_access) {
+                                 VkAccessFlags2 dst_access,
+                                 VkImageAspectFlags aspect =
+                                     VK_IMAGE_ASPECT_COLOR_BIT) {
     VkImageMemoryBarrier2 ib{};
     ib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
     ib.srcStageMask = src_stage;
@@ -540,7 +578,7 @@ inline void image_layout_barrier(VkCommandBuffer cb, VkImage img,
     ib.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     ib.image = img;
-    ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    ib.subresourceRange = {aspect, 0, 1, 0, 1};
     VkDependencyInfo dep{};
     dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
     dep.imageMemoryBarrierCount = 1;

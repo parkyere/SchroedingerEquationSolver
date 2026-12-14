@@ -78,8 +78,8 @@ inline JumpResult quantum_jump(Field3D& psi, const Field3D& excited, const Field
     return JumpResult{false, p};
 }
 
-// CPU oracle for the no-jump H_eff damping; HydrogenDirector::apply_mcwf_damping
-// re-derives it on the grid state.
+// CPU oracle for the no-jump H_eff damping. On the grid state:
+// HydrogenDirector::apply_mcwf_damping, BaseDirector::apply_no_jump_damping.
 inline std::vector<std::complex<double>> nojump_damped_amplitudes(
     const std::vector<std::complex<double>>& c, const std::vector<double>& gamma,
     double dt) {

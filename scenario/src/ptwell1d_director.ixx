@@ -31,7 +31,8 @@ constexpr double kPt1dK0 = 0.5;
 constexpr double kPt1dLaunchX = -30.0;
 constexpr double kPt1dSigma = 5.0;
 constexpr double kPt1dDt = 0.04;
-constexpr double kPt1dAbsorb = 10.0;
+constexpr double kPt1dAbsorb = 15.0;   // Bohr
+constexpr double kPt1dAbsorbW0 = 0.2;  // Ha
 constexpr double kPt1dRScale = 60.0;
 constexpr double kPt1dEScale = 13.0;
 constexpr double kPt1dYClamp = kNoYClamp;
@@ -43,7 +44,8 @@ public:
                          ses::poschl_teller_potential(scene_grid(), kPt1dV0,
                                                       kPt1dA),
                          kPt1dDt, kPt1dRScale, kPt1dEScale, kPt1dYClamp) {
-        set_mask(ses::absorbing_mask(grid1d_, kPt1dAbsorb));
+        set_mask(ses::box_cap_mask(grid1d_, kPt1dAbsorb, kPt1dAbsorbW0,
+                                   kPt1dDt));
         launch();
     }
 
@@ -93,9 +95,9 @@ protected:
         if (++probe_phase_ % 8 != 0) {
             return;
         }
-        // Freeze R before the absorber: masking (psi *= mask) is non-unitary
-        // and manufactures spurious k < 0 sidebands (~3%, blows the 5e-3
-        // contract); the -15 keeps the guard 15 Bohr clear of the ramp.
+        // Freeze R 15 Bohr before the absorber: eating the transmitted packet
+        // shrinks tot and inflates neg / tot (square well 0.42 -> 0.48 by
+        // t = 150). The CAP's own k < 0 sideband is < 1e-5 there.
         const double guard = kPt1dBox - kPt1dAbsorb - 15.0;
         if (ses::probability_in_range(psi_, -guard, guard) <= 1.0 - 1e-3) {
             return;
@@ -130,7 +132,6 @@ private:
         r_now_ = 0.0;
         r_max_ = 0.0;
         probe_phase_ = 0;
-        title_dirty_ = true;
     }
 
     bool square_ = false;

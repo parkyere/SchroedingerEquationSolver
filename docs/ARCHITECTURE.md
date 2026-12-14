@@ -59,8 +59,8 @@ research-grade mean-field (DFT) project. We stay single-electron on purpose.
   the Schrodinger GPGPU library: framework-free Vulkan 1.3 on top of `core`
   plus vendored infrastructure only (volk, VMA, VkFFT, offline-baked Slang
   kernels). It links no windowing at all — proven by `sesolver_vkcheck`,
-  which drives its kernels and engine paths (`flow_velocity` aside) against
-  the CPU double core inside ctest, on machines with no SDL installed.
+  which drives its kernels and engine paths against the CPU double core
+  inside ctest, on machines with no SDL installed.
 - **`viz/`** (`ses_viz`, `ses.vk.render/present/...`) is the raw-Vulkan scene
   renderer (volume raymarch, HDR post chain, overlays, marker spheres) and
   the swapchain presenter. It rides the solver's device and knows nothing
@@ -107,8 +107,9 @@ Contracts every family obeys:
   real-time dynamics) is decoupled from display `time_scale` and runs dedicated
   multi-step solver batches per frame.
 - **Real time = x1:** `ScenarioDirector::set_real_time()` is a non-virtual
-  NVI wrapper — `do_set_real_time()` then `set_time_scale(1)` — so every
-  route back to real time structurally clears the dial.
+  NVI wrapper — `do_set_real_time()` then `set_time_scale(1)` — so the user's
+  Real time command always clears the dial. An internal return (a relax that
+  completes, a jump) keeps it.
 - **Scene props are renderer-only hints** (marker spheres, overlay curves,
   boot camera); physics never reads them.
 
@@ -169,7 +170,8 @@ Strang tables:
   a fixed post-collapse imaginary-time flush (cusp-junk removal, contract
   in `tests/eigenstate_flush_test.cpp`). Between jumps, optional MCWF
   no-jump damping. One shared display-acceleration factor keeps relative
-  lifetimes physical. Emission rules are hydrogen-only by policy.
+  lifetimes physical. The emission core lives in `BaseDirector` (hydrogen and
+  the 3D trap); the spectrometer strip is hydrogen-only.
 
 ## Reuse boundary (purist reinvention)
 
@@ -210,14 +212,13 @@ Explicitly *not* reused: GLM, Qt, FFTW, Eigen/BLAS/LAPACK, OpenMP.
   math is pinned by CPU tests, the fragment shader transcribes it line by
   line; the phase colormap is baked to a LUT from the tested formula).
 - **Determinism:** CPU parallelism is the project-owned `ses.parallel` pool —
-  chunk boundaries depend only on `n`, reduction partials combine in fixed
-  order, so threaded results are bitwise identical to serial for any worker
-  count. (OpenMP is gone: MSVC miscompiles `#pragma omp` inside exported
+  chunk boundaries depend only on `n` and reduction partials combine in fixed
+  order, so results are bitwise identical for any worker count. Disjoint
+  writes also equal the serial loop; a `parallel_sum` is its chunk-order sum. (OpenMP is gone: MSVC miscompiles `#pragma omp` inside exported
   module functions.)
 - **MSVC modules footguns (load-bearing):** function-local statics must live
-  in NON-inline module functions (the pool accessor), and hot classes define
-  members OUT of class in the interface (PeierlsLattice2D) — inline
-  definitions instantiate per importing TU and broke both.
+  in NON-inline module functions (the pool accessor, `ses.parallel` `pool()`):
+  an inline one is duplicated per importing TU.
 - **Grid contract:** uniform periodic grids (`xmax` aliases `xmin`), 3D flat
   layout x-fastest — FFT-contiguous lines and tight GPU 3D-texture uploads.
 - **Never** `-ffast-math` / `/fp:fast`; FMA contraction stays off so the
@@ -235,12 +236,11 @@ Explicitly *not* reused: GLM, Qt, FFTW, Eigen/BLAS/LAPACK, OpenMP.
   translation invariant under any diagonal V — its own aliasing egg-boxes
   ~12-16 mHa until the state is propagated. Radial solves feed bare
   `-Z/r` and reproduce the textbook spectrum. Softening instead would push
-  `E(1s)` from -13.6 eV up to ~-9 eV. **No soft-Coulomb anywhere** (a
-  standing project rule).
-- **VRAM policy:** resident-state precision (fp32 vs fp16) is a pure-integer
-  decision (`ses.vram_budget`) from the `VK_EXT_memory_budget` probe
-  (`ses.vk.vram_probe`); an unmeasurable budget never silently degrades —
-  it keeps fp32, and audit-critical states are exempt from fp16.
+  `E(1s)` from -13.6 eV up to ~-9 eV. **No soft-Coulomb in any scene**
+  (a standing project rule; vkcheck fixtures and the bench still use it).
+- **VRAM policy:** every resident state is fp32. `ses.vram_budget` (the fp32 /
+  fp16 decision from the `VK_EXT_memory_budget` probe) has no production user
+  left (REVIEW_BACKLOG).
 
 ## Validation strategy
 
@@ -258,9 +258,9 @@ analytic oracle as its red test:
   compares the `ses_solver` kernels and engine paths against the CPU double
   core with fp32 tolerances. Run with `SES_VK_VALIDATION=1` and the layer on
   the loader path (README, Build) it also fails on any validation-layer
-  error; the ctest entry sets neither. A solver kernel lands together with
-  its vkcheck comparison — the GPU analogue of red/green. Not covered yet:
-  `flow_velocity` and the `ses_viz` render kernels (accum, bloom, compose,
+  error or a missing layer; the ctest entry sets neither. A solver kernel
+  lands together with its vkcheck comparison — the GPU analogue of red/green.
+  Not covered yet: the `ses_viz` render kernels (accum, bloom, compose,
   occupancy, shadow, particles).
 - **Scene behavior:** every scene regresses headlessly through the app's
   `--selftest-*` arcs (`--help` lists them). Arcs are condition-polled and

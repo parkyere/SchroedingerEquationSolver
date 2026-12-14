@@ -16,12 +16,18 @@ export namespace ses_shell {
 class Scheduler {
 public:
     void after(std::uint64_t delay_ms, std::function<void()> fn) {
-        entries_.push_back({next_id_++, now_ + delay_ms, 0, std::move(fn)});
+        entries_.push_back(Entry{.id = next_id_++,
+                                 .due = now_ + delay_ms,
+                                 .period_ms = 0,
+                                 .fn = std::move(fn)});
     }
 
     int every(std::uint64_t period_ms, std::function<void()> fn) {
         const int id = next_id_++;
-        entries_.push_back({id, now_ + period_ms, period_ms, std::move(fn)});
+        entries_.push_back(Entry{.id = id,
+                                 .due = now_ + period_ms,
+                                 .period_ms = period_ms,
+                                 .fn = std::move(fn)});
         return id;
     }
 

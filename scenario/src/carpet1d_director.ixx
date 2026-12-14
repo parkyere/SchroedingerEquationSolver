@@ -57,24 +57,13 @@ public:
 
     CarpetApi* carpet() override { return this; }
 
-    // Pure 1D CPU ring propagator: skip unused 2D GPU lattice pipeline setup.
-    void init_compute(ses_vk::DeviceContext&, bool, std::int64_t) override {
-        compute_attempted_ = true;
-    }
-    void release_gpu() override {}
-
     // ---- CarpetApi ----
     void refire() override { fire(); }
     double revival_time() const override {
         return carpet_revival_time(2.0 * kCp1dHalf);
     }
     double revival_overlap() const override {
-        std::complex<double> ov{};
-        for (int i = 0; i < kCp1dN; ++i) {
-            ov += std::conj(init_[i]) * psi1d_[i];
-        }
-        ov *= grid1d_.spacing();
-        return std::norm(ov);
+        return std::norm(ses::inner_product(init_, psi1d_));
     }
     double mid_scramble_max() const override { return mid_max_; }
     double best_revival() const override { return best_; }
@@ -92,9 +81,6 @@ public:
     int steps_per_tick() const override { return kCp1dStepsPerTick; }
 
     // ---- carpet display (mesh path; corral rule) ----
-    bool cloud() const override { return false; }
-    double default_camera_azimuth() const override { return 0.35; }
-    double default_camera_elevation() const override { return 0.95; }
     double default_camera_distance() const override { return 75.0; }
 
     std::string title_text() override {

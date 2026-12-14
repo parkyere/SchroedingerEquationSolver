@@ -1,6 +1,8 @@
 // Instanced unit-sphere glass-shell markers: binding 0 carries unit-sphere
 // position and normal; binding 1 carries per-instance {center.xyz, radius}
-// and {rgb, opacity}. Ubo byte-matches marker.frag's UBO.
+// and {rgb, opacity}.
+import mesh_ubo;
+
 struct VSIn {
     [[vk::location(0)]] float3 unit_pos : POSITION;
     [[vk::location(1)]] float3 normal   : NORMAL;
@@ -14,11 +16,7 @@ struct VSOut {
     [[vk::location(2)]] float4 v_color : TEXCOORD2;
 };
 
-struct Ubo {
-    float4x4 mvp;
-    float4 eye;
-};
-[[vk::binding(0, 0)]] ConstantBuffer<Ubo, Std140DataLayout> ubo;
+[[vk::binding(0, 0)]] ConstantBuffer<MeshUbo, Std140DataLayout> ubo;
 
 [shader("vertex")]
 VSOut main(VSIn input) {

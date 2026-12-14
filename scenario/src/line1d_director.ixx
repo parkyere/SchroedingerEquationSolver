@@ -99,10 +99,6 @@ public:
     bool solving() const override { return false; }
     bool scene_ready() const override { return true; }
 
-    void set_time_scale(int scale) override {
-        time_scale_ = clamp_time_scale(scale);
-    }
-    int time_scale() const override { return time_scale_; }
     double sim_time() const override { return sim_time_; }
     double sim_dt() const override { return dt_; }
 
@@ -131,25 +127,27 @@ public:
 
     int marker_count() const override { return 0; }
 
-    int overlay_curve_count() const override { return 4; }
+    int overlay_curve_count() const override { return kBaseCurves; }
     OverlayCurve overlay_curve(int i) const override {
         switch (i) {
             case 0:
-                return {plane_quad_.data(), 4, 0.45f, 0.55f, 0.75f, 0.07f,
-                        true};
+                return {.xyz = plane_quad_.data(), .count = 4,
+                        .r = 0.45f, .g = 0.55f, .b = 0.75f, .a = 0.07f,
+                        .fill = true};
             case 1:
-                // The constant rgba here is ignored -- the color array wins.
-                return {dens_band_.data(), 2 * grid1d_.n, 1.0f, 1.0f,
-                        1.0f,              1.0f,          true, dens_cols_.data()};
+                return {.xyz = dens_band_.data(), .count = 2 * grid1d_.n,
+                        .fill = true, .rgba = dens_cols_.data()};
             case 2:
-                return {pot_curve_.data(), grid1d_.n, 1.0f, 0.30f, 0.25f,
-                        0.9f};
+                return {.xyz = pot_curve_.data(), .count = grid1d_.n,
+                        .r = 1.0f, .g = 0.30f, .b = 0.25f, .a = 0.9f};
             default:
-                return {psi_curve_.data(), grid1d_.n, 1.0f, 1.0f, 1.0f, 1.0f};
+                return {.xyz = psi_curve_.data(), .count = grid1d_.n};
         }
     }
 
 protected:
+    static constexpr int kBaseCurves = 4;  // scenes append from here
+
     // e_scale/y_clamp: potential-curve display mapping (Ha -> Bohr height).
     Line1DDirector(const ses::Grid1D& g, std::vector<double> potential,
                    double dt, double r_scale, double e_scale, double y_clamp)
@@ -180,14 +178,14 @@ protected:
     virtual void after_batch() {}
     virtual void after_reset() {}
 
-    // Builds the first curve now so overlay_curve() is valid before the first run_frame.
     void set_state(ses::Field1D f) {
         initial_ = f;
-        psi_ = std::move(f);
-        rebuild_psi_display();
-        psi_dirty_ = false;
-        display_changed_ = true;
-        title_dirty_ = true;
+        replace_state(std::move(f));
+    }
+    void restart(ses::Field1D f) {
+        sim_time_ = 0.0;
+        pending_steps_ = 0;
+        set_state(std::move(f));
     }
     // Boundary absorber: psi *= mask each step.
     void set_mask(std::vector<double> mask) { mask_ = std::move(mask); }
@@ -201,6 +199,7 @@ protected:
         title_dirty_ = true;
     }
     void set_reset_target(ses::Field1D f) { initial_ = std::move(f); }
+    // Builds the curves now: overlay_curve() is valid before the first run_frame.
     void replace_state(ses::Field1D f) {
         psi_ = std::move(f);
         rebuild_psi_display();
@@ -210,9 +209,9 @@ protected:
     }
 
     void rebuild_psi_display() {
-        psi_curve_ = ses::phasor_curve(psi_, r_scale_);
-        dens_band_ = ses::density_band(psi_, r_scale_);
-        dens_cols_ = ses::phase_band_colors(psi_, kBandAlpha);
+        ses::phasor_curve(psi_, r_scale_, psi_curve_);
+        ses::density_band(psi_, r_scale_, dens_band_);
+        ses::phase_band_colors(psi_, kBandAlpha, dens_cols_);
     }
 
     virtual void step_batch(int n) {
@@ -240,7 +239,6 @@ protected:
     std::vector<double> mask_;
     double sim_time_ = 0.0;
     int pending_steps_ = 0;
-    int time_scale_ = 1;
     std::uint64_t ticks_ = 0;
     bool title_due_ = false;
     bool title_dirty_ = true;

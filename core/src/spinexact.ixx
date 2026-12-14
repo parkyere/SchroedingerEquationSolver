@@ -324,9 +324,22 @@ inline std::vector<double> chebyshev_bessel_j(int max_k, double alpha) {
     return j;
 }
 
+// c_k = (2 - d_k0) (-i)^k J_k(alpha) of exp(-i alpha x) = sum_k c_k T_k(x);
+// conjugated for a backward step.
+inline std::vector<std::complex<double>> chebyshev_coefficients(
+    const std::vector<double>& bessel, bool backward) {
+    const double s = backward ? 1.0 : -1.0;
+    const std::complex<double> phase[4] = {
+        {1.0, 0.0}, {0.0, s}, {-1.0, 0.0}, {0.0, -s}};
+    std::vector<std::complex<double>> c(bessel.size());
+    for (std::size_t k = 0; k < c.size(); ++k) {
+        c[k] = (k == 0 ? 1.0 : 2.0) * phase[k % 4] * bessel[k];
+    }
+    return c;
+}
+
 // Exact time-independent propagator exp(-i H dt) via Chebyshev expansion:
-// exp(-i alpha x) = sum_k (2-d_k0)(-i)^k J_k(alpha) T_k(x), x = H/R, alpha = R |dt|,
-// T_{k+1} = 2 x T_k - T_{k-1}. Spectrally accurate; the canonical propagator for
+// x = H/R, alpha = R |dt|, T_{k+1} = 2 x T_k - T_{k-1}. Spectrally accurate; the canonical propagator for
 // fixed H (and a high-accuracy oracle for the Trotter engine).
 inline void chebyshev_evolve(SpinState16& psi, double bx, double by,
                              double bz, double j, double dt) {
@@ -335,22 +348,8 @@ inline void chebyshev_evolve(SpinState16& psi, double bx, double by,
     }
     const double R = hamiltonian_spectral_bound(bx, by, bz, j);
     const double alpha = R * std::abs(dt);
-    const bool neg = dt < 0.0;
-    const int K = chebyshev_order(alpha);
-    const std::vector<double> jv = chebyshev_bessel_j(K, alpha);
-    auto pow_minus_i = [](int k) -> std::complex<double> {
-        switch (k & 3) {
-            case 0: return {1.0, 0.0};
-            case 1: return {0.0, -1.0};
-            case 2: return {-1.0, 0.0};
-            default: return {0.0, 1.0};
-        }
-    };
-    auto coeff = [&](int k) {
-        const std::complex<double> phase = pow_minus_i(k);
-        return (k == 0 ? 1.0 : 2.0) * (neg ? std::conj(phase) : phase) *
-               jv[static_cast<std::size_t>(k)];
-    };
+    const std::vector<std::complex<double>> c = chebyshev_coefficients(
+        chebyshev_bessel_j(chebyshev_order(alpha), alpha), dt < 0.0);
     SpinState16 t0 = psi;  // T_0 = psi
     SpinState16 t1;
     hamiltonian_apply(t1, psi, bx, by, bz, j);  // T_1 = (H/R) psi
@@ -359,18 +358,15 @@ inline void chebyshev_evolve(SpinState16& psi, double bx, double by,
     }
     SpinState16 res;
     res.c.resize(kExactDim);
-    const std::complex<double> c0 = coeff(0);
-    const std::complex<double> c1 = coeff(1);
     for (std::size_t m = 0; m < kExactDim; ++m) {
-        res.c[m] = c0 * t0.c[m] + c1 * t1.c[m];
+        res.c[m] = c[0] * t0.c[m] + c[1] * t1.c[m];
     }
     SpinState16 tn;
-    for (int k = 2; k <= K; ++k) {
+    for (std::size_t k = 2; k < c.size(); ++k) {
         hamiltonian_apply(tn, t1, bx, by, bz, j);  // tn = (H/R) T_{k-1}
-        const std::complex<double> ck = coeff(k);
         for (std::size_t m = 0; m < kExactDim; ++m) {
             tn.c[m] = 2.0 * tn.c[m] / R - t0.c[m];  // T_k
-            res.c[m] += ck * tn.c[m];
+            res.c[m] += c[k] * tn.c[m];
         }
         t0.c.swap(t1.c);
         t1.c.swap(tn.c);

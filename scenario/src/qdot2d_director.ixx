@@ -12,6 +12,8 @@ module;
 export module ses.scenario.qdot2d_director;
 export import ses.scenario.lattice2d_director;
 import ses.parallel;
+import ses.vk.lattice2d_engine;
+import ses.wavepacket;
 
 
 // Fock-Darwin 2D quantum dot: parabolic well + uniform B along z.
@@ -29,6 +31,7 @@ constexpr double kQd2dW0 = 0.5;
 constexpr double kQd2dW0Min = 0.2;
 constexpr double kQd2dW0Max = 1.0;
 constexpr double kQd2dB = 0.6;
+constexpr double kQd2dBMin = 0.0;
 constexpr double kQd2dBMax = 1.2;
 constexpr double kQd2dDisplace = 4.0;
 constexpr double kQd2dSeedSigma = 3.0;  // relax seed exp(-r^2 / (4 sigma^2))
@@ -52,6 +55,9 @@ public:
         relax_ground();
     }
 
+    void release_gpu() override { gpu_.leave(); }
+    bool steps_on_gpu() const override { return gpu_.active; }
+
     QdotApi* qdot() override { return this; }
 
     // ---- QdotApi ----
@@ -62,26 +68,19 @@ public:
     }
     double omega0() const override { return w0_; }
     void set_field(double b) override {
-        b_ = std::clamp(b, 0.0, kQd2dBMax);
+        b_ = std::clamp(b, kQd2dBMin, kQd2dBMax);
         prop_->set_uniform_field(b_);
-        gpu_set_field(b_);
+        gpu_.update([&] { return gpu_.engine.set_uniform_field(b_); });
         relax_ground();
     }
     double field() const override { return b_; }
     void relax_ground() override {
         grabbing_ = false;
         note_.clear();
-        ses::parallel_for(kQd2dN, [&](int j) {
-            const double y = phys_grid_.y.coord(j);
-            for (int i = 0; i < kQd2dN; ++i) {
-                const double x = phys_grid_.x.coord(i);
-                psi_(i, j, 0) =
-                    std::exp(-((x - 1.0) * (x - 1.0) + y * y) /
-                             (4.0 * kQd2dSeedSigma * kQd2dSeedSigma));
-            }
-        });
-        ses::normalize(psi_);
-        gpu_mark_dirty();
+        psi_ = ses::gaussian_wavepacket(
+            phys_grid_, ses::Vec3d{1.0, 0.0, 0.0},
+            ses::Vec3d{kQd2dSeedSigma, kQd2dSeedSigma, 1.0}, ses::Vec3d{});
+        gpu_.dirty = true;
         relaxing_ = true;
         conv_streak_ = 0;
         relax_poll_steps_ = 0;
@@ -98,20 +97,8 @@ public:
         grabbing_ = false;
         note_.clear();
         relaxing_ = false;
-        const int di = static_cast<int>(kQd2dDisplace /
-                                        phys_grid_.x.spacing() +
-                                        0.5);
-        ses::Field3D shifted{phys_grid_};
-        for (int j = 0; j < kQd2dN; ++j) {
-            for (int i = 0; i < kQd2dN; ++i) {
-                const int src = i - di;
-                shifted(i, j, 0) =
-                    src >= 0 && src < kQd2dN ? psi_(src, j, 0) : 0.0;
-            }
-        }
-        ses::normalize(shifted);
-        psi_ = std::move(shifted);
-        gpu_mark_dirty();
+        put_rest_packet(psi_, kQd2dDisplace, 0.0);
+        gpu_.dirty = true;
         trail_.clear();
         spec_dirty_ = true;
         mark_fired();
@@ -125,28 +112,33 @@ public:
         }
         if (b_ != 0.0) {
             note_ = "ladder needs B = 0 (gauge)";
-            title_dirty_ = true;
+            dirt_.title_dirty = true;
             return false;
         }
         ses::Field3D next = ses::ho2d_ladder(
             psi_, w0_, up ? ses::Rung::Raise : ses::Rung::Lower);
-        // Energy, not the norm: the relaxed ground leaves a ~1e-5 residual of
-        // band-edge noise. A coherent packet (a|alpha> = alpha|alpha>) has no
-        // quantum to remove either.
-        if (ses::norm_sq(next) < 1e-6 ||
-            (!up && prop_->energy(psi_) - prop_->energy(next) < 0.05 * w0_)) {
-            note_ = "no quantum to remove: refused";
-            title_dirty_ = true;
+        const double e_next = prop_->energy(next);
+        // Down: energy, not the norm: the relaxed ground leaves a ~1e-5
+        // residual of band-edge noise. A coherent packet (a|alpha> =
+        // alpha|alpha>) has no quantum to remove either.
+        const bool refused =
+            up ? !rung_fits_lattice(next, e_next,
+                                    {.omega = w0_, .r_max = kQd2dBox})
+               : ses::norm_sq(next) < kLadderVanishNorm2 ||
+                     prop_->energy(psi_) - e_next < kLadderMinQuantum * w0_;
+        if (refused) {
+            note_ = up ? "lattice or box limit: refused"
+                       : "no quantum to remove: refused";
+            dirt_.title_dirty = true;
             return false;
         }
         ses::normalize(next);
         psi_ = std::move(next);
-        gpu_mark_dirty();
+        gpu_.dirty = true;
         note_.clear();
         trail_.clear();
-        staging_dirty_ = true;
-        display_changed_ = true;
-        title_dirty_ = true;
+        mark_state_edited();
+        dirt_.title_dirty = true;
         spec_dirty_ = true;
         return true;
     }
@@ -180,8 +172,7 @@ public:
             }
         });
         ses::normalize(psi_);
-        gpu_mark_dirty();
-        note_.clear();
+        gpu_.dirty = true;
         trail_.clear();
         disp_peak_ = 0.0;
         spec_dirty_ = true;
@@ -194,27 +185,14 @@ public:
         relaxing_ = false;
         relax_poll_steps_ = 0;
         pending_steps_ = 0;
-        grab_x_ = std::clamp(x, -kQd2dBox, kQd2dBox);
-        grab_y_ = std::clamp(y, -kQd2dBox, kQd2dBox);
         grab_base_ = psi_;
         // The gather target is fixed while held: built once here, not on
         // every mouse-motion event.
-        const double om = energy_pred();
-        ses::parallel_for(kQd2dN, [&](int j) {
-            const double yy = phys_grid_.y.coord(j);
-            const double dy = yy - grab_y_;
-            for (int i = 0; i < kQd2dN; ++i) {
-                const double xx = phys_grid_.x.coord(i);
-                const double dx = xx - grab_x_;
-                grab_gath_(i, j, 0) =
-                    std::exp(-0.5 * om * (dx * dx + dy * dy)) *
-                    std::polar(1.0, rest_phase(xx, yy, grab_x_, grab_y_));
-            }
-        });
-        ses::normalize(grab_gath_);
+        put_rest_packet(grab_gath_, std::clamp(x, -kQd2dBox, kQd2dBox),
+                        std::clamp(y, -kQd2dBox, kQd2dBox));
         grabbing_ = true;
         note_ = "grabbed";
-        title_dirty_ = true;
+        dirt_.title_dirty = true;
     }
     void update_grab(double strength) override {
         if (!grabbing_) {
@@ -226,18 +204,17 @@ public:
                 (1.0 - s) * grab_base_.data()[c] + s * grab_gath_.data()[c];
         }
         ses::normalize(psi_);
-        staging_dirty_ = true;
-        display_changed_ = true;
+        mark_state_edited();
     }
     void end_grab() override {
         if (!grabbing_) {
             return;
         }
         grabbing_ = false;
-        gpu_mark_dirty();  // grab blended into psi_ on the CPU; re-upload
+        gpu_.dirty = true;
         note_.clear();
         trail_.clear();
-        title_dirty_ = true;
+        dirt_.title_dirty = true;
         spec_dirty_ = true;
     }
     bool grabbing() const override { return grabbing_; }
@@ -267,7 +244,7 @@ public:
             relaxing_ = false;
             relax_poll_steps_ = 0;
             spec_dirty_ = true;
-            title_dirty_ = true;
+            dirt_.title_dirty = true;
         }
     }
 
@@ -298,13 +275,13 @@ public:
     int steps_per_tick() const override { return 32; }
 
     // ---- STM-style surface display ----
-    bool cloud() const override { return false; }
-    // Tilted so the height relief reads (face-on hides it).
-    double default_camera_azimuth() const override { return 0.35; }
-    double default_camera_elevation() const override { return 0.95; }
     double default_camera_distance() const override { return 75.0; }
 
 protected:
+    void do_init_compute(ses_vk::DeviceContext& ctx, bool device_ok) override {
+        gpu_.adopt(device_ok && gpu_.engine.initialize(ctx) && push_lattice());
+    }
+
     bool is_relaxing() const override { return relaxing_; }
     bool steps_frozen() const override { return grabbing_; }
 
@@ -334,11 +311,14 @@ public:
     int overlay_curve_count() const override { return 2; }
     OverlayCurve overlay_curve(int i) const override {
         if (i == 0) {
-            return {para_.data(), static_cast<int>(para_.size() / 3),
-                    1.0f, 0.30f, 0.25f, 0.28f, true};
+            return {.xyz = para_.data(),
+                    .count = static_cast<int>(para_.size() / 3),
+                    .r = 1.0f, .g = 0.30f, .b = 0.25f, .a = 0.28f,
+                    .fill = true};
         }
-        return {trail_.data(), static_cast<int>(trail_.size() / 3),
-                1.0f, 1.0f, 1.0f, 0.9f};
+        return {.xyz = trail_.data(),
+                .count = static_cast<int>(trail_.size() / 3),
+                .a = 0.9f};
     }
 
 protected:
@@ -352,7 +332,8 @@ protected:
             while (left > 0 && relaxing_) {
                 const int need = kQd2dRelaxPollSteps - relax_poll_steps_;
                 const int run = std::min(left, need);
-                if (!(gpu_active() && gpu_relax(run))) {
+                if (!gpu_.run(psi_,
+                              [&] { return gpu_.engine.relax(run); })) {
                     prop_->relax(psi_, run);
                 }
                 left -= run;
@@ -364,7 +345,7 @@ protected:
                         kQd2dConvTol * std::max(1.0, e)) {
                         if (++conv_streak_ >= 3) {
                             relaxing_ = false;
-                            title_dirty_ = true;
+                            dirt_.title_dirty = true;
                             spec_dirty_ = true;
                         }
                     } else {
@@ -378,7 +359,7 @@ protected:
         int left = n;
         while (left > 0) {
             const int chunk = std::min(left, 8);
-            if (!(gpu_active() && gpu_step(chunk))) {
+            if (!gpu_.run(psi_, [&] { return gpu_.engine.step(chunk); })) {
                 prop_->step(psi_, chunk);
             }
             sim_time_ += chunk * kQd2dDt;
@@ -397,13 +378,29 @@ private:
         return 0.5 * b_ * (x * y + y0 * x - x0 * y);
     }
 
+    // The displaced Fock-Darwin ground at rest at (x0, y0).
+    void put_rest_packet(ses::Field3D& out, double x0, double y0) const {
+        const double om = energy_pred();
+        ses::parallel_for(kQd2dN, [&](int j) {
+            const double yy = phys_grid_.y.coord(j);
+            const double dy = yy - y0;
+            for (int i = 0; i < kQd2dN; ++i) {
+                const double xx = phys_grid_.x.coord(i);
+                const double dx = xx - x0;
+                out(i, j, 0) = std::exp(-0.5 * om * (dx * dx + dy * dy)) *
+                               std::polar(1.0, rest_phase(xx, yy, x0, y0));
+            }
+        });
+        ses::normalize(out);
+    }
+
     void ensure_spectrum() {
         if (!spec_dirty_ || relaxing_ || grabbing_) {
             return;  // settle first: mid-relax/grab weights are noise
         }
         spec_dirty_ = false;
         spec_ = ses::fock_darwin_spectrum(psi_, w0_, b_,
-                                          200.0 / kHaToEv);
+                                          kStateSpectrumMaxEv / kHaToEv);
     }
 
     void rebuild_prop() {
@@ -419,16 +416,13 @@ private:
         prop_ = std::make_unique<ses::PeierlsLattice2D>(phys_grid_, v_,
                                                         kQd2dDt);
         prop_->set_uniform_field(b_);
-        gpu_set_lattice(v_, kQd2dDt);
-        gpu_set_field(b_);
+        gpu_.update([&] { return push_lattice(); });
         rebuild_paraboloid();
     }
 
-    // Device came up after construction: push the current potential + field.
-    void on_gpu_ready() override {
-        gpu_set_lattice(v_, kQd2dDt);
-        gpu_set_field(b_);
-        gpu_mark_dirty();
+    bool push_lattice() {
+        return gpu_.engine.set_lattice(phys_grid_, v_, kQd2dDt) &&
+               gpu_.engine.set_uniform_field(b_);
     }
 
     // Triangle-strip rings; z uses the well's e-scale so stiffer w0 visibly narrows it.
@@ -479,6 +473,7 @@ private:
     }
 
     std::unique_ptr<ses::PeierlsLattice2D> prop_;
+    PlanarEngine<ses_vk::Lattice2DEngine> gpu_;  // Peierls propagator
     std::vector<double> v_;  // on-site potential, mirrored to prop_ and the GPU
     std::vector<float> trail_;
     double w0_ = kQd2dW0;
@@ -493,8 +488,6 @@ private:
     std::vector<std::pair<double, double>> spec_;
     bool spec_dirty_ = true;
     bool grabbing_ = false;
-    double grab_x_ = 0.0;
-    double grab_y_ = 0.0;
     ses::Field3D grab_base_{phys_grid_};
     ses::Field3D grab_gath_{phys_grid_};  // gather target, built in begin_grab
 };

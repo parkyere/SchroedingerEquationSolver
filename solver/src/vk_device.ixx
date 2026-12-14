@@ -6,6 +6,7 @@ module;
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 export module ses.vk.device;
 
@@ -40,7 +41,7 @@ inline VKAPI_ATTR VkBool32 VKAPI_CALL debug_utils_callback(
 
 enum class Boot {
     ok,
-    no_driver,  // loader/instance/device unavailable -> harness SKIP (77)
+    no_driver,  // no loader, driver or device -> harness SKIP (77)
     error,      // present but broken -> harness FAIL
 };
 
@@ -55,11 +56,18 @@ inline const char* vk_result_str(VkResult r) {
         case VK_SUCCESS: return "VK_SUCCESS";
         case VK_NOT_READY: return "VK_NOT_READY";
         case VK_TIMEOUT: return "VK_TIMEOUT";
+        case VK_INCOMPLETE: return "VK_INCOMPLETE";
         case VK_ERROR_OUT_OF_HOST_MEMORY: return "VK_ERROR_OUT_OF_HOST_MEMORY";
         case VK_ERROR_OUT_OF_DEVICE_MEMORY: return "VK_ERROR_OUT_OF_DEVICE_MEMORY";
         case VK_ERROR_INITIALIZATION_FAILED: return "VK_ERROR_INITIALIZATION_FAILED";
         case VK_ERROR_DEVICE_LOST: return "VK_ERROR_DEVICE_LOST";
         case VK_ERROR_OUT_OF_POOL_MEMORY: return "VK_ERROR_OUT_OF_POOL_MEMORY";
+        case VK_ERROR_LAYER_NOT_PRESENT: return "VK_ERROR_LAYER_NOT_PRESENT";
+        case VK_ERROR_EXTENSION_NOT_PRESENT: return "VK_ERROR_EXTENSION_NOT_PRESENT";
+        case VK_ERROR_INCOMPATIBLE_DRIVER: return "VK_ERROR_INCOMPATIBLE_DRIVER";
+        case VK_ERROR_SURFACE_LOST_KHR: return "VK_ERROR_SURFACE_LOST_KHR";
+        case VK_ERROR_NATIVE_WINDOW_IN_USE_KHR: return "VK_ERROR_NATIVE_WINDOW_IN_USE_KHR";
+        case VK_ERROR_OUT_OF_DATE_KHR: return "VK_ERROR_OUT_OF_DATE_KHR";
         default: return "VK_ERROR_(other)";
     }
 }
@@ -200,8 +208,13 @@ struct DeviceContext {
         ici.ppEnabledLayerNames = layers.empty() ? nullptr : layers.data();
         ici.enabledExtensionCount = static_cast<std::uint32_t>(exts.size());
         ici.ppEnabledExtensionNames = exts.empty() ? nullptr : exts.data();
-        if (vkCreateInstance(&ici, nullptr, &instance) != VK_SUCCESS) {
-            return Boot::no_driver;
+        const VkResult made = vkCreateInstance(&ici, nullptr, &instance);
+        if (made != VK_SUCCESS) {
+            instance = VK_NULL_HANDLE;
+            std::fprintf(stderr, "vk: instance create %s\n",
+                         vk_result_str(made));
+            return made == VK_ERROR_INCOMPATIBLE_DRIVER ? Boot::no_driver
+                                                        : Boot::error;
         }
         volkLoadInstance(instance);
 
@@ -249,9 +262,9 @@ struct DeviceContext {
         vkGetPhysicalDeviceProperties(phys_dev, &props);
         std::memcpy(device_name, props.deviceName, sizeof(device_name));
 
-        // Prefer the first compute+graphics queue family that can present;
-        // if none has graphics, fall back to the last compute family that can
-        // present. Desktop GPUs typically expose a unified queue family.
+        // Presenting: the first compute+graphics family that can present, else
+        // Boot::error. Headless: the first compute+graphics family, else the
+        // last compute one.
         std::uint32_t qf_count = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(phys_dev, &qf_count, nullptr);
         std::vector<VkQueueFamilyProperties> qf(qf_count);
@@ -330,13 +343,13 @@ struct DeviceContext {
         probe.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         probe.pNext = &probe11;
         vkGetPhysicalDeviceFeatures2(phys_dev, &probe);
+        // timeline, storage16 and demote: negotiated, but no baked shader or
+        // engine uses them.
         feat_timeline_semaphore = probe12.timelineSemaphore == VK_TRUE;
         feat_host_query_reset = probe12.hostQueryReset == VK_TRUE;
         feat_synchronization2 = probe13.synchronization2 == VK_TRUE;
         feat_dynamic_rendering = probe13.dynamicRendering == VK_TRUE;
         feat_storage16 = probe11.storageBuffer16BitAccess == VK_TRUE;
-        // SPIR-V 1.6 lowers `discard` to OpDemoteToHelperInvocation (slice/volume
-        // frag); declaring that capability needs this feature enabled.
         feat_demote_to_helper =
             probe13.shaderDemoteToHelperInvocation == VK_TRUE;
         const bool feat_storage_img_ext =
@@ -396,8 +409,7 @@ struct DeviceContext {
         aci.device = device;
         aci.instance = instance;
         aci.pVulkanFunctions = &fns;
-        // VMA: "must be less or equal to VkApplicationInfo::apiVersion" (and it
-        // knows 1.0-1.3 only) -- the device's real version may be 1.4.
+        // VMA: <= VkApplicationInfo::apiVersion (the device may report 1.4).
         aci.vulkanApiVersion = kInstanceApiVersion;
         if (vmaCreateAllocator(&aci, &allocator) != VK_SUCCESS) {
             return Boot::error;
@@ -587,11 +599,11 @@ struct DeviceContext {
     VkFence compute_oneshot_fence = VK_NULL_HANDLE;
 };
 
-// Host-visible UBO write: memcpy into the persistent mapping + flush. The one
-// shared implementation (SpinEngine/SpinMeanFieldEngine/Lattice2DEngine).
-inline void write_ubo(DeviceContext& ctx, Buffer& b, const void* src,
-                      std::size_t bytes) {
-    std::memcpy(b.mapped, src, bytes);
+// Host-visible UBO write: memcpy into the persistent mapping + flush.
+template <typename T>
+    requires std::is_trivially_copyable_v<T>
+void write_ubo(DeviceContext& ctx, Buffer& b, const T& params) {
+    std::memcpy(b.mapped, &params, sizeof(T));
     vmaFlushAllocation(ctx.allocator, b.alloc, 0, VK_WHOLE_SIZE);
 }
 

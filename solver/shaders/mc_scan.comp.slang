@@ -15,13 +15,14 @@ struct Params {
 };
 [[vk::binding(3, 0)]] ConstantBuffer<Params, Std140DataLayout> params;
 
-groupshared uint s_chunk[1024];
+static const uint kLanes = 1024;
+groupshared uint s_chunk[kLanes];
 
 [shader("compute")]
-[numthreads(1024, 1, 1)]
+[numthreads(kLanes, 1, 1)]
 void main(uint lidx : SV_GroupIndex) {
     uint t = lidx;
-    uint chunk = (uint(params.nblocks) + 1023u) / 1024u;
+    uint chunk = (uint(params.nblocks) + kLanes - 1u) / kLanes;
     uint lo = t * chunk;
     uint hi = min(lo + chunk, uint(params.nblocks));
 
@@ -33,7 +34,7 @@ void main(uint lidx : SV_GroupIndex) {
     GroupMemoryBarrierWithGroupSync();
 
     // Hillis-Steele inclusive scan; shift down -> exclusive.
-    for (uint stride = 1u; stride < 1024u; stride <<= 1u) {
+    for (uint stride = 1u; stride < kLanes; stride <<= 1u) {
         uint v = s_chunk[t];
         uint add = (t >= stride) ? s_chunk[t - stride] : 0u;
         GroupMemoryBarrierWithGroupSync();
@@ -48,8 +49,8 @@ void main(uint lidx : SV_GroupIndex) {
         run += block_sums[b];
     }
 
-    if (t == 1023u) {
-        uint total = s_chunk[1023];
+    if (t == kLanes - 1u) {
+        uint total = s_chunk[kLanes - 1u];
         uint clamped = min(total, uint(params.max_tris));
         draw[0] = 3u * clamped;
         draw[1] = 1u;

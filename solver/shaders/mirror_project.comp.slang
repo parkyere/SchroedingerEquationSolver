@@ -33,7 +33,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
     if (flat >= params.n) {
         return;
     }
-    int3 ijk = unflatten_moddiv(flat, params.nx, params.ny);
+    int3 ijk = unflatten_pow2(flat, params.nx, params.ny);
     int i = ijk.x;
     int j = ijk.y;
     int k = ijk.z;

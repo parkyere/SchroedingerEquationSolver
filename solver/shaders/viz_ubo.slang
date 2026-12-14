@@ -4,7 +4,7 @@
 module viz_ubo;
 
 #ifndef SES_MAX_MARKERS
-#define SES_MAX_MARKERS 64
+#error "bake with -DSES_MAX_MARKERS"
 #endif
 
 public struct Ubo {

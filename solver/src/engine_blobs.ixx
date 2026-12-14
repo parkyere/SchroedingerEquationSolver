@@ -1,5 +1,4 @@
 module;
-#include <phase_multiply_spv.h>
 #include <half_mul_spv.h>
 #include <kin_mul_spv.h>
 #include <relax_kin_mul_spv.h>
@@ -50,97 +49,58 @@ export import ses.vk.engine;
 
 export namespace ses_vk {
 
-// fft left null for unbaked n -> Kernel::create rejects null SPIR-V cleanly.
+// fft left empty for unbaked n -> Kernel::create rejects empty SPIR-V cleanly.
 inline EngineKernels engine_blobs(int n) {
-    EngineKernels b;
-    b.mul = k_phase_multiply_spv;
-    b.mul_size = k_phase_multiply_spv_size;
-    b.half_mul = k_half_mul_spv;
-    b.half_mul_size = k_half_mul_spv_size;
-    b.kin_mul = k_kin_mul_spv;
-    b.kin_mul_size = k_kin_mul_spv_size;
-    b.relax_kin_mul = k_relax_kin_mul_spv;
-    b.relax_kin_mul_size = k_relax_kin_mul_spv_size;
-    b.damp = k_damp_mul_spv;
-    b.damp_size = k_damp_mul_spv_size;
-    b.pd = k_phase_damp_mul_spv;
-    b.pd_size = k_phase_damp_mul_spv_size;
-    b.mcwf = k_mcwf_axpy_spv;
-    b.mcwf_size = k_mcwf_axpy_spv_size;
-    b.mc_density = k_mc_density_spv;
-    b.mc_density_size = k_mc_density_spv_size;
-    b.mc_classify = k_mc_classify_spv;
-    b.mc_classify_size = k_mc_classify_spv_size;
-    b.mc_scan = k_mc_scan_spv;
-    b.mc_scan_size = k_mc_scan_spv_size;
-    b.mc_emit = k_mc_emit_spv;
-    b.mc_emit_size = k_mc_emit_spv_size;
-    b.conj = k_conj_scale_spv;
-    b.conj_size = k_conj_scale_spv_size;
-    b.norm = k_norm_peak_spv;
-    b.norm_size = k_norm_peak_spv_size;
-    b.scale = k_scale_spv;
-    b.scale_size = k_scale_spv_size;
-    b.norm_finalize = k_norm_finalize_spv;
-    b.norm_finalize_size = k_norm_finalize_spv_size;
-    b.scale_buf = k_scale_buf_spv;
-    b.scale_buf_size = k_scale_buf_spv_size;
-    b.kick = k_dipole_kick_spv;
-    b.kick_size = k_dipole_kick_spv_size;
-    b.shear = k_shear_spv;
-    b.shear_size = k_shear_spv_size;
-    b.inner = k_inner_product_spv;
-    b.inner_size = k_inner_product_spv_size;
-    b.axpy = k_axpy_spv;
-    b.axpy_size = k_axpy_spv_size;
-    b.copy = k_copy_state_spv;
-    b.copy_size = k_copy_state_spv_size;
-    b.synth = k_synth_spv;
-    b.synth_size = k_synth_spv_size;
-    b.force = k_mean_force_spv;
-    b.force_size = k_mean_force_spv_size;
-    b.two_center = k_two_center_potential_spv;
-    b.two_center_size = k_two_center_potential_spv_size;
-    b.two_center_force = k_two_center_force_spv;
-    b.two_center_force_size = k_two_center_force_spv_size;
-    b.dipole = k_dipole_spv;
-    b.dipole_size = k_dipole_spv_size;
-    b.project = k_project_deposit_spv;
-    b.project_size = k_project_deposit_spv_size;
-    b.bridge_store = k_bridge_store_spv;
-    b.bridge_store_size = k_bridge_store_spv_size;
-    b.bridge_load = k_bridge_load_spv;
-    b.bridge_load_size = k_bridge_load_spv_size;
-    b.flow_velocity = k_flow_velocity_spv;
-    b.flow_velocity_size = k_flow_velocity_spv_size;
-    b.pack = k_pack_half_spv;
-    b.pack_size = k_pack_half_spv_size;
-    b.unpack = k_unpack_half_spv;
-    b.unpack_size = k_unpack_half_spv_size;
-    b.mirror_project = k_mirror_project_spv;
-    b.mirror_project_size = k_mirror_project_spv_size;
-    b.weighted_norm = k_weighted_norm_spv;
-    b.weighted_norm_size = k_weighted_norm_spv_size;
+    EngineKernels b{
+        .half_mul = k_half_mul_spv,
+        .kin_mul = k_kin_mul_spv,
+        .relax_kin_mul = k_relax_kin_mul_spv,
+        .damp = k_damp_mul_spv,
+        .pd = k_phase_damp_mul_spv,
+        .mcwf = k_mcwf_axpy_spv,
+        .mc_density = k_mc_density_spv,
+        .mc_classify = k_mc_classify_spv,
+        .mc_scan = k_mc_scan_spv,
+        .mc_emit = k_mc_emit_spv,
+        .conj = k_conj_scale_spv,
+        .norm = k_norm_peak_spv,
+        .scale = k_scale_spv,
+        .norm_finalize = k_norm_finalize_spv,
+        .scale_buf = k_scale_buf_spv,
+        .kick = k_dipole_kick_spv,
+        .shear = k_shear_spv,
+        .inner = k_inner_product_spv,
+        .axpy = k_axpy_spv,
+        .copy = k_copy_state_spv,
+        .synth = k_synth_spv,
+        .force = k_mean_force_spv,
+        .two_center = k_two_center_potential_spv,
+        .two_center_force = k_two_center_force_spv,
+        .dipole = k_dipole_spv,
+        .project = k_project_deposit_spv,
+        .bridge_store = k_bridge_store_spv,
+        .bridge_load = k_bridge_load_spv,
+        .flow_velocity = k_flow_velocity_spv,
+        .pack = k_pack_half_spv,
+        .unpack = k_unpack_half_spv,
+        .mirror_project = k_mirror_project_spv,
+        .weighted_norm = k_weighted_norm_spv,
+    };
     switch (n) {
         case 8:
             b.fft = k_fft_line8_spv;
-            b.fft_size = k_fft_line8_spv_size;
             break;
         case 64:
             b.fft = k_fft_line64_spv;
-            b.fft_size = k_fft_line64_spv_size;
             break;
         case 256:
             b.fft = k_fft_line256_spv;
-            b.fft_size = k_fft_line256_spv_size;
             break;
         case 128:
             b.fft = k_fft_line128_spv;
-            b.fft_size = k_fft_line128_spv_size;
             break;
         case 512:
             b.fft = k_fft_line512_spv;
-            b.fft_size = k_fft_line512_spv_size;
             break;
         default:
             std::fprintf(stderr, "engine_blobs: no fft_line%d kernel baked\n", n);

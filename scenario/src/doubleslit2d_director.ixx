@@ -17,7 +17,9 @@ export import ses.grid;
 export import ses.lattice2d;
 import ses.parallel;
 import ses.potential;
+import ses.scenario.lattice2d_director;
 import ses.vk.lattice2d_engine;
+import ses.wavepacket;
 
 
 // 2D double-slit + Aharonov-Bohm: one normalized packet per shot into a
@@ -105,15 +107,23 @@ public:
 
     // ---- SlitApi ----
     void set_separation(double d) override {
-        sep_ = std::clamp(d, std::max(kDs2dSepMin, width_ + kDs2dMinSlab),
-                          kDs2dSepMax);
+        const double sep = std::clamp(
+            d, std::max(kDs2dSepMin, width_ + kDs2dMinSlab), kDs2dSepMax);
+        if (sep == sep_) {
+            return;  // a drag past the clamp: keep the screen
+        }
+        sep_ = sep;
         rebuild_wall_and_prop();
         fire();
     }
     double separation() const override { return sep_; }
     void set_width(double w) override {
-        width_ = std::clamp(w, kDs2dWidthMin,
-                            std::min(kDs2dWidthMax, sep_ - kDs2dMinSlab));
+        const double width = std::clamp(
+            w, kDs2dWidthMin, std::min(kDs2dWidthMax, sep_ - kDs2dMinSlab));
+        if (width == width_) {
+            return;
+        }
+        width_ = width;
         rebuild_wall_and_prop();
         fire();
     }
@@ -121,9 +131,9 @@ public:
     void set_flux(double phi) override {
         flux_ = phi;
         prop_->set_solenoid(flux_, solenoid_x(), 0.0);
-        if (eng_ok_ && !eng_.set_solenoid(flux_, solenoid_x(), 0.0)) {
-            eng_ok_ = false;  // the device kept the old flux: the CPU has the new
-        }
+        gpu_.update([&] {
+            return gpu_.engine.set_solenoid(flux_, solenoid_x(), 0.0);
+        });
         fire();
         rebuild_props_overlays();  // arrow length encodes Phi
     }
@@ -132,8 +142,6 @@ public:
     void refire() override { launch(); }
     // This shot's probability past the wall: on stage + taken by the CAP there.
     double transmitted_fraction() const override {
-        const double cell = phys_grid_.x.spacing() * phys_grid_.y.spacing() *
-                            phys_grid_.z.spacing();
         double acc = 0.0;
         for (int j = 0; j < kDs2dNy; ++j) {
             for (int i = 0; i < kDs2dNx; ++i) {
@@ -142,7 +150,7 @@ public:
                 }
             }
         }
-        return acc * cell + absorbed_right_;
+        return acc * phys_grid_.cell_volume() + absorbed_right_;
     }
     double screen_at(double y) const override {
         return screen_[static_cast<std::size_t>(
@@ -155,32 +163,18 @@ public:
 
     // ---- lifecycle ----
     const ses::Grid3D& grid() const override { return disp_grid_; }
-    // Peierls + solenoid scene: GPU port is ses_vk::Lattice2DEngine (exact link
-    // phases, vkcheck-certified). The edge CAP (all four sides) runs on the GPU
-    // too, with no renorm, so each step only reads back for the per-step
-    // screen integral -- no re-upload.
+    // Edge CAP on the GPU too, no renorm: the screen column is tapped per step,
+    // the plane comes down once per batch.
     void init_compute(ses_vk::DeviceContext& ctx, bool device_ok,
                       std::int64_t /*free_vram*/) override {
         compute_attempted_ = true;
-        if (device_ok && eng_.initialize(ctx)) {
-            // Lattice, links and mask must all be on the device; a refused
-            // one (an allocation or an upload) leaves the CPU propagator the
-            // scene.
-            if (eng_.set_lattice(phys_grid_, wallv_, kDs2dDt) &&
-                eng_.set_solenoid(flux_, solenoid_x(), 0.0) &&
-                eng_.set_absorber(mask_)) {
-                eng_ok_ = true;
-                // A refused upload stays dirty: the first batch sends psi_
-                // again, and leaves the GPU path if that fails too.
-                eng_dirty_ = !eng_.upload(psi_.data());
-            }
+        gpu_.adopt(device_ok && gpu_.engine.initialize(ctx) && push_scene());
+        if (gpu_.active) {
+            gpu_.dirty = !gpu_.engine.upload(psi_.data());
         }
     }
-    void release_gpu() override {
-        eng_.destroy();
-        eng_ok_ = false;
-        eng_dirty_ = true;
-    }
+    void release_gpu() override { gpu_.leave(); }
+    bool steps_on_gpu() const override { return gpu_.active; }
     bool compute_attempted() const override { return compute_attempted_; }
     bool gpu_ok() const override { return false; }
 
@@ -223,10 +217,6 @@ public:
 
     bool solving() const override { return false; }
     bool scene_ready() const override { return true; }
-    void set_time_scale(int scale) override {
-        time_scale_ = clamp_time_scale(scale);
-    }
-    int time_scale() const override { return time_scale_; }
     double sim_time() const override { return sim_time_; }
     double sim_dt() const override { return kDs2dDt; }
     int steps_per_tick_x1() const override { return kDs2dStepsPerTick; }
@@ -277,8 +267,10 @@ public:
             {&screen_curve_, 0.35f, 0.85f, 1.0f, 0.95f, false},
         };
         const Desc& d = table[std::clamp(i, 0, 3)];
-        return {d.pts->data(), static_cast<int>(d.pts->size() / 3),
-                d.r, d.g, d.b, d.a, d.fill};
+        return {.xyz = d.pts->data(),
+                .count = static_cast<int>(d.pts->size() / 3),
+                .r = d.r, .g = d.g, .b = d.b, .a = d.a,
+                .fill = d.fill};
     }
 
     double default_camera_azimuth() const override { return 0.0; }
@@ -295,6 +287,14 @@ private:
     bool slit_open(double y) const {
         return std::abs(y - 0.5 * sep_) <= 0.5 * width_ ||
                std::abs(y + 0.5 * sep_) <= 0.5 * width_;
+    }
+
+    // Solenoid and mask too: a same-size set_lattice keeps the old links and
+    // absorber, a resize resets them.
+    bool push_scene() {
+        return gpu_.engine.set_lattice(phys_grid_, wallv_, kDs2dDt) &&
+               gpu_.engine.set_solenoid(flux_, solenoid_x(), 0.0) &&
+               gpu_.engine.set_absorber(mask_);
     }
 
     void rebuild_wall_and_prop() {
@@ -317,52 +317,26 @@ private:
                                                         kDs2dDt);
         prop_->set_solenoid(flux_, solenoid_x(), 0.0);
         wallv_ = std::move(v);  // kept for the GPU engine
-        if (eng_ok_) {
-            // Solenoid and mask re-applied: a same-size set_lattice keeps the
-            // old links and absorber, a resize resets them. Any of the three
-            // refused: psi_ is read back every step, the CPU resumes.
-            if (!(eng_.set_lattice(phys_grid_, wallv_, kDs2dDt) &&
-                  eng_.set_solenoid(flux_, solenoid_x(), 0.0) &&
-                  eng_.set_absorber(mask_))) {
-                eng_ok_ = false;
-            }
-        }
+        gpu_.update([&] { return push_scene(); });
         rebuild_props_overlays();
     }
 
     // One normalized packet replaces the in-flight one; screen survives (vs fire()).
     void launch() {
-        ses::parallel_for(kDs2dNy, [&](int j) {
-            const double y = phys_grid_.y.coord(j);
-            for (int i = 0; i < kDs2dNx; ++i) {
-                const double x = phys_grid_.x.coord(i);
-                const double dx = x - kDs2dLaunchX;
-                psi_(i, j, 0) =
-                    std::exp(-(dx * dx + y * y) /
-                             (4.0 * kDs2dSigma * kDs2dSigma)) *
-                    std::polar(1.0, kDs2dK0 * x);
-            }
-        });
-        const double n = ses::norm_sq(psi_);
-        if (n > 0.0) {
-            const double inv = 1.0 / std::sqrt(n);
-            for (auto& c : psi_.data()) {
-                c *= inv;
-            }
-        }
+        psi_ = ses::gaussian_wavepacket(
+            phys_grid_, ses::Vec3d{kDs2dLaunchX, 0.0, 0.0},
+            ses::Vec3d{kDs2dSigma, kDs2dSigma, 1.0},
+            ses::Vec3d{kDs2dK0, 0.0, 0.0});
         ++shots_;
         absorbed_right_ = 0.0;
         cap_loss_ = 0.0;
-        // The cloud normalizer snaps to the new packet (max |psi|^2 = 2.5e-3
-        // at sigma = 8), as Landau2DDirector::fire does: a reset to 1.0 sat
-        // ~400x high and kept the packet near-invisible for ~300 frames while
-        // kPeakDecay caught up.
+        // The normalizer snaps to the packet: kPeakDecay alone takes ~300 frames.
         double pk = 0.0;
         for (const std::complex<double>& c : psi_.data()) {
             pk = std::max(pk, std::norm(c));
         }
         peak_ = pk;
-        eng_dirty_ = true;  // new packet on the CPU: re-upload before stepping
+        gpu_.dirty = true;
         dirt_.mark_all_dirty();
     }
 
@@ -376,25 +350,10 @@ private:
     }
 
     void step_batch(int n) {
-        if (eng_ok_ && eng_.device_lost()) {
-            // The engine is a no-op now; psi_ is its last good download.
-            eng_ok_ = false;
-        }
-        if (eng_ok_ && eng_dirty_) {
-            // A refused upload leaves the device on the OLD wave: stepping
-            // and downloading that would put it over the new packet.
-            if (eng_.upload(psi_.data())) {
-                eng_dirty_ = false;
-            } else {
-                eng_ok_ = false;
-            }
-        }
         bool stepped_gpu = false;
-        if (eng_ok_) {
-            // Batch all `n` steps + edge CAP + screen-column taps into one
-            // submission, downloading the full plane once at batch end.
-            if (eng_.step_and_tap_column(n, i_scr_, col_taps_)) {
-                unpack_interleaved(eng_.state(), psi_.data());
+        if (gpu_.sync_up(psi_)) {
+            if (gpu_.engine.step_and_tap_column(n, i_scr_, col_taps_)) {
+                unpack_interleaved(gpu_.engine.state(), psi_.data());
                 for (int s = 0; s < n; ++s) {
                     const float* col =
                         col_taps_.data() +
@@ -409,7 +368,7 @@ private:
                 }
                 stepped_gpu = true;
             } else {
-                eng_ok_ = false;
+                gpu_.leave();
             }
         }
         if (!stepped_gpu) {
@@ -421,7 +380,7 @@ private:
                     for (int i = 0; i < kDs2dNx; ++i) {
                         const std::size_t c = row + static_cast<std::size_t>(i);
                         psi_.data()[c] *=
-                            mask_[static_cast<std::size_t>(j * kDs2dNx + i)];
+                            mask_[c];
                     }
                 });
                 for (int j = 0; j < kDs2dNy; ++j) {
@@ -446,10 +405,7 @@ private:
     void rebuild_props_overlays() {
         wall_curve_.clear();
         auto slab = [&](double y0, double y1) {
-            if (y1 > y0) {  // middle slab can vanish at wide slits
-                strip_wall_quad(wall_curve_, kDs2dWallLo, kDs2dWallHi, y0,
-                                y1);
-            }
+            strip_wall_quad(wall_curve_, kDs2dWallLo, kDs2dWallHi, y0, y1);
         };
         slab(-kDs2dBoxY, -0.5 * sep_ - 0.5 * width_);
         slab(-0.5 * sep_ + 0.5 * width_, 0.5 * sep_ - 0.5 * width_);
@@ -515,9 +471,7 @@ private:
     ses::Grid3D disp_grid_;
     ses::Field3D psi_;
     std::unique_ptr<ses::PeierlsLattice2D> prop_;  // CPU fallback
-    ses_vk::Lattice2DEngine eng_;                  // GPU Peierls propagator
-    bool eng_ok_ = false;
-    bool eng_dirty_ = true;
+    PlanarEngine<ses_vk::Lattice2DEngine> gpu_;    // GPU Peierls propagator
     std::vector<double> wallv_;                    // wall potential (for engine)
     std::vector<double> mask_;
     std::vector<double> screen_;
@@ -535,7 +489,6 @@ private:
     double cap_loss_ = 0.0;        // ... in the latest step alone
     double sim_time_ = 0.0;
     int pending_steps_ = 0;
-    int time_scale_ = 1;
     int i_scr_ = 0;  // screen column, fixed by the grid (set once in the ctor)
     std::uint64_t frames_ = 0;
     DisplayFlags dirt_;

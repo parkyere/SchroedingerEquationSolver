@@ -19,13 +19,17 @@ import ses.vk.spin_engine;
 
 
 // Heisenberg spin lattice: mean-field product (no entanglement) vs exact 2^16.
-// CONTRACT: tests/spinlattice_test.cpp (core) + --selftest-spins.
+// CONTRACT: tests/spin_director_test.cpp, tests/spinlattice_test.cpp +
+// tests/spinexact_test.cpp (core) + --selftest-spins.
 // volk.h textually first: VK_* macros never cross module boundaries.
 
 
 export namespace ses_shell {
 
-constexpr int kSlN = 4;              // 16 sites -> 2^16 exact state
+constexpr int kSlN = 4;
+static_assert(kSlN == ses::kExactSide);
+constexpr int kSlSites = kSlN * kSlN;
+static_assert(kSlSites == ses_vk::SpinMeanFieldEngine::kSites);
 constexpr double kSlDt = 0.002;
 constexpr int kSlStepsPerTick = 20;
 constexpr int kSlExactSteps = 8;     // ~1.7 ms per exact step
@@ -39,7 +43,7 @@ public:
     SpinsDirector() {
         lat_.nx = kSlN;
         lat_.ny = kSlN;
-        lat_.s.resize(kSlN * kSlN);
+        lat_.s.resize(kSlSites);
         rebuild_rings();
         seed_random();
     }
@@ -133,10 +137,10 @@ public:
     bool exact_mode() const override { return exact_mode_; }
     double arrow_mean() override {
         double m = 0.0;
-        for (int i = 0; i < kSlN * kSlN; ++i) {
+        for (int i = 0; i < kSlSites; ++i) {
             m += ses::length(site_bloch(i));
         }
-        return m / (kSlN * kSlN);
+        return m / kSlSites;
     }
 
     // ---- lifecycle / frame ----
@@ -168,24 +172,19 @@ public:
     // Both modes run on their GPU engine; the CPU fallback still carries the
     // scene when there is no device, so this stays false (GPU not required).
     bool gpu_ok() const override { return false; }
+    bool steps_on_gpu() const override { return gpu_ready_; }
 
     void run_frame() override {
         if (gpu_ready_ && (gpu_.device_lost() || gpu_mf_.device_lost())) {
-            leave_gpu_after_device_loss();
+            leave_gpu_with_its_last_state();
         }
         if (pending_steps_ > 0) {
             const int n = pending_steps_;
             pending_steps_ = 0;
-            if (gpu_ready_) {
-                // Evolve + Bloch-reduce on device; only 48 floats read back.
-                // Exact mode uses the spectrally-exact Chebyshev propagator
-                // (whole frame's dt in one expansion); mean-field uses Strang.
-                if (exact_mode_) {
-                    gpu_.chebyshev_step(n * kSlDt);
-                } else {
-                    gpu_mf_.step(n);
-                }
-            } else {
+            if (gpu_ready_ && !step_on_gpu(n)) {
+                leave_gpu_with_its_last_state();  // this frame's n still to do
+            }
+            if (!gpu_ready_) {
                 for (int k = 0; k < n; ++k) {
                     if (exact_mode_) {
                         // exact = closed system: alpha unused.
@@ -221,32 +220,27 @@ public:
         const double nz = nv.z;
         std::uniform_real_distribution<double> uni(0.0, 1.0);
         bool measured = true;
-        // Delegate the Born measurement to the quantum core (GPU engine or CPU
-        // oracle fallback); the orchestrator only chooses the axis and draws u.
         if (exact_mode_ && gpu_ready_) {
             // Engine self-restores its field site UBOs; outcome bitstring unused
             // here (HUD tally reads bloch()).
             measured = gpu_.measure_exact(nx, ny, nz, uni(rng_)).has_value();
         } else if (exact_mode_) {
-            const double th = std::acos(std::clamp(nz, -1.0, 1.0));
-            const double axn = std::hypot(-ny, nx);
-            const double ax = axn > 1e-12 ? -ny / axn : 1.0;
-            const double ay = axn > 1e-12 ? nx / axn : 0.0;
-            for (int i = 0; i < kSlN * kSlN; ++i) {
-                ses::exact_site_rotate(exact_, i, ax, ay, 0.0, -th);
+            const auto [axis, th] = ses::z_to_axis(nv);
+            for (int i = 0; i < kSlSites; ++i) {
+                ses::exact_site_rotate(exact_, i, axis.x, axis.y, 0.0, -th);
             }
-            for (int i = 0; i < kSlN * kSlN; ++i) {
+            for (int i = 0; i < kSlSites; ++i) {
                 ses::exact_measure_z(exact_, i, uni(rng_));
             }
-            for (int i = 0; i < kSlN * kSlN; ++i) {
-                ses::exact_site_rotate(exact_, i, ax, ay, 0.0, th);
+            for (int i = 0; i < kSlSites; ++i) {
+                ses::exact_site_rotate(exact_, i, axis.x, axis.y, 0.0, th);
             }
         } else if (gpu_ready_) {
-            float u[kSlN * kSlN];
-            for (int i = 0; i < kSlN * kSlN; ++i) {
+            float u[kSlSites];
+            for (int i = 0; i < kSlSites; ++i) {
                 u[i] = static_cast<float>(uni(rng_));
             }
-            gpu_mf_.measure(nx, ny, nz, u);
+            measured = gpu_mf_.measure(nx, ny, nz, u);
         } else {
             for (auto& s : lat_.s) {
                 ses::spin_measure(s, nx, ny, nz, uni(rng_));
@@ -258,16 +252,15 @@ public:
             return;
         }
         refresh_bloch();
-        // HUD tally: how many collapsed arrows point along +n. Pure geometry on
-        // the measured state -- the Born physics happened in the core above.
+        // HUD tally: how many collapsed arrows point along +n.
         int plus = 0;
-        for (int i = 0; i < kSlN * kSlN; ++i) {
+        for (int i = 0; i < kSlSites; ++i) {
             const std::size_t o = static_cast<std::size_t>(3 * i);
             if (nx * bloch_[o] + ny * bloch_[o + 1] + nz * bloch_[o + 2] > 0.0) {
                 ++plus;
             }
         }
-        note_ = strf("measured: {}/{} aligned", plus, kSlN * kSlN);
+        note_ = strf("measured: {}/{} aligned", plus, kSlSites);
         display_changed_ = true;
         title_dirty_ = true;
     }
@@ -284,10 +277,6 @@ public:
 
     bool solving() const override { return false; }
     bool scene_ready() const override { return true; }
-    void set_time_scale(int scale) override {
-        time_scale_ = clamp_time_scale(scale);
-    }
-    int time_scale() const override { return time_scale_; }
     double sim_time() const override { return sim_time_; }
     double sim_dt() const override { return kSlDt; }
     // Exact mode supplies fewer steps per tick (CPU fallback cost); the
@@ -336,7 +325,7 @@ public:
     }
 
     // one Bloch sphere per site (fresnel marker pass).
-    int marker_count() const override { return kSlN * kSlN; }
+    int marker_count() const override { return kSlSites; }
     SceneMarker marker(int i) const override {
         const SiteXY c = site_center(i);
         return {static_cast<float>(c.x), static_cast<float>(c.y), 0.0f,
@@ -345,23 +334,23 @@ public:
 
     // per site: 2 static rings + 1 live arrow.
     int overlay_curve_count() const override {
-        return 3 * kSlN * kSlN;
+        return 3 * kSlSites;
     }
     OverlayCurve overlay_curve(int i) const override {
         const int site = i / 3;
         const int part = i % 3;
         if (part < 2) {
-            return {&rings_[static_cast<std::size_t>(2 * site + part)][0],
-                    static_cast<int>(
-                        rings_[static_cast<std::size_t>(2 * site + part)]
-                            .size() /
-                        3),
-                    0.75f, 0.80f, 0.95f, 0.22f};
+            const std::vector<float>& ring =
+                rings_[static_cast<std::size_t>(2 * site + part)];
+            return {.xyz = ring.data(),
+                    .count = static_cast<int>(ring.size() / 3),
+                    .r = 0.75f, .g = 0.80f, .b = 0.95f, .a = 0.22f};
         }
-        return {&arrows_[static_cast<std::size_t>(site)][0],
-                static_cast<int>(
-                    arrows_[static_cast<std::size_t>(site)].size() / 3),
-                1.0f, 0.75f, 0.20f, 1.0f};
+        const std::vector<float>& arrow =
+            arrows_[static_cast<std::size_t>(site)];
+        return {.xyz = arrow.data(),
+                .count = static_cast<int>(arrow.size() / 3),
+                .r = 1.0f, .g = 0.75f, .b = 0.20f};
     }
 
     double default_camera_azimuth() const override { return 0.35; }
@@ -390,10 +379,10 @@ private:
     template <typename Sign>
     double signed_mean_norm(Sign sign) const {
         ses::Vec3d acc{};
-        for (int i = 0; i < kSlN * kSlN; ++i) {
+        for (int i = 0; i < kSlSites; ++i) {
             acc = acc + sign(i) * site_bloch(i);
         }
-        return ses::length(acc) / (kSlN * kSlN);
+        return ses::length(acc) / kSlSites;
     }
 
     void after_seed(const char* what) {
@@ -416,52 +405,71 @@ private:
     // spinors in lat_: exact up to a per-site global phase.
     void lat_from_bloch() {
         refresh_bloch();
-        for (int i = 0; i < kSlN * kSlN; ++i) {
+        for (int i = 0; i < kSlSites; ++i) {
             const ses::Vec3d d = ses::unit_or_z(site_bloch(i));
             lat_.s[static_cast<std::size_t>(i)] =
                 ses::spinor_from_bloch(d.x, d.y, d.z);
         }
     }
 
-    // The device is gone and its calls are no-ops: without this the last
-    // arrows would be replayed forever. Carry on from them on the CPU. Exact
-    // mode restarts as their product state (the 2^16 amplitudes cannot be
-    // read back any more) -- the conversion set_exact() does between modes.
-    void leave_gpu_after_device_loss() {
-        lat_from_bloch();  // the engines' last host-side Bloch vectors
+    // Evolve + Bloch-reduce on device; only 48 floats read back. Exact mode:
+    // the whole frame's dt in one Chebyshev expansion; mean-field: Strang.
+    // False = the batch never ran.
+    [[nodiscard]] bool step_on_gpu(int n) {
+        return exact_mode_ ? gpu_.chebyshev_step(n * kSlDt) : gpu_mf_.step(n);
+    }
+
+    // Carry on from the last arrows on the CPU. Exact mode takes the 2^16
+    // amplitudes while the device still answers; after a loss it restarts as
+    // the arrows' product state, the conversion set_exact() does.
+    void leave_gpu_with_its_last_state() {
+        lat_from_bloch();
         gpu_ready_ = false;
         if (exact_mode_) {
             exact_ = ses::exact_from_product(lat_);
+            if (gpu_.download_state()) {
+                exact_from_staging();
+            }
         }
-        note_ = "GPU lost: continuing on the CPU from the last arrows";
+        note_ = "GPU step refused: continuing on the CPU from its last state";
         title_dirty_ = true;
     }
-
-    // bloch() never saw a lost upload: lat_/exact_ stay the truth.
-    void leave_gpu_if_upload_lost() {
-        if (gpu_.device_lost()) {  // one context behind both engines
-            gpu_ready_ = false;
-            note_ = "GPU lost: continuing on the CPU";
+    // Normalized: the fp32 register drifts off |psi| = 1, the CPU step keeps it.
+    void exact_from_staging() {
+        const float* a = gpu_.state();
+        double norm = 0.0;
+        for (std::size_t m = 0; m < exact_.c.size(); ++m) {
+            exact_.c[m] = {a[2 * m], a[2 * m + 1]};
+            norm += std::norm(exact_.c[m]);
         }
+        for (std::complex<double>& z : exact_.c) {
+            z /= std::sqrt(norm);
+        }
+    }
+
+    // bloch() never saw a refused upload: lat_/exact_ stay the truth.
+    void leave_gpu_after_refused_upload() {
+        gpu_ready_ = false;
+        note_ = "GPU upload refused: continuing on the CPU";
     }
 
     void push_exact_to_gpu() {
-        if (gpu_ready_) {
-            gpu_.upload(exact_.c);
-            leave_gpu_if_upload_lost();
+        if (gpu_ready_ && !gpu_.upload(exact_.c)) {
+            leave_gpu_after_refused_upload();
         }
     }
     void upload_mf_to_gpu() {
         if (!gpu_ready_) {
             return;
         }
-        std::vector<std::complex<double>> up(kSlN * kSlN), dn(kSlN * kSlN);
-        for (int i = 0; i < kSlN * kSlN; ++i) {
+        std::vector<std::complex<double>> up(kSlSites), dn(kSlSites);
+        for (int i = 0; i < kSlSites; ++i) {
             up[static_cast<std::size_t>(i)] = lat_.s[static_cast<std::size_t>(i)].up;
             dn[static_cast<std::size_t>(i)] = lat_.s[static_cast<std::size_t>(i)].dn;
         }
-        gpu_mf_.upload(up, dn);
-        leave_gpu_if_upload_lost();
+        if (!gpu_mf_.upload(up, dn)) {
+            leave_gpu_after_refused_upload();
+        }
     }
     void sync_gpu_params() {
         if (!gpu_ready_) {
@@ -475,12 +483,12 @@ private:
         if (gpu_ready_) {
             // GPU-resident: <sigma> reduced on device, only 48 floats read back.
             const float* g = exact_mode_ ? gpu_.bloch() : gpu_mf_.bloch();
-            for (int i = 0; i < 3 * kSlN * kSlN; ++i) {
+            for (int i = 0; i < 3 * kSlSites; ++i) {
                 bloch_[static_cast<std::size_t>(i)] = static_cast<double>(g[i]);
             }
             return;
         }
-        for (int i = 0; i < kSlN * kSlN; ++i) {
+        for (int i = 0; i < kSlSites; ++i) {
             const ses::Vec3d p =
                 exact_mode_
                     ? ses::exact_site_bloch(exact_, i)
@@ -492,8 +500,8 @@ private:
     }
 
     void rebuild_rings() {
-        rings_.assign(2 * kSlN * kSlN, {});
-        for (int site = 0; site < kSlN * kSlN; ++site) {
+        rings_.assign(2 * kSlSites, {});
+        for (int site = 0; site < kSlSites; ++site) {
             const SiteXY c = site_center(site);
             for (int part = 0; part < 2; ++part) {
                 std::vector<float>& r =
@@ -517,8 +525,8 @@ private:
     }
 
     void rebuild_arrows() {
-        arrows_.assign(static_cast<std::size_t>(kSlN * kSlN), {});
-        for (int site = 0; site < kSlN * kSlN; ++site) {
+        arrows_.assign(static_cast<std::size_t>(kSlSites), {});
+        for (int site = 0; site < kSlSites; ++site) {
             const SiteXY c = site_center(site);
             // Exact mode: |<sigma>| < 1 when entangled -> arrow shrinks.
             const ses::Vec3d s = site_bloch(site);
@@ -545,13 +553,12 @@ private:
     bool gpu_ready_ = false;
     // per-site Bloch vectors [3/site], refreshed each frame from the live engine.
     std::vector<double> bloch_ =
-        std::vector<double>(3 * kSlN * kSlN, 0.0);
+        std::vector<double>(3 * kSlSites, 0.0);
     double b_[3] = {0.0, 0.0, 0.2};
     double j_ = kSlJ;
     double alpha_ = kSlAlpha;
     double sim_time_ = 0.0;
     int pending_steps_ = 0;
-    int time_scale_ = 1;
     std::uint64_t frames_ = 0;
     bool display_changed_ = true;
     bool title_dirty_ = true;

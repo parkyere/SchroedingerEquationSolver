@@ -1,9 +1,8 @@
 // Sample count packed in accum .a (scene alpha unused downstream).
-// SES_ACCUM_CAP mirrors host kAccumCap (vk_render.ixx, bake -D).
 import viz_util;
 
 #ifndef SES_ACCUM_CAP
-#define SES_ACCUM_CAP 512
+#error "bake with -DSES_ACCUM_CAP"
 #endif
 
 [[vk::binding(0, 0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> scene;

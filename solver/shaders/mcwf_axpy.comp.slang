@@ -7,6 +7,8 @@ import radial_sample;
 [[vk::binding(0, 0)]] RWStructuredBuffer<Complex, Std430DataLayout> psi;
 [[vk::binding(5, 0)]] StructuredBuffer<float, Std430DataLayout> u;
 
+static const int kMcwfSlots = 8;  // host kMcwfSlots
+
 struct Params {
     uint n;
     int nx;
@@ -18,8 +20,8 @@ struct Params {
     float h_radial;
     float rmax;
     float pad0;
-    int4 lm[8];      // .x = l, .y = m
-    float4 coef[8];  // .x = cre, .y = cim, .z = inv_norm
+    int4 lm[kMcwfSlots];      // .x = l, .y = m
+    float4 coef[kMcwfSlots];  // .x = cre, .y = cim, .z = inv_norm
 };
 [[vk::binding(1, 0)]] ConstantBuffer<Params, Std140DataLayout> params;
 
@@ -30,7 +32,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
     if (idx >= params.n) {
         return;
     }
-    int3 ijk = unflatten_moddiv(idx, params.nx, params.ny);
+    int3 ijk = unflatten_pow2(idx, params.nx, params.ny);
     float3 p = cell_pos(ijk, params.box_min.xyz, params.cell_h.xyz);
     float r = length(p);
     RadialBin rb = radial_bin(r, params.h_radial);

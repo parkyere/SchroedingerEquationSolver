@@ -29,7 +29,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
     if (idx >= params.n) {
         return;
     }
-    int3 v = unflatten_moddiv(idx, params.nx, params.ny);
+    int3 v = unflatten_pow2(idx, params.nx, params.ny);
     int f = comp(v, params.freq_axis);
     int p = comp(v, params.coord_axis);
     // 2f<nf (not f<nf/2): keeps DC=0 at nf=1; matches CPU fftfreq contract.

@@ -1,5 +1,4 @@
 // Ternary not v[i]: dynamic index spills float3 to addressable Function storage.
-// Shared by the clip/slice render shaders.
 module vec;
 
 public float comp(float3 v, int i) { return i == 0 ? v.x : (i == 1 ? v.y : v.z); }

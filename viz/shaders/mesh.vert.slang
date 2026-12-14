@@ -1,6 +1,7 @@
-// Ubo must byte-match the fragment stage's UBO; eye is vec4-padded (.xyz payload).
 // MVP bakes the GL->Vulkan clip correction (y-flip, depth [-1,1]->[0,1]) host-side;
 // plain mul(mvp,p) -- column-major matches GLSL mvp*p, no clip fix here.
+import mesh_ubo;
+
 struct VSIn {
     [[vk::location(0)]] float3 pos : POSITION;
     [[vk::location(1)]] float3 normal : NORMAL;
@@ -13,11 +14,7 @@ struct VSOut {
     [[vk::location(2)]] float3 v_color : TEXCOORD2;
 };
 
-struct Ubo {
-    float4x4 mvp;
-    float4 eye;
-};
-[[vk::binding(0, 0)]] ConstantBuffer<Ubo, Std140DataLayout> ubo;
+[[vk::binding(0, 0)]] ConstantBuffer<MeshUbo, Std140DataLayout> ubo;
 
 [shader("vertex")]
 VSOut main(VSIn input) {

@@ -2,7 +2,9 @@ module;
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -92,6 +94,28 @@ inline std::string strip_footer(const StripLevels& levels, double emax_ev) {
     }
     return std::format("0-{:.0f} eV  in band: {:.0f}%", emax_ev,
                        100.0 * in_band);
+}
+
+struct SpectralLine {
+    int cents;  // 0.01 eV
+    int count;
+};
+
+// Photon energies (eV) as ascending 0.01 eV lines over (0, emax].
+inline std::vector<SpectralLine> bucket_lines(std::span<const double> ev,
+                                              double emax) {
+    std::map<int, int> counts;
+    for (const double e : ev) {
+        if (std::isfinite(e) && e > 0.0 && e <= emax) {
+            ++counts[static_cast<int>(std::lround(e * 100.0))];
+        }
+    }
+    std::vector<SpectralLine> lines;
+    lines.reserve(counts.size());
+    for (const auto& [cents, count] : counts) {
+        lines.push_back({cents, count});
+    }
+    return lines;
 }
 
 // BilliardApi::avg_center_fraction for display.

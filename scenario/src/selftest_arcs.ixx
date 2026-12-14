@@ -6,8 +6,12 @@ module;
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 export module ses.scenario.selftest_arcs;
@@ -77,7 +81,7 @@ inline constexpr ArcSpec kArcSpecs[] = {
     {"selftest-rabi", nullptr, false},
     {"selftest-rotate", nullptr, false},
     {"selftest-rutherford", "rutherford3d", false},
-    {"selftest-scene", nullptr, false},
+    {"selftest-scene", "hydrogen", true},
     {"selftest-spin", "spin", false},
     {"selftest-spins", "spins", false},
     {"selftest-trapdecay", "harmonic", false},
@@ -86,7 +90,7 @@ inline constexpr ArcSpec kArcSpecs[] = {
 };
 
 // Capped: a manifold that never arms (GPU init failure) must FAIL, not hang.
-// 3000 x 100 ms = 5 min, generous for the slowest supported GPU.
+// 3000 polls, 7 frames each.
 template <typename ShellT, typename F>
 void run_when_manifold_ready(ShellT* shell, F fn, int polls = 0) {
     constexpr int kMaxPolls = 3000;
@@ -126,6 +130,26 @@ void selftest_scene_wait_running(ShellT* shell, const char* name, int polls,
     shell->sched().after(500, [shell, name, polls, done, anchor] {
         selftest_scene_wait_running(shell, name, polls + 1, done, anchor);
     });
+}
+
+// A scene hop, then the running check. after(1): the swap runs before the
+// next callback, so the clock anchor is the new scene's, not the one left.
+template <typename ShellT, typename Done>
+void selftest_hop(ShellT* shell, const char* scene, Done done) {
+    shell->request_scene(scene);
+    shell->sched().after(1, [shell, scene, done] {
+        selftest_scene_wait_running(shell, scene, 0, done);
+    });
+}
+
+// The scene kArcSpecs forces for the arc.
+constexpr const char* arc_scene(std::string_view flag) {
+    for (const ArcSpec& a : kArcSpecs) {
+        if (flag == a.flag) {
+            return a.scene;
+        }
+    }
+    return nullptr;
 }
 
 // Poll (64 ms, up to 1000 polls) until the photon streak overlay shows; flips
@@ -184,12 +208,44 @@ ApiT* require_api(ShellT* shell, const char* name, ApiT* api, bool runs) {
     return nullptr;
 }
 
+// body(api) once the arc's forced scene runs and exposes it; else FAIL.
+template <typename ShellT, typename ApiT, typename Body>
+void with_scene_api(ShellT* shell, const char* name, ApiT* (ShellT::*api)(),
+                    Body body) {
+    shell->sched().after(1000, [shell, name, api, body] {
+        selftest_scene_wait_running(
+            shell, arc_scene(name), 0, [shell, name, api, body](bool runs) {
+                ApiT* a = require_api(shell, name, (shell->*api)(), runs);
+                if (a != nullptr) {
+                    body(a);
+                }
+            });
+    });
+}
+
+// One half of an even two-state superposition (a collapse gives 0 or 1).
+inline bool is_half(double p) { return p > 0.35 && p < 0.65; }
+
+template <typename ShellT>
+bool title_has(ShellT* shell, const char* what) {
+    return shell->director().title_text().find(what) != std::string::npos;
+}
+
+// The 2D scenes look the same after a fall back to the CPU: say so.
+template <typename ShellT>
+bool stepped_on_gpu(ShellT* shell, const char* name) {
+    const bool on_gpu = shell->director().steps_on_gpu();
+    if (!on_gpu) {
+        std::fprintf(stderr, "%s: the CPU stepped this scene\n", name);
+    }
+    return on_gpu;
+}
+
 // Bounded every()-poll: pred true -> on_ok once; else after timeout_ms ->
 // on_timeout (0 = uncapped). every() re-arms relative to each poll, so the
 // deadline can land between polls: it re-checks pred first, so on_timeout
 // runs only if pred never held (a handler that trusted otherwise could
-// return without request_exit and hang a headless run). One helper for the
-// shared_ptr self-id dances.
+// return without request_exit and hang a headless run).
 template <typename ShellT, typename Pred, typename Ok, typename Timeout>
 void poll_until(ShellT* shell, std::uint64_t period_ms,
                 std::uint64_t timeout_ms, Pred pred, Ok on_ok,
@@ -221,10 +277,32 @@ void poll_until(ShellT* shell, std::uint64_t period_ms,
     }
 }
 
+// A leg hands its verdict to the continuation it is given.
+using ArcVerdict = std::function<void(bool)>;
+using ArcLeg = std::function<void(ArcVerdict)>;
+using ArcLegs = std::shared_ptr<const std::vector<ArcLeg>>;
+
+// Every leg in order, a failed one included, then done(ok and every verdict).
+inline void run_legs_from(ArcLegs legs, std::size_t i, bool ok, ArcVerdict done) {
+    if (i == legs->size()) {
+        done(ok);
+        return;
+    }
+    (*legs)[i]([legs, i, ok, done](bool leg_ok) {
+        run_legs_from(legs, i + 1, ok && leg_ok, done);
+    });
+}
+inline void run_legs(bool ok_in, std::vector<ArcLeg> legs, ArcVerdict done) {
+    run_legs_from(std::make_shared<std::vector<ArcLeg>>(std::move(legs)), 0,
+                  ok_in, std::move(done));
+}
+
 // ---- --selftest-benzene-ring legs ------------------------------------------
 
 constexpr int kBenzeneRing = 6;  // first valence state
 constexpr int kBenzenePair = 7;  // a member of the first ring pair
+constexpr double kBenzeneRingE = -15.471;  // Ha, converged
+constexpr double kBenzeneETol = 0.05;  // Ha; an H nucleus missing moves 1.4
 
 // A chain that stopped (allocation, capture, a failed command) ends the
 // wait: pending() goes idle short of state k.
@@ -441,7 +519,8 @@ void benzene_pair_leg(ShellT* shell, const char* name) {
     const double gap = m->energy(kBenzenePair) - m->energy(kBenzeneRing);
     const double purity = m->mirror_purity();
     const bool conv = m->converged(kBenzenePair);
-    const bool pass = conv && gap > 0.05 && gap < 1.0 && purity > 0.9999;
+    // 0.145 Ha converged.
+    const bool pass = conv && gap > 0.12 && gap < 0.17 && purity > 0.9999;
     std::fprintf(stderr,
                  "%s: state %d: E - E(state %d) = %.4f Ha, mirror purity "
                  "%.6f, converged %d  [%s]\n",
@@ -470,7 +549,9 @@ void benzene_ring_leg(ShellT* shell, const char* name) {
     const bool skipped_other = !m->prepared(1) && !m->prepared(2) &&
                                !m->prepared(3) && !m->prepared(5);
     const bool pass = conv && same_sec && skipped_other &&
-                      e_ring > e_core + 5.0 && e_ring < -10.0 && near < 0.3;
+                      e_ring > e_core + 5.0 &&
+                      std::abs(e_ring - kBenzeneRingE) < kBenzeneETol &&
+                      near < 0.3;
     std::fprintf(stderr,
                  "%s: E(core) = %.3f, E(state %d) = %.3f Ha, P(d_C < 0.55) = "
                  "%.3f, converged %d, sector cores %d, skipped other %d  [%s]\n",
@@ -499,8 +580,8 @@ void benzene_ring_leg(ShellT* shell, const char* name) {
 
 // Paused Surface view: the glass shells are the only marker pixels. One dial
 // value per step, the frame rendered after it is grabbed.
-constexpr double kShellDial[] = {1.0, 1.0, 0.5, 0.0, 0.0};
-constexpr int kShellSteps = 5;
+constexpr std::array kShellDial{1.0, 1.0, 0.5, 0.0, 0.0};
+constexpr int kShellSteps = static_cast<int>(kShellDial.size());
 constexpr int kShellTol = 12;     // channel steps, above the frame dither
 constexpr int kShellStill = 60;   // pixels two frames of one dial may differ in
 // Pixels the 12 shells must change between dial 1 and 0 (282 at the default
@@ -509,10 +590,89 @@ constexpr int kShellSeen = 150;
 
 using ShellFrames = std::vector<std::vector<std::uint8_t>>;
 
-// A still picture averaged for a while, the camera moved, and the new window's
-// first averaged frame lost before its submit: the next frame must start the
-// window over, not blend into the old camera's average. Harmonic: benzene's
-// ring overlay keeps that scene out of the average.
+// Still paused: the flow switched on draws whole trails on the next frame.
+// The packet's v = 0.64 au gives 4.5-bohr streaks, ~6e4 px; 512 streaks left
+// as dots stay under kTrailSeen.
+constexpr int kTrailSeen = 5000;
+
+template <typename ShellT>
+void paused_flow_leg(ShellT* shell, const char* name) {
+    auto bare = std::make_shared<std::vector<std::uint8_t>>();
+    const bool drawn = !shell->flow_on() && shell->grab_frame(bare.get());
+    shell->toggle_flow();
+    shell->sched().after(1, [shell, name, bare, drawn] {
+        std::vector<std::uint8_t> flow;
+        const int trails =
+            drawn && shell->grab_frame(&flow)
+                ? ses::changed_pixels(*bare, flow, kShellTol)
+                : -1;
+        const bool pass = trails >= kTrailSeen;
+        std::fprintf(stderr,
+                     "%s: flow switched on while paused: %d px of trails on "
+                     "the next frame (>= %d)  [%s]\n",
+                     name, trails, kTrailSeen, pass ? "PASS" : "FAIL");
+        shell->request_exit(pass ? 0 : 1);
+    });
+}
+
+// Paused cloud: the absorbance dial moves and that frame is lost before its
+// submit. The next one must still rebuild the self-shadow: it matches a frame
+// drawn after the dial went away and came back (a stale shadow is ~1e5 px
+// off).
+constexpr double kDenseFog = 2.0;
+
+template <typename ShellT>
+void lost_rebuild_leg(ShellT* shell, const char* name) {
+    const double fog = shell->absorbance();
+    auto thin = std::make_shared<std::vector<std::uint8_t>>();
+    const bool drawn = shell->grab_frame(thin.get());
+    shell->set_absorbance(kDenseFog);
+    shell->arm_begin_fault(true);
+    shell->sched().after(1, [shell, name, fog, thin, drawn] {
+        std::vector<std::uint8_t> none;
+        const bool tried = !shell->begin_fault_armed();
+        shell->arm_begin_fault(false);
+        const bool lost = tried && !shell->grab_frame(&none);
+        shell->sched().after(1, [shell, name, fog, thin, drawn, lost] {
+            auto next = std::make_shared<std::vector<std::uint8_t>>();
+            const bool back = shell->grab_frame(next.get());
+            shell->set_absorbance(fog);
+            shell->sched().after(1, [shell, name, fog, thin, next, drawn, lost,
+                                     back] {
+                shell->set_absorbance(kDenseFog);
+                shell->sched().after(1, [shell, name, fog, thin, next, drawn,
+                                         lost, back] {
+                    std::vector<std::uint8_t> rebuilt;
+                    const bool ok = drawn && back && shell->grab_frame(&rebuilt);
+                    const int dial =
+                        ok ? ses::changed_pixels(*thin, rebuilt, kShellTol) : -1;
+                    const int off =
+                        ok ? ses::changed_pixels(*next, rebuilt, kShellTol) : -1;
+                    const bool pass = lost && dial >= kShellSeen && off >= 0 &&
+                                      off <= kShellStill;
+                    std::fprintf(stderr,
+                                 "%s: fog dial changed %d px, its first frame "
+                                 "lost %d, the next differs from a rebuilt one "
+                                 "in %d px (<= %d)  [%s]\n",
+                                 name, dial, lost ? 1 : 0, off, kShellStill,
+                                 pass ? "PASS" : "FAIL");
+                    if (!pass) {
+                        shell->request_exit(1);
+                        return;
+                    }
+                    shell->set_absorbance(fog);
+                    shell->sched().after(1, [shell, name] {
+                        paused_flow_leg(shell, name);
+                    });
+                });
+            });
+        });
+    });
+}
+
+// The camera moved off an averaged still picture, and the new window's first
+// frame lost before its submit: the next frame starts the window over, not
+// blending into the old camera's average.
 template <typename ShellT>
 void accumulation_restart_leg(ShellT* shell, const char* name) {
     shell->toggle_pause();
@@ -543,7 +703,11 @@ void accumulation_restart_leg(ShellT* shell, const char* name) {
                                  "in %d px (<= %d)  [%s]\n",
                                  name, shift, tried ? 1 : 0, off, kShellStill,
                                  pass ? "PASS" : "FAIL");
-                    shell->request_exit(pass ? 0 : 1);
+                    if (!pass) {
+                        shell->request_exit(1);
+                        return;
+                    }
+                    lost_rebuild_leg(shell, name);
                 });
             });
         });
@@ -590,17 +754,18 @@ void fallback_upload_leg(ShellT* shell, const char* name) {
                     shell->request_exit(1);
                     return;
                 }
-                shell->request_scene("harmonic");
-                selftest_scene_wait_running(
-                    shell, "harmonic", 0, [shell, name](bool runs) {
-                        if (!runs) {
-                            std::fprintf(stderr, "%s: harmonic STALLED  [FAIL]\n",
-                                         name);
-                            shell->request_exit(1);
-                            return;
-                        }
-                        accumulation_restart_leg(shell, name);
-                    });
+                selftest_hop(shell, "harmonic", [shell, name](bool runs) {
+                    if (!runs || !shell->director().gpu_ok() ||
+                        !shell->cloud_view()) {
+                        std::fprintf(stderr,
+                                     "%s: no harmonic cloud on the GPU path  "
+                                     "[FAIL]\n",
+                                     name);
+                        shell->request_exit(1);
+                        return;
+                    }
+                    accumulation_restart_leg(shell, name);
+                });
             });
         });
     });
@@ -641,7 +806,7 @@ void benzene_shell_step(ShellT* shell, const char* name, int i,
         benzene_shell_verdict(shell, name, *frames);
         return;
     }
-    shell->ml()->set_marker_opacity(kShellDial[i]);
+    shell->ml()->set_marker_opacity(kShellDial[static_cast<std::size_t>(i)]);
     shell->sched().after(400, [shell, name, i, frames] {
         shell->sched().after(200, [shell, name, i, frames] {
             std::vector<std::uint8_t> rgba;
@@ -661,6 +826,8 @@ void benzene_shell_step(ShellT* shell, const char* name, int i,
 
 constexpr int kBenzenePi = 12;  // first z-odd (pi) rung
 constexpr int kBenzenePiRungs = 3;  // a2u and the e1g pair
+constexpr std::array<double, kBenzenePiRungs> kBenzenePiE{
+    -14.336, -14.277, -14.277};  // Ha, converged
 
 // Mirror sector of psi, one sign per axis; 0 = that mirror mixes it.
 template <typename ShellT>
@@ -673,7 +840,7 @@ std::array<int, 3> benzene_sector(ShellT* shell) {
     return s;
 }
 
-// pi 1..3 after the chain: named, converged, ascending, off the core band,
+// pi 1..3 after the chain: named, converged, ascending, at their levels,
 // and in the D2h sectors of a2u (+,+,-) and of the e1g pair, one member in
 // (-,+,-) and one in (+,-,-). E / D walk the pi chain; pi 1 holds under
 // real time.
@@ -694,7 +861,7 @@ void benzene_pi_leg(ShellT* shell, const char* name) {
                 std::string{m->orbital_label(k)} == "pi " + std::to_string(j + 1);
         conv = conv && m->converged(k);
         e[at] = m->energy(k);
-        window = window && e[at] > -20.0 && e[at] < 0.0;
+        window = window && std::abs(e[at] - kBenzenePiE[at]) < kBenzeneETol;
         ordered = ordered && (j == 0 || e[at] >= e[at - 1]);
         m->prepare(k);  // cached: on screen at once
         on_screen = on_screen && m->shown() == k;
@@ -706,8 +873,7 @@ void benzene_pi_leg(ShellT* shell, const char* name) {
     const bool sectors = sec[0] == a2u &&
                          ((sec[1] == e1g_x && sec[2] == e1g_y) ||
                           (sec[1] == e1g_y && sec[2] == e1g_x));
-    // Exact unsnapped D6h geometry collapses the e1g pair splitting from
-    // ~3.85 mHa down to ~0.02 mHa (< 0.20 mHa ceiling).
+    // e1g is degenerate on exact D6h nuclei: < 0.2 mHa is the grid's share.
     const double split = e[2] - e[1];
     const bool degen = split >= 0.0 && split < 2e-4;
     const bool own_track = !m->prepared(0);  // no sigma rung relaxed first
@@ -716,7 +882,7 @@ void benzene_pi_leg(ShellT* shell, const char* name) {
     std::fprintf(stderr,
                  "%s: pi 1..3 E = %.5f, %.5f, %.5f Ha (e1g pair split %.3f mHa, "
                  "D6h degen %d); sectors (%+d%+d%+d) (%+d%+d%+d) (%+d%+d%+d); "
-                 "named %d, converged %d, ascending %d, off the cores %d, "
+                 "named %d, converged %d, ascending %d, at their levels %d, "
                  "on screen %d, sigma untouched %d  [%s]\n",
                  name, e[0], e[1], e[2], split * 1e3, degen ? 1 : 0, sec[0][0],
                  sec[0][1], sec[0][2], sec[1][0], sec[1][1], sec[1][2],
@@ -892,12 +1058,9 @@ constexpr double kProjectFaultIonizeField = 0.03;  // au
 // it exp(-12.5).
 constexpr double kProjectFaultJumpHold = 100.0;  // au
 
-// One half of an even two-state superposition (a collapse gives 0 or 1).
-inline bool project_fault_half(double p) { return p > 0.35 && p < 0.65; }
-
-template <typename ShellT>
-bool project_fault_title_has(ShellT* shell, const char* what) {
-    return shell->director().title_text().find(what) != std::string::npos;
+// The decay clock: every accrued interval is in one of the three.
+inline double decay_clock(const ProjectionAudit& a) {
+    return a.tried_time + a.pending_time + a.dropped_time;
 }
 
 // Something was held at `at`; by `a1` exactly it was dropped and no hold is
@@ -909,16 +1072,13 @@ inline bool project_fault_dropped_held(const ProjectionAudit& at,
            a1.dropped_time == at.dropped_time + at.held_time;
 }
 
-// A measurement over a failed deposit: request() queues it with the seam
-// armed for its deposit; 800 ms later the deposit was tried, the measurement
-// cancelled once, the title says so and still shows `kept` (a control or
-// readout the request found), and the scene RNG drew nothing. The title must
-// not say "cancelled" before. done(ok).
+// A measurement over a failed deposit is cancelled; `kept` = a control or
+// readout the request found, still in the title. done(ok).
 template <typename ShellT, typename Request, typename Done>
 void project_fault_cancel(ShellT* shell, const char* name, const char* what,
                           const char* kept, Request request, Done done) {
     const ProjectionAudit a0 = shell->director().projection_audit();
-    const bool fresh = !project_fault_title_has(shell, "cancelled");
+    const bool fresh = !title_has(shell, "cancelled");
     request();
     shell->arm_project_fault(true);  // the measurement's deposit
     shell->sched().after(800, [shell, name, what, kept, a0, fresh, done] {
@@ -927,8 +1087,8 @@ void project_fault_cancel(ShellT* shell, const char* name, const char* what,
         const ProjectionAudit a1 = shell->director().projection_audit();
         const long long cancelled =
             a1.measures_cancelled - a0.measures_cancelled;
-        const bool said = fresh && project_fault_title_has(shell, "cancelled");
-        const bool left = project_fault_title_has(shell, kept);
+        const bool said = fresh && title_has(shell, "cancelled");
+        const bool left = title_has(shell, kept);
         const bool drew_none = a1.rng_next == a0.rng_next;
         const bool ok = tried && cancelled == 1 && said && left && drew_none;
         std::fprintf(stderr,
@@ -941,14 +1101,8 @@ void project_fault_cancel(ShellT* shell, const char* name, const char* what,
     });
 }
 
-// Decay armed just before: wait 1 s, arm the seam, let a title tick's
-// deposit take it, then the next trial, then 1 s more. Exactly one trial
-// skipped; on that tick the whole pending interval held (none tried) and
-// nothing drawn; the next trial tried the hold and all accrued since (right
-// after it: pending and held 0, tried += the hold + the sim time stepped
-// since the skip, nothing dropped); then still nothing dropped and the decay
-// clock (tried + pending + dropped) moved by the sim time stepped (each
-// within kProjectFaultClockTol).
+// Decay armed just before: one title-tick trial skipped, its interval held,
+// then tried with all accrued since.
 template <typename ShellT, typename Next>
 void project_fault_skip_window(ShellT* shell, const char* name,
                                const char* scene, Next next) {
@@ -1004,10 +1158,7 @@ void project_fault_skip_window(ShellT* shell, const char* name,
                             const long long skipped =
                                 a1.trials_skipped - a0.trials_skipped;
                             const double clock =
-                                (a1.tried_time + a1.pending_time +
-                                 a1.dropped_time) -
-                                (a0.tried_time + a0.pending_time +
-                                 a0.dropped_time);
+                                decay_clock(a1) - decay_clock(a0);
                             const bool none_dropped =
                                 a1.dropped_time == a0.dropped_time;
                             const bool kept = std::abs(clock - stepped) <
@@ -1037,14 +1188,9 @@ void project_fault_skip_window(ShellT* shell, const char* name,
     });
 }
 
-// Decay still armed: a new state (prepare) with nothing held and pending > 0
-// (a batch or more after the last trial) drops nothing and leaves pending as
-// it was (pending -= 0.0). Then two trials skipped in a row, each holding
-// all of pending, none tried or dropped between, the pacing at the top from
-// right after the first: the second's pending is the first's plus the sim
-// time stepped since. x1 again, a new state right after drops that hold (the
-// replaced psi's): none of it tried, the clock (tried + pending + dropped)
-// unmoved. Both clock checks within kProjectFaultClockTol.
+// Decay still armed: prepare() with nothing held drops nothing; after two
+// skips in a row (the top pacing between them, x1 again after) it drops just
+// their hold.
 template <typename ShellT, typename Prepare, typename Next>
 void project_fault_drop_window(ShellT* shell, const char* name,
                                const char* scene, Prepare prepare, Next next) {
@@ -1091,10 +1237,7 @@ void project_fault_drop_window(ShellT* shell, const char* name,
                         prepare();
                         const ProjectionAudit a1 =
                             shell->director().projection_audit();
-                        const double moved =
-                            (a1.tried_time + a1.pending_time +
-                             a1.dropped_time) -
-                            (at.tried_time + at.pending_time + at.dropped_time);
+                        const double moved = decay_clock(a1) - decay_clock(at);
                         const bool untried = a1.tried_time == at.tried_time;
                         const bool gone = project_fault_dropped_held(at, a1) &&
                                           untried &&
@@ -1188,185 +1331,163 @@ void project_fault_past_hold(ShellT* shell, const char* name,
         });
 }
 
-// Decay still armed: a measurement made a batch after a skipped trial
-// (pending > held, no trial since; a title batch first skips too) is a new
-// state too: the frame that services it drops just the held interval
-// (exactly: a trial first would have cleared the hold, a drop of all pending
-// drops more) and nothing is cancelled. That frame may then try what is
-// pending after the drop (such a trial clears the hold too, so "left" here
-// cannot show the drop cleared it), so the decay clock (tried + pending +
-// dropped) across it must move by the sim time stepped (within
-// kProjectFaultClockTol): a dropped hold also left pending, or tried, moves
-// it by the hold. The rest (pending - held) and the sim time stepped stay
-// pending, or that frame's trial tries all of it (pending 0; a trial runs
-// in a batch, so stepped > 0).
+// then() a batch after a skipped trial, the hold of that skip standing.
+template <typename ShellT, typename Then>
+void project_fault_over_hold(ShellT* shell, const char* name, const char* what,
+                             Then then) {
+    shell->arm_project_fault(true);
+    poll_until(
+        shell, 1, 5000, [shell] { return !shell->project_fault_armed(); },
+        [shell, name, what, then] {
+            project_fault_past_hold(shell, name, what, then);
+        },
+        [shell, name, what] {
+            std::fprintf(stderr,
+                         "%s: %s: title tick never tried a deposit  [FAIL]\n",
+                         name, what);
+            shell->request_exit(1);
+        });
+}
+
+// Decay still armed: a made measurement over a held interval drops just the
+// hold (exactly: a trial first would have cleared it). The frame that
+// services it may then try the rest, which clears the hold too, so "left"
+// cannot show the drop: the decay clock does, a hold also left pending or
+// tried moves it by the hold.
 template <typename ShellT, typename Request, typename Next>
 void project_fault_measure_drop(ShellT* shell, const char* name,
                                 const char* what, Request request, Next next) {
-    shell->arm_project_fault(true);
-    poll_until(
-        shell, 1, 5000, [shell] { return !shell->project_fault_armed(); },
-        [shell, name, what, request, next] {
-            project_fault_past_hold(shell, name, what, [shell, name, what,
-                                                        request, next] {
-                const ProjectionAudit at = shell->director().projection_audit();
-                const double sim_at = shell->director().sim_time();
-                request();
-                const auto report = [shell, name, what, next, at, sim_at] {
-                    const ProjectionAudit a1 =
-                        shell->director().projection_audit();
-                    const double dropped = a1.dropped_time - at.dropped_time;
-                    const double stepped =
-                        shell->director().sim_time() - sim_at;
-                    const double clock =
-                        (a1.tried_time + a1.pending_time + a1.dropped_time) -
-                        (at.tried_time + at.pending_time + at.dropped_time);
-                    const bool kept =
-                        std::abs(clock - stepped) < kProjectFaultClockTol;
-                    const bool none_cancelled =
-                        a1.measures_cancelled == at.measures_cancelled;
-                    const double rest_dt =
-                        at.pending_time - at.held_time + stepped;
-                    const bool rest =
-                        a1.tried_time == at.tried_time
-                            ? std::abs(a1.pending_time - rest_dt) <
-                                  kProjectFaultClockTol
-                            : stepped > 0.0 && a1.pending_time == 0.0 &&
-                                  std::abs(a1.tried_time - at.tried_time -
-                                           rest_dt) < kProjectFaultClockTol;
-                    const bool ok = at.pending_time > at.held_time &&
-                                    none_cancelled &&
-                                    project_fault_dropped_held(at, a1) &&
-                                    rest && kept;
-                    std::fprintf(stderr,
-                                 "%s: %s over a held interval: dropped %.4f "
-                                 "of %.4f au held (%.4f pending, %.4f left), "
-                                 "the rest and all stepped kept pending or "
-                                 "tried %d (%.4f pending), decay clock %.4f "
-                                 "au over %.4f au stepped, none cancelled %d"
-                                 "  [%s]\n",
-                                 name, what, dropped, at.held_time,
-                                 at.pending_time, a1.held_time, rest ? 1 : 0,
-                                 a1.pending_time, clock, stepped,
-                                 none_cancelled ? 1 : 0, ok ? "PASS" : "FAIL");
-                    next(ok);
-                };
-                poll_until(
-                    shell, 1, 2000,
-                    [shell, at] {
-                        return shell->director()
-                                   .projection_audit()
-                                   .dropped_time != at.dropped_time;
-                    },
-                    report, report);
-            });
-        },
-        [shell, name, what] {
+    project_fault_over_hold(shell, name, what, [shell, name, what, request,
+                                                next] {
+        const ProjectionAudit at = shell->director().projection_audit();
+        const double sim_at = shell->director().sim_time();
+        request();
+        const auto report = [shell, name, what, next, at, sim_at] {
+            const ProjectionAudit a1 =
+                shell->director().projection_audit();
+            const double dropped = a1.dropped_time - at.dropped_time;
+            const double stepped =
+                shell->director().sim_time() - sim_at;
+            const double clock = decay_clock(a1) - decay_clock(at);
+            const bool kept =
+                std::abs(clock - stepped) < kProjectFaultClockTol;
+            const bool none_cancelled =
+                a1.measures_cancelled == at.measures_cancelled;
+            const double rest_dt =
+                at.pending_time - at.held_time + stepped;
+            const bool rest =
+                a1.tried_time == at.tried_time
+                    ? std::abs(a1.pending_time - rest_dt) <
+                          kProjectFaultClockTol
+                    : stepped > 0.0 && a1.pending_time == 0.0 &&
+                          std::abs(a1.tried_time - at.tried_time -
+                                   rest_dt) < kProjectFaultClockTol;
+            const bool ok = at.pending_time > at.held_time &&
+                            none_cancelled &&
+                            project_fault_dropped_held(at, a1) &&
+                            rest && kept;
             std::fprintf(stderr,
-                         "%s: %s: title tick never tried a deposit  [FAIL]\n",
-                         name, what);
-            shell->request_exit(1);
-        });
+                         "%s: %s over a held interval: dropped %.4f "
+                         "of %.4f au held (%.4f pending, %.4f left), "
+                         "the rest and all stepped kept pending or "
+                         "tried %d (%.4f pending), decay clock %.4f "
+                         "au over %.4f au stepped, none cancelled %d"
+                         "  [%s]\n",
+                         name, what, dropped, at.held_time,
+                         at.pending_time, a1.held_time, rest ? 1 : 0,
+                         a1.pending_time, clock, stepped,
+                         none_cancelled ? 1 : 0, ok ? "PASS" : "FAIL");
+            next(ok);
+        };
+        poll_until(
+            shell, 1, 2000,
+            [shell, at] {
+                return shell->director()
+                           .projection_audit()
+                           .dropped_time != at.dropped_time;
+            },
+            report, report);
+    });
 }
 
-// Decay still armed: a measurement requested a batch after a skipped trial
-// (pending > held, no trial since; a title batch first skips too), with the
-// seam armed again for its deposit (the service runs before the batch, so
-// its project_psi reaches the seam first), is cancelled and is no new state:
-// across the frame that services it one measurement is cancelled, nothing
-// is dropped, and the hold is kept (held as it was, pending + the sim time
-// stepped, within kProjectFaultClockTol) or that frame's trial tries all of
-// pending (held and pending 0).
+// Decay still armed: a measurement cancelled over a held interval is no new
+// state. The service runs before the batch, so its project_psi reaches the
+// seam first; that frame's trial may then try all of pending.
 template <typename ShellT, typename Request, typename Next>
 void project_fault_cancel_keeps(ShellT* shell, const char* name,
                                 const char* what, Request request, Next next) {
-    shell->arm_project_fault(true);
-    poll_until(
-        shell, 1, 5000, [shell] { return !shell->project_fault_armed(); },
-        [shell, name, what, request, next] {
-            project_fault_past_hold(shell, name, what, [shell, name, what,
-                                                        request, next] {
-                const ProjectionAudit at = shell->director().projection_audit();
-                const double sim_at = shell->director().sim_time();
-                request();
-                shell->arm_project_fault(true);  // the measurement's deposit
-                poll_until(
-                    shell, 1, 2000,
-                    [shell] { return !shell->project_fault_armed(); },
-                    [shell, name, what, next, at, sim_at] {
-                        const ProjectionAudit a1 =
-                            shell->director().projection_audit();
-                        const double stepped =
-                            shell->director().sim_time() - sim_at;
-                        const long long cancelled =
-                            a1.measures_cancelled - at.measures_cancelled;
-                        const bool none_dropped =
-                            a1.dropped_time == at.dropped_time;
-                        const bool kept =
-                            a1.tried_time == at.tried_time
-                                ? a1.held_time == at.held_time &&
-                                      std::abs(a1.pending_time -
-                                               at.pending_time - stepped) <
-                                          kProjectFaultClockTol
-                                : stepped > 0.0 && a1.held_time == 0.0 &&
-                                      a1.pending_time == 0.0 &&
-                                      std::abs(a1.tried_time - at.tried_time -
-                                               (at.pending_time + stepped)) <
-                                          kProjectFaultClockTol;
-                        const bool ok = at.held_time > 0.0 &&
-                                        at.pending_time > at.held_time &&
-                                        cancelled == 1 && none_dropped && kept;
-                        std::fprintf(stderr,
-                                     "%s: %s cancelled over a held interval: "
-                                     "cancelled %lld, nothing dropped %d, "
-                                     "the hold kept or tried with all "
-                                     "pending %d (held %.4f -> %.4f au, "
-                                     "pending %.4f -> %.4f au, %.4f au "
-                                     "stepped)  [%s]\n",
-                                     name, what, cancelled,
-                                     none_dropped ? 1 : 0, kept ? 1 : 0,
-                                     at.held_time, a1.held_time,
-                                     at.pending_time, a1.pending_time, stepped,
-                                     ok ? "PASS" : "FAIL");
-                        next(ok);
-                    },
-                    [shell, name, what] {
-                        shell->arm_project_fault(false);
-                        std::fprintf(stderr,
-                                     "%s: %s: the measurement never tried a "
-                                     "deposit  [FAIL]\n",
-                                     name, what);
-                        shell->request_exit(1);
-                    });
+    project_fault_over_hold(shell, name, what, [shell, name, what, request,
+                                                next] {
+        const ProjectionAudit at = shell->director().projection_audit();
+        const double sim_at = shell->director().sim_time();
+        request();
+        shell->arm_project_fault(true);  // the measurement's deposit
+        poll_until(
+            shell, 1, 2000,
+            [shell] { return !shell->project_fault_armed(); },
+            [shell, name, what, next, at, sim_at] {
+                const ProjectionAudit a1 =
+                    shell->director().projection_audit();
+                const double stepped =
+                    shell->director().sim_time() - sim_at;
+                const long long cancelled =
+                    a1.measures_cancelled - at.measures_cancelled;
+                const bool none_dropped =
+                    a1.dropped_time == at.dropped_time;
+                const bool kept =
+                    a1.tried_time == at.tried_time
+                        ? a1.held_time == at.held_time &&
+                              std::abs(a1.pending_time -
+                                       at.pending_time - stepped) <
+                                  kProjectFaultClockTol
+                        : stepped > 0.0 && a1.held_time == 0.0 &&
+                              a1.pending_time == 0.0 &&
+                              std::abs(a1.tried_time - at.tried_time -
+                                       (at.pending_time + stepped)) <
+                                  kProjectFaultClockTol;
+                const bool ok = at.held_time > 0.0 &&
+                                at.pending_time > at.held_time &&
+                                cancelled == 1 && none_dropped && kept;
+                std::fprintf(stderr,
+                             "%s: %s cancelled over a held interval: "
+                             "cancelled %lld, nothing dropped %d, "
+                             "the hold kept or tried with all "
+                             "pending %d (held %.4f -> %.4f au, "
+                             "pending %.4f -> %.4f au, %.4f au "
+                             "stepped)  [%s]\n",
+                             name, what, cancelled,
+                             none_dropped ? 1 : 0, kept ? 1 : 0,
+                             at.held_time, a1.held_time,
+                             at.pending_time, a1.pending_time, stepped,
+                             ok ? "PASS" : "FAIL");
+                next(ok);
+            },
+            [shell, name, what] {
+                shell->arm_project_fault(false);
+                std::fprintf(stderr,
+                             "%s: %s: the measurement never tried a "
+                             "deposit  [FAIL]\n",
+                             name, what);
+                shell->request_exit(1);
             });
-        },
-        [shell, name, what] {
-            std::fprintf(stderr,
-                         "%s: %s: title tick never tried a deposit  [FAIL]\n",
-                         name, what);
-            shell->request_exit(1);
-        });
+    });
 }
 
-// Decay re-armed a batch after a skipped trial (pending > held, no trial
-// since; a title batch first skips too): the whole pending interval, the
-// held part with it, moves to dropped exactly (restart_decay_clock does
-// dropped += pending, the same double op as here; none of it tried, pending
-// restarts at 0, the clock unmoved); a new state then drops nothing (no
-// hold outlives the re-arm).
+// Decay re-armed over a held interval drops all of pending, the hold with it
+// (restart_decay_clock does dropped += pending, the same double op as here);
+// a new state then finds no hold.
 template <typename ShellT, typename Rearm, typename Prepare, typename Next>
 void project_fault_rearm_window(ShellT* shell, const char* name,
                                 const char* scene, Rearm rearm,
                                 Prepare prepare, Next next) {
-    const auto rearmed = [shell, name, scene, rearm, prepare, next] {
+    project_fault_over_hold(shell, name, scene, [shell, name, scene, rearm,
+                                                 prepare, next] {
         const ProjectionAudit at = shell->director().projection_audit();
         rearm();
         const ProjectionAudit a1 = shell->director().projection_audit();
         prepare();
         const ProjectionAudit a2 = shell->director().projection_audit();
-        const double moved =
-            (a1.tried_time + a1.pending_time + a1.dropped_time) -
-            (at.tried_time + at.pending_time + at.dropped_time);
+        const double moved = decay_clock(a1) - decay_clock(at);
         const bool untried = a1.tried_time == at.tried_time;
         const bool restarted =
             at.held_time > 0.0 && at.pending_time > at.held_time &&
@@ -1385,19 +1506,7 @@ void project_fault_rearm_window(ShellT* shell, const char* name,
                      untried ? 1 : 0, moved, none_left ? 1 : 0,
                      ok ? "PASS" : "FAIL");
         next(ok);
-    };
-    shell->arm_project_fault(true);
-    poll_until(
-        shell, 1, 5000, [shell] { return !shell->project_fault_armed(); },
-        [shell, name, scene, rearmed] {
-            project_fault_past_hold(shell, name, scene, rearmed);
-        },
-        [shell, name, scene] {
-            std::fprintf(stderr,
-                         "%s: %s title tick never tried a deposit  [FAIL]\n",
-                         name, scene);
-            shell->request_exit(1);
-        });
+    });
 }
 
 // relax() re-enters the relax; a measurement that is made then ends it.
@@ -1408,12 +1517,12 @@ void project_fault_made_ends_relax(ShellT* shell, const char* name,
     relax();
     const long long c0 =
         shell->director().projection_audit().measures_cancelled;
-    const bool was = project_fault_title_has(shell, "relaxing");
+    const bool was = title_has(shell, "relaxing");
     request();
     shell->sched().after(800, [shell, name, what, next, c0, was] {
         const bool none_cancelled =
             shell->director().projection_audit().measures_cancelled == c0;
-        const bool ended = !project_fault_title_has(shell, "relaxing");
+        const bool ended = !title_has(shell, "relaxing");
         const bool ok = was && none_cancelled && ended;
         std::fprintf(stderr,
                      "%s: %s made while relaxing: relax ended %d (none "
@@ -1431,9 +1540,9 @@ template <typename ShellT, typename Relax, typename Exit, typename Undo>
 bool project_fault_relax_ended(ShellT* shell, Relax relax, Exit exit,
                                Undo undo) {
     relax();
-    const bool was = project_fault_title_has(shell, "relaxing");
+    const bool was = title_has(shell, "relaxing");
     exit();
-    const bool ended = !project_fault_title_has(shell, "relaxing");
+    const bool ended = !title_has(shell, "relaxing");
     undo();
     return was && ended;
 }
@@ -1446,146 +1555,101 @@ inline bool project_fault_rest_kept(const ProjectionAudit& at,
            a1.pending_time == at.pending_time - at.held_time;
 }
 
-// Decay still armed: act() a batch after a skipped trial (pending > held, no
-// trial since; a title batch first skips too) makes a new state in the same
-// callback (false = its own check failed, e.g. a relax exit that did not end
-// the relax): just the held interval is dropped (the rest kept pending),
-// none of it tried, the clock unmoved.
+// Decay still armed: act() makes a new state over a held interval and drops
+// just the hold; act() returns its own check (false = failed).
 template <typename ShellT, typename Act, typename Next>
 void project_fault_act_drop(ShellT* shell, const char* name, const char* what,
                             Act act, Next next) {
-    shell->arm_project_fault(true);
-    poll_until(
-        shell, 1, 5000, [shell] { return !shell->project_fault_armed(); },
-        [shell, name, what, act, next] {
-            project_fault_past_hold(shell, name, what, [shell, name, what, act,
-                                                        next] {
-                const ProjectionAudit at = shell->director().projection_audit();
-                const bool act_ok = act();
-                const ProjectionAudit a1 = shell->director().projection_audit();
-                const double moved =
-                    (a1.tried_time + a1.pending_time + a1.dropped_time) -
-                    (at.tried_time + at.pending_time + at.dropped_time);
-                const bool untried = a1.tried_time == at.tried_time;
-                const bool rest = project_fault_rest_kept(at, a1);
-                const bool ok = act_ok && project_fault_dropped_held(at, a1) &&
-                                rest && untried &&
-                                std::abs(moved) < kProjectFaultClockTol;
-                std::fprintf(stderr,
-                             "%s: %s over a held interval: dropped %.4f of "
-                             "%.4f au held (%.4f left), rest kept pending %d "
-                             "(%.4f of %.4f au), tried untouched %d, clock "
-                             "moved %.1e au, act check %d  [%s]\n",
-                             name, what, a1.dropped_time - at.dropped_time,
-                             at.held_time, a1.held_time, rest ? 1 : 0,
-                             a1.pending_time, at.pending_time, untried ? 1 : 0,
-                             moved, act_ok ? 1 : 0, ok ? "PASS" : "FAIL");
-                // Next poll: act() can run for seconds (trap M, a 256^3 CPU
-                // measurement) and after() counts from this poll's timestamp.
-                shell->sched().after(0, [next, ok] { next(ok); });
-            });
-        },
-        [shell, name, what] {
-            std::fprintf(stderr,
-                         "%s: %s: title tick never tried a deposit  [FAIL]\n",
-                         name, what);
-            shell->request_exit(1);
-        });
+    project_fault_over_hold(shell, name, what, [shell, name, what, act,
+                                                next] {
+        const ProjectionAudit at = shell->director().projection_audit();
+        const bool act_ok = act();
+        const ProjectionAudit a1 = shell->director().projection_audit();
+        const double moved = decay_clock(a1) - decay_clock(at);
+        const bool untried = a1.tried_time == at.tried_time;
+        const bool rest = project_fault_rest_kept(at, a1);
+        const bool ok = act_ok && project_fault_dropped_held(at, a1) &&
+                        rest && untried &&
+                        std::abs(moved) < kProjectFaultClockTol;
+        std::fprintf(stderr,
+                     "%s: %s over a held interval: dropped %.4f of "
+                     "%.4f au held (%.4f left), rest kept pending %d "
+                     "(%.4f of %.4f au), tried untouched %d, clock "
+                     "moved %.1e au, act check %d  [%s]\n",
+                     name, what, a1.dropped_time - at.dropped_time,
+                     at.held_time, a1.held_time, rest ? 1 : 0,
+                     a1.pending_time, at.pending_time, untried ? 1 : 0,
+                     moved, act_ok ? 1 : 0, ok ? "PASS" : "FAIL");
+        // next frame
+        shell->sched().after(0, [next, ok] { next(ok); });
+    });
 }
 
-// Runs (what, act) pairs as project_fault_act_drop legs in order, then
-// done(ok_in and every leg's verdict).
-template <typename ShellT, typename Done>
-void project_fault_act_chain(ShellT*, const char*, bool ok_in, Done done) {
-    done(ok_in);
-}
-template <typename ShellT, typename Done, typename Act, typename... Rest>
-void project_fault_act_chain(ShellT* shell, const char* name, bool ok_in,
-                             Done done, const char* what, Act act,
-                             Rest... rest) {
-    project_fault_act_drop(shell, name, what, act,
-                           [shell, name, ok_in, done, rest...](bool ok) {
-                               project_fault_act_chain(shell, name, ok_in && ok,
-                                                       done, rest...);
-                           });
+template <typename ShellT, typename Act>
+ArcLeg project_fault_act_leg(ShellT* shell, const char* name, const char* what,
+                             Act act) {
+    return [shell, name, what, act](ArcVerdict next) {
+        project_fault_act_drop(shell, name, what, act, next);
+    };
 }
 
-// Decay still armed: a relax started a batch after a skipped trial (pending
-// > held, no trial since; a title batch first skips too) runs (solver-paced,
-// decoupled from time_scale) to its plateau and returns to real time on its
-// own; that exit drops just the held interval (the rest kept pending), none of
-// it tried, no sim time stepped (a relax steps none) and the decay clock
-// (tried + pending + dropped) unmoved (within kProjectFaultClockTol).
+// Decay still armed: a relax started over a held interval runs to its plateau
+// (solver-paced, decoupled from time_scale; no sim time) and its exit drops
+// just the hold.
 template <typename ShellT, typename Relax, typename Next>
 void project_fault_plateau_drop(ShellT* shell, const char* name,
                                 const char* what, Relax relax, Next next) {
-    shell->arm_project_fault(true);
-    poll_until(
-        shell, 1, 5000, [shell] { return !shell->project_fault_armed(); },
-        [shell, name, what, relax, next] {
-            project_fault_past_hold(shell, name, what, [shell, name, what,
-                                                        relax, next] {
-                const ProjectionAudit at = shell->director().projection_audit();
-                const double sim_at = shell->director().sim_time();
-                relax();
-                const bool was = project_fault_title_has(shell, "relaxing");
-                shell->set_time_scale(kTimeScaleMax);
-                const auto report = [shell, name, what, next, at, sim_at,
-                                     was] {
-                    shell->set_time_scale(1);
-                    const ProjectionAudit a1 =
-                        shell->director().projection_audit();
-                    const bool ended =
-                        !project_fault_title_has(shell, "relaxing");
-                    const bool untried = a1.tried_time == at.tried_time;
-                    const bool rest = project_fault_rest_kept(at, a1);
-                    const double stepped =
-                        shell->director().sim_time() - sim_at;
-                    const double clock =
-                        (a1.tried_time + a1.pending_time + a1.dropped_time) -
-                        (at.tried_time + at.pending_time + at.dropped_time);
-                    const bool kept =
-                        std::abs(clock - stepped) < kProjectFaultClockTol;
-                    const bool ok = was && ended && untried && rest &&
-                                    stepped == 0.0 && kept &&
-                                    project_fault_dropped_held(at, a1);
-                    std::fprintf(stderr,
-                                 "%s: %s: relax on %d, ended %d, dropped %.4f "
-                                 "of %.4f au held (%.4f left), rest kept "
-                                 "pending %d (%.4f of %.4f au), tried "
-                                 "untouched %d, decay clock %.4f au over "
-                                 "%.4f au stepped  [%s]\n",
-                                 name, what, was ? 1 : 0, ended ? 1 : 0,
-                                 a1.dropped_time - at.dropped_time,
-                                 at.held_time, a1.held_time, rest ? 1 : 0,
-                                 a1.pending_time, at.pending_time,
-                                 untried ? 1 : 0, clock, stepped,
-                                 ok ? "PASS" : "FAIL");
-                    next(ok);
-                };
-                poll_until(
-                    shell, 1, 60000,
-                    [shell, at] {
-                        return shell->director()
-                                   .projection_audit()
-                                   .dropped_time != at.dropped_time;
-                    },
-                    report, report);
-            });
-        },
-        [shell, name, what] {
+    project_fault_over_hold(shell, name, what, [shell, name, what, relax,
+                                                next] {
+        const ProjectionAudit at = shell->director().projection_audit();
+        const double sim_at = shell->director().sim_time();
+        relax();
+        const bool was = title_has(shell, "relaxing");
+        shell->set_time_scale(kTimeScaleMax);
+        const auto report = [shell, name, what, next, at, sim_at,
+                             was] {
+            shell->set_time_scale(1);
+            const ProjectionAudit a1 =
+                shell->director().projection_audit();
+            const bool ended =
+                !title_has(shell, "relaxing");
+            const bool untried = a1.tried_time == at.tried_time;
+            const bool rest = project_fault_rest_kept(at, a1);
+            const double stepped =
+                shell->director().sim_time() - sim_at;
+            const double clock = decay_clock(a1) - decay_clock(at);
+            const bool kept =
+                std::abs(clock - stepped) < kProjectFaultClockTol;
+            const bool ok = was && ended && untried && rest &&
+                            stepped == 0.0 && kept &&
+                            project_fault_dropped_held(at, a1);
             std::fprintf(stderr,
-                         "%s: %s: title tick never tried a deposit  [FAIL]\n",
-                         name, what);
-            shell->request_exit(1);
-        });
+                         "%s: %s: relax on %d, ended %d, dropped %.4f "
+                         "of %.4f au held (%.4f left), rest kept "
+                         "pending %d (%.4f of %.4f au), tried "
+                         "untouched %d, decay clock %.4f au over "
+                         "%.4f au stepped  [%s]\n",
+                         name, what, was ? 1 : 0, ended ? 1 : 0,
+                         a1.dropped_time - at.dropped_time,
+                         at.held_time, a1.held_time, rest ? 1 : 0,
+                         a1.pending_time, at.pending_time,
+                         untried ? 1 : 0, clock, stepped,
+                         ok ? "PASS" : "FAIL");
+            next(ok);
+        };
+        poll_until(
+            shell, 1, 60000,
+            [shell, at] {
+                return shell->director()
+                           .projection_audit()
+                           .dropped_time != at.dropped_time;
+            },
+            report, report);
+    });
 }
 
-// Real time: set() (key 1; hydrogen also an E or a B field or the laser
-// switched on) is no new state; M then is one; undo() then clears what set()
-// set. set() says if it took: the title shows the E or B field or the laser;
-// key 1 leaves no relax, as none was (then() runs in real time). The act
-// check: that, and tried, pending, held and dropped as they were.
+// set() switches something in real time, no new state (returns whether it
+// took); M then is one; undo() clears what set() set.
 template <typename ShellT, typename Set, typename Undo>
 bool project_fault_then_m(ShellT* shell, Set set, Undo undo) {
     const ProjectionAudit b0 = shell->director().projection_audit();
@@ -1603,7 +1667,7 @@ bool project_fault_then_m(ShellT* shell, Set set, Undo undo) {
 template <typename ShellT>
 bool project_fault_key1(ShellT* shell) {
     shell->set_real_time();
-    return !project_fault_title_has(shell, "relaxing");
+    return !title_has(shell, "relaxing");
 }
 
 // Trap, decay armed: a re-arm (D twice) over a held interval. Ends the arc.
@@ -1621,66 +1685,59 @@ void project_fault_trap_rearm(ShellT* shell, const char* name, bool ok_in) {
         });
 }
 
-// Trap, decay armed; each leg acts a batch after a skipped trial: M after
-// key 1 in real time (key 1 no new state: the hold kept until M), R, a relax
-// started then, ended by key 1 or at its plateau. Each new state drops just
-// the held interval. Then the re-arm.
+// Trap, decay armed: each act is a new state over a held interval (key 1
+// alone is none). Then the re-arm.
 template <typename ShellT>
 void project_fault_trap_acts(ShellT* shell, const char* name, bool ok_in) {
     const auto relax = [shell] { shell->press('2'); };
-    project_fault_act_chain(
-        shell, name, ok_in,
-        [shell, name, relax](bool acts_ok) {
-            project_fault_plateau_drop(
-                shell, name, "trap relax plateau", relax,
-                [shell, name, acts_ok](bool plateau_ok) {
-                    project_fault_trap_rearm(shell, name, acts_ok && plateau_ok);
-                });
-        },
-        "trap M after key 1 in real time",
-        [shell] {
-            return project_fault_then_m(
-                shell, [shell] { return project_fault_key1(shell); }, [] {});
-        },
-        "trap R",
-        [shell] {
-            shell->reset_simulation();
-            return true;
-        },
-        "trap relax ended by key 1",
-        [shell, relax] {
-            return project_fault_relax_ended(
-                shell, relax, [shell] { shell->set_real_time(); }, [] {});
-        });
+    run_legs(
+        ok_in,
+        {project_fault_act_leg(
+             shell, name, "trap M after key 1 in real time",
+             [shell] {
+                 return project_fault_then_m(
+                     shell, [shell] { return project_fault_key1(shell); },
+                     [] {});
+             }),
+         project_fault_act_leg(shell, name, "trap R",
+                               [shell] {
+                                   shell->reset_simulation();
+                                   return true;
+                               }),
+         project_fault_act_leg(
+             shell, name, "trap relax ended by key 1",
+             [shell, relax] {
+                 return project_fault_relax_ended(
+                     shell, relax, [shell] { shell->set_real_time(); }, [] {});
+             }),
+         [shell, name, relax](ArcVerdict next) {
+             project_fault_plateau_drop(shell, name, "trap relax plateau", relax,
+                                        next);
+         }},
+        [shell, name](bool ok) { project_fault_trap_rearm(shell, name, ok); });
 }
 
-// Trap, decay armed: a skipped trial; key 5 right after two skips drops just
-// their hold; a batch after a skip, a key E made drops just the hold and a
-// key E cancelled keeps it. Then the acts.
+// Trap, decay armed: the hold over a skip, a new state and key E. Then the
+// acts.
 template <typename ShellT>
 void project_fault_trap_decay(ShellT* shell, const char* name, bool ok_in) {
-    project_fault_skip_window(
-        shell, name, "trap", [shell, name, ok_in](bool skip_ok) {
-            project_fault_drop_window(
-                shell, name, "trap", [shell] { shell->press('5'); },
-                [shell, name, ok_in, skip_ok](bool drop_ok) {
-                    project_fault_measure_drop(
-                        shell, name, "trap key E",
-                        [shell] { shell->press('E'); },
-                        [shell, name, ok_in, skip_ok, drop_ok](bool e_ok) {
-                            project_fault_cancel_keeps(
-                                shell, name, "trap key E",
-                                [shell] { shell->press('E'); },
-                                [shell, name, ok_in, skip_ok, drop_ok,
-                                 e_ok](bool cancel_ok) {
-                                    project_fault_trap_acts(
-                                        shell, name,
-                                        ok_in && skip_ok && drop_ok && e_ok &&
-                                            cancel_ok);
-                                });
-                        });
-                });
-        });
+    const auto key_e = [shell] { shell->press('E'); };
+    run_legs(
+        ok_in,
+        {[shell, name](ArcVerdict next) {
+             project_fault_skip_window(shell, name, "trap", next);
+         },
+         [shell, name](ArcVerdict next) {
+             project_fault_drop_window(
+                 shell, name, "trap", [shell] { shell->press('5'); }, next);
+         },
+         [shell, name, key_e](ArcVerdict next) {
+             project_fault_measure_drop(shell, name, "trap key E", key_e, next);
+         },
+         [shell, name, key_e](ArcVerdict next) {
+             project_fault_cancel_keeps(shell, name, "trap key E", key_e, next);
+         }},
+        [shell, name](bool ok) { project_fault_trap_acts(shell, name, ok); });
 }
 
 // Trap: its key E over a failed deposit, paused mid-relax, is cancelled and
@@ -1746,16 +1803,12 @@ template <typename ShellT, typename On>
 auto project_fault_switch_on(ShellT* shell, On on, const char* shown) {
     return [shell, on, shown] {
         on();
-        return project_fault_title_has(shell, shown);
+        return title_has(shell, shown);
     };
 }
 
-// Hydrogen, decay still armed; each leg acts a batch after a skipped trial:
-// M after key 1, an E or a B field or the laser switched on in real time
-// (none a new state: the hold kept until M); K, the 2pz and (2s + 2pz)
-// prepares, R; a relax started then, ended by key 1, the laser, an E or a B
-// field, or at its plateau. Each new state drops just the held interval.
-// Then the re-arm.
+// Hydrogen, decay still armed: each act is a new state over a held interval
+// (a switch in real time alone is none: M after it is). Then the re-arm.
 template <typename ShellT>
 void project_fault_hydrogen_acts(ShellT* shell, const char* name, bool ok_in) {
     const auto relax = [shell] { shell->hy()->set_relaxing(); };
@@ -1769,118 +1822,120 @@ void project_fault_hydrogen_acts(ShellT* shell, const char* name, bool ok_in) {
     const auto laser_off = [shell] {
         shell->hy()->set_laser_axis(LaserAxis::Off);
     };
-    project_fault_act_chain(
-        shell, name, ok_in,
-        [shell, name, relax](bool acts_ok) {
-            project_fault_plateau_drop(
-                shell, name, "hydrogen relax plateau", relax,
-                [shell, name, acts_ok](bool plateau_ok) {
-                    project_fault_hydrogen_rearm(shell, name,
-                                                 acts_ok && plateau_ok);
-                });
-        },
-        "hydrogen M after key 1 in real time",
-        [shell] {
-            return project_fault_then_m(
-                shell, [shell] { return project_fault_key1(shell); }, [] {});
-        },
-        "hydrogen M after an E field in real time",
-        [shell, e_on, e_off] {
-            return project_fault_then_m(
-                shell, project_fault_switch_on(shell, e_on, "E-field"), e_off);
-        },
-        "hydrogen M after a B field in real time",
-        [shell, b_on, b_off] {
-            return project_fault_then_m(
-                shell, project_fault_switch_on(shell, b_on, "B-field"), b_off);
-        },
-        "hydrogen M after the laser in real time",
-        [shell, laser_on, laser_off] {
-            return project_fault_then_m(
-                shell, project_fault_switch_on(shell, laser_on, "laser Z"),
-                laser_off);
-        },
-        "hydrogen K",
-        [shell] {
-            shell->hy()->seed_kepler();
-            return true;
-        },
-        "hydrogen prepare 2pz",
-        [shell] {
-            shell->hy()->debug_prepare_state(kP2Z);
-            return true;
-        },
-        "hydrogen prepare (2s + 2pz)",
-        [shell] {
-            shell->hy()->debug_prepare_superposition(kS2, kP2Z);
-            return true;
-        },
-        "hydrogen R",
-        [shell] {
-            shell->reset_simulation();
-            return true;
-        },
-        "hydrogen relax ended by key 1",
-        [shell, relax] {
-            return project_fault_relax_ended(
-                shell, relax, [shell] { shell->set_real_time(); }, [] {});
-        },
-        "hydrogen relax ended by the laser",
-        [shell, relax, laser_on, laser_off] {
-            return project_fault_relax_ended(shell, relax, laser_on,
-                                             laser_off);
-        },
-        "hydrogen relax ended by an E field",
-        [shell, relax, e_on, e_off] {
-            return project_fault_relax_ended(shell, relax, e_on, e_off);
-        },
-        "hydrogen relax ended by a B field",
-        [shell, relax, b_on, b_off] {
-            return project_fault_relax_ended(shell, relax, b_on, b_off);
+    const auto act_leg = [shell, name](const char* what, auto act) {
+        return project_fault_act_leg(shell, name, what, act);
+    };
+    run_legs(
+        ok_in,
+        {act_leg("hydrogen M after key 1 in real time",
+                 [shell] {
+                     return project_fault_then_m(
+                         shell, [shell] { return project_fault_key1(shell); },
+                         [] {});
+                 }),
+         act_leg("hydrogen M after an E field in real time",
+                 [shell, e_on, e_off] {
+                     return project_fault_then_m(
+                         shell, project_fault_switch_on(shell, e_on, "E-field"),
+                         e_off);
+                 }),
+         act_leg("hydrogen M after a B field in real time",
+                 [shell, b_on, b_off] {
+                     return project_fault_then_m(
+                         shell, project_fault_switch_on(shell, b_on, "B-field"),
+                         b_off);
+                 }),
+         act_leg("hydrogen M after the laser in real time",
+                 [shell, laser_on, laser_off] {
+                     return project_fault_then_m(
+                         shell,
+                         project_fault_switch_on(shell, laser_on, "laser Z"),
+                         laser_off);
+                 }),
+         act_leg("hydrogen K",
+                 [shell] {
+                     shell->hy()->seed_kepler();
+                     return true;
+                 }),
+         act_leg("hydrogen prepare 2pz",
+                 [shell] {
+                     shell->hy()->debug_prepare_state(kP2Z);
+                     return true;
+                 }),
+         act_leg("hydrogen prepare (2s + 2pz)",
+                 [shell] {
+                     shell->hy()->debug_prepare_superposition(kS2, kP2Z);
+                     return true;
+                 }),
+         act_leg("hydrogen R",
+                 [shell] {
+                     shell->reset_simulation();
+                     return true;
+                 }),
+         act_leg("hydrogen relax ended by key 1",
+                 [shell, relax] {
+                     return project_fault_relax_ended(
+                         shell, relax, [shell] { shell->set_real_time(); },
+                         [] {});
+                 }),
+         act_leg("hydrogen relax ended by the laser",
+                 [shell, relax, laser_on, laser_off] {
+                     return project_fault_relax_ended(shell, relax, laser_on,
+                                                      laser_off);
+                 }),
+         act_leg("hydrogen relax ended by an E field",
+                 [shell, relax, e_on, e_off] {
+                     return project_fault_relax_ended(shell, relax, e_on, e_off);
+                 }),
+         act_leg("hydrogen relax ended by a B field",
+                 [shell, relax, b_on, b_off] {
+                     return project_fault_relax_ended(shell, relax, b_on, b_off);
+                 }),
+         [shell, name, relax](ArcVerdict next) {
+             project_fault_plateau_drop(shell, name, "hydrogen relax plateau",
+                                        relax, next);
+         }},
+        [shell, name](bool ok) {
+            project_fault_hydrogen_rearm(shell, name, ok);
         });
 }
 
-// Hydrogen, decay still armed; each leg acts a batch after a skipped trial:
-// a key E and an n-shell made drop just the held interval; a key E and an
-// n-shell cancelled keep it. Then the acts.
+// Hydrogen, decay still armed: key E and an n-shell over a held interval,
+// made, then cancelled. Then the acts.
 template <typename ShellT>
 void project_fault_hydrogen_drops(ShellT* shell, const char* name,
                                   bool ok_in) {
     const auto key_e = [shell] { shell->hy()->measure_energy_now(); };
     const auto n_shell = [shell] { shell->hy()->measure_n_shell_now(); };
-    project_fault_measure_drop(
-        shell, name, "hydrogen key E", key_e,
-        [shell, name, ok_in, key_e, n_shell](bool e_ok) {
-            project_fault_measure_drop(
-                shell, name, "hydrogen n-shell", n_shell,
-                [shell, name, ok_in, key_e, n_shell, e_ok](bool n_ok) {
-                    project_fault_cancel_keeps(
-                        shell, name, "hydrogen key E", key_e,
-                        [shell, name, ok_in, n_shell, e_ok,
-                         n_ok](bool ce_ok) {
-                            project_fault_cancel_keeps(
-                                shell, name, "hydrogen n-shell", n_shell,
-                                [shell, name, ok_in, e_ok, n_ok,
-                                 ce_ok](bool cn_ok) {
-                                    project_fault_hydrogen_acts(
-                                        shell, name,
-                                        ok_in && e_ok && n_ok && ce_ok &&
-                                            cn_ok);
-                                });
-                        });
-                });
+    run_legs(
+        ok_in,
+        {[shell, name, key_e](ArcVerdict next) {
+             project_fault_measure_drop(shell, name, "hydrogen key E", key_e,
+                                        next);
+         },
+         [shell, name, n_shell](ArcVerdict next) {
+             project_fault_measure_drop(shell, name, "hydrogen n-shell", n_shell,
+                                        next);
+         },
+         [shell, name, key_e](ArcVerdict next) {
+             project_fault_cancel_keeps(shell, name, "hydrogen key E", key_e,
+                                        next);
+         },
+         [shell, name, n_shell](ArcVerdict next) {
+             project_fault_cancel_keeps(shell, name, "hydrogen n-shell", n_shell,
+                                        next);
+         }},
+        [shell, name](bool ok) {
+            project_fault_hydrogen_acts(shell, name, ok);
         });
 }
 
 // Hydrogen 2pz, decay armed (a0, sim0 read at the prepare): trials skipped
 // back to back (the seam armed again in the poll that sees each skip, before
 // the next title batch) at the top pacing until the hold passes
-// kProjectFaultJumpHold, then once more at x1; each skip held all of pending
-// (a0's plus all sim time stepped since, within kProjectFaultClockTol), none
-// tried or dropped. The trial after them tries the hold and all accrued
-// since (one x1 title interval) and jumps: a photon since the last skip,
-// pending and held 0, nothing dropped since the prepare (the trial cleared
-// the hold before the jump's new state).
+// kProjectFaultJumpHold, then once more at x1. The trial after them tries it
+// all and jumps; it clears the hold before the jump's new state, so nothing
+// is dropped.
 template <typename ShellT, typename Next>
 void project_fault_jump_hold(ShellT* shell, const char* name,
                              ProjectionAudit a0, double sim0, bool last,
@@ -1976,27 +2031,27 @@ void project_fault_jump_window(ShellT* shell, const char* name, Next next) {
 }
 
 // Hydrogen decay from the ground: nothing to emit, only the clock moves; then
-// a 2pz trial over a long hold, which jumps; then a new state (excite_n3) over
-// a held interval, then the other new states, cancelled measurements and
-// real-time switches.
+// a 2pz jump over a long hold and a new state over a held interval.
 template <typename ShellT>
 void project_fault_decay_leg(ShellT* shell, const char* name, bool ok_in) {
     auto* h = shell->hy();
     h->debug_prepare_state(kS1);
     h->set_decay(true);  // pending restarts at 0
-    project_fault_skip_window(
-        shell, name, "hydrogen", [shell, name, ok_in](bool skip_ok) {
-            project_fault_jump_window(shell, name, [shell, name, ok_in,
-                                                    skip_ok](bool jump_ok) {
-                project_fault_drop_window(
-                    shell, name, "hydrogen",
-                    [shell] { shell->hy()->excite_n3(); },
-                    [shell, name, ok_in, skip_ok, jump_ok](bool drop_ok) {
-                        project_fault_hydrogen_drops(
-                            shell, name,
-                            ok_in && skip_ok && jump_ok && drop_ok);
-                    });
-            });
+    run_legs(
+        ok_in,
+        {[shell, name](ArcVerdict next) {
+             project_fault_skip_window(shell, name, "hydrogen", next);
+         },
+         [shell, name](ArcVerdict next) {
+             project_fault_jump_window(shell, name, next);
+         },
+         [shell, name](ArcVerdict next) {
+             project_fault_drop_window(
+                 shell, name, "hydrogen", [shell] { shell->hy()->excite_n3(); },
+                 next);
+         }},
+        [shell, name](bool ok) {
+            project_fault_hydrogen_drops(shell, name, ok);
         });
 }
 
@@ -2195,24 +2250,26 @@ void project_fault_ionized_leg(ShellT* shell, const char* name, bool ok_in) {
 template <typename ShellT>
 void project_fault_relax_made(ShellT* shell, const char* name, bool ok_in) {
     const auto relax = [shell] { shell->hy()->set_relaxing(); };
-    project_fault_made_ends_relax(
-        shell, name, "n-shell", relax,
-        [shell] { shell->hy()->measure_n_shell_now(); },
-        [shell, name, ok_in, relax](bool n_ok) {
-            project_fault_made_ends_relax(
-                shell, name, "key E", relax,
-                [shell] { shell->hy()->measure_energy_now(); },
-                [shell, name, ok_in, n_ok](bool e_ok) {
-                    project_fault_made_ends_relax(
-                        shell, name, "n-shell (key 3 relax)",
-                        [shell] { shell->hy()->relax_to_excited(); },
-                        [shell] { shell->hy()->measure_n_shell_now(); },
-                        [shell, name, ok_in, n_ok, e_ok](bool x_ok) {
-                            shell->toggle_pause();
-                            project_fault_ionized_leg(
-                                shell, name, ok_in && n_ok && e_ok && x_ok);
-                        });
-                });
+    const auto n_shell = [shell] { shell->hy()->measure_n_shell_now(); };
+    run_legs(
+        ok_in,
+        {[shell, name, relax, n_shell](ArcVerdict next) {
+             project_fault_made_ends_relax(shell, name, "n-shell", relax,
+                                           n_shell, next);
+         },
+         [shell, name, relax](ArcVerdict next) {
+             project_fault_made_ends_relax(
+                 shell, name, "key E", relax,
+                 [shell] { shell->hy()->measure_energy_now(); }, next);
+         },
+         [shell, name, n_shell](ArcVerdict next) {
+             project_fault_made_ends_relax(
+                 shell, name, "n-shell (key 3 relax)",
+                 [shell] { shell->hy()->relax_to_excited(); }, n_shell, next);
+         }},
+        [shell, name](bool ok) {
+            shell->toggle_pause();
+            project_fault_ionized_leg(shell, name, ok);
         });
 }
 
@@ -2257,8 +2314,7 @@ void project_fault_partial_leg(ShellT* shell, const char* name, bool ok_in) {
             const double pg = h->probe_population(kS1);
             const double pz = h->probe_population(kP2Z);
             const bool untouched = outcome == before &&
-                                   project_fault_half(pg) &&
-                                   project_fault_half(pz);
+                                   is_half(pg) && is_half(pz);
             const bool ok = cancel_ok && untouched;
             std::fprintf(stderr,
                          "%s: n-shell over a failed deposit: outcome %d -> "
@@ -2273,7 +2329,7 @@ void project_fault_partial_leg(ShellT* shell, const char* name, bool ok_in) {
                 const bool none_cancelled =
                     shell->director().projection_audit().measures_cancelled ==
                     c1;
-                const bool cut = !project_fault_title_has(shell, "laser");
+                const bool cut = !title_has(shell, "laser");
                 const bool measured = (n == 1 || n == 2) && none_cancelled;
                 std::fprintf(stderr,
                              "%s: n-shell again: outcome %d, laser cut %d  "
@@ -2303,8 +2359,7 @@ void project_fault_energy_leg(ShellT* shell, const char* name, bool ok_in) {
             const double ps = h->probe_population(kS2);
             const double pz = h->probe_population(kP2Z);
             const bool untouched = outcome == before &&
-                                   project_fault_half(ps) &&
-                                   project_fault_half(pz);
+                                   is_half(ps) && is_half(pz);
             const bool ok = cancel_ok && untouched;
             std::fprintf(stderr,
                          "%s: key E over a failed deposit: outcome %d -> %d, "
@@ -2318,7 +2373,7 @@ void project_fault_energy_leg(ShellT* shell, const char* name, bool ok_in) {
                 const ProjectionAudit a1 = shell->director().projection_audit();
                 const bool none_cancelled =
                     a1.measures_cancelled == b1.measures_cancelled;
-                const bool cut = !project_fault_title_has(shell, "laser");
+                const bool cut = !title_has(shell, "laser");
                 const long long flushed = a1.flushes - b1.flushes;
                 const bool measured =
                     (idx == kS2 || idx == kP2Z) && none_cancelled;
@@ -2344,12 +2399,108 @@ void project_fault_probe_leg(ShellT* shell, const char* name) {
     shell->arm_project_fault(false);
     const double q = h->probe_population(kS2);
     const bool gpu = shell->director().gpu_ok();
-    const bool ok = tried && std::isnan(p) && project_fault_half(q) && gpu;
+    const bool ok = tried && std::isnan(p) && is_half(q) && gpu;
     std::fprintf(stderr,
                  "%s: P(2s) over a failed deposit = %g (deposit tried %d), "
                  "next deposit %.3f, GPU path kept %d  [%s]\n",
                  name, p, tried ? 1 : 0, q, gpu ? 1 : 0, ok ? "PASS" : "FAIL");
     project_fault_energy_leg(shell, name, ok);
+}
+
+// next() once the relax is over; one that never ends is a FAIL.
+template <typename ShellT, typename Next>
+void after_relax(ShellT* shell, const char* name, Next next) {
+    poll_until(
+        shell, 160, 20000,
+        [shell] { return !title_has(shell, "relaxing"); }, next,
+        [shell, name] {
+            std::fprintf(stderr, "%s: relax TIMEOUT  [FAIL]\n", name);
+            shell->request_exit(1);
+        });
+}
+
+// ---- --selftest-magnetic ---------------------------------------------------
+
+constexpr double kMagneticArcB = 0.08;  // au, along z
+
+// The field still on, the x-dipole of (2s + 2p_x) / sqrt 2 must turn by
+// +(B/2) t: H = +(B/2) L_z for the electron, so +z turns x toward y.
+template <typename ShellT>
+void magnetic_direction_leg(ShellT* shell, const char* name, bool ok_in) {
+    shell->hy()->debug_prepare_superposition(kS2, kP2X);
+    const double t0 = shell->director().sim_time();
+    const double x0 = shell->hy()->mean_x();
+    selftest_wait_sim_time(
+        shell, t0 + 15.0, 0, [shell, name, ok_in, t0, x0](bool ok_t) {
+            const double sgn = x0 < 0.0 ? -1.0 : 1.0;
+            const double x = sgn * shell->hy()->mean_x();
+            const double y = sgn * shell->hy()->mean_y();
+            const double turned = std::atan2(y, x);
+            const double want =
+                0.5 * kMagneticArcB * (shell->director().sim_time() - t0);
+            const bool ok = ok_t && std::abs(x0) > 1.0 &&
+                            std::abs(turned - want) < 0.1;
+            std::fprintf(stderr,
+                         "%s: (2s + 2px) dipole, <x> = %.2f at first, turned "
+                         "%.3f rad of %.3f  [%s]\n",
+                         name, x0, turned, want, ok ? "PASS" : "FAIL");
+            shell->request_exit(ok_in && ok ? 0 : 1);
+        });
+}
+
+// ---- --selftest-scene ------------------------------------------------------
+
+template <typename ShellT>
+struct SceneLeg {
+    const char* scene;
+    bool gpu;                // 3D scenes step on the GPU, 1D ones on the CPU
+    bool emits;              // the status reports the coherent state's power
+    bool (*is_it)(ShellT*);  // that scene's capability seams
+};
+
+// "emit P = " of the status line (au), NaN without one.
+template <typename ShellT>
+double status_emit_power(ShellT* shell) {
+    const std::string tag = "emit P = ";
+    const std::string& s = shell->status_text();
+    const std::size_t at = s.find(tag);
+    return at == std::string::npos
+               ? std::numeric_limits<double>::quiet_NaN()
+               : std::strtod(s.c_str() + at + tag.size(), nullptr);
+}
+
+// Hops through legs[i..]: each scene must run, be the one asked for, step on
+// its own path and have its frame drawn by the rebuilt renderer.
+template <typename ShellT>
+void selftest_scene_legs(ShellT* shell, const char* name,
+                         std::vector<SceneLeg<ShellT>> legs, std::size_t i,
+                         bool ok_in) {
+    if (i == legs.size()) {
+        std::fprintf(stderr, "%s: %zu hops  [%s]\n", name, i,
+                     ok_in ? "PASS" : "FAIL");
+        shell->request_exit(ok_in ? 0 : 1);
+        return;
+    }
+    const char* scene = legs[i].scene;
+    selftest_hop(shell, scene, [shell, name, legs, i, ok_in](bool runs) {
+        const SceneLeg<ShellT>& leg = legs[i];
+        const bool is_it = leg.is_it(shell);
+        const bool path = shell->director().gpu_ok() == leg.gpu;
+        // (2/3) alpha^3 (w^2 x0 cos wt)^2 = 6.48e-8 cos^2 wt, w = 0.25,
+        // x0 = 8, read at t ~ 1.2 au.
+        const double p = status_emit_power(shell);
+        const bool emits = !leg.emits || (p > 4.0e-8 && p < 6.6e-8);
+        std::vector<std::uint8_t> rgba;
+        const bool drawn = shell->grab_frame(&rgba);
+        const bool ok = runs && is_it && path && emits && drawn;
+        std::fprintf(stderr,
+                     "%s: %s: runs %d, the scene asked for %d, on its %s path "
+                     "%d, frame drawn %d, emit P = %.2e au  [%s]\n",
+                     name, leg.scene, runs ? 1 : 0, is_it ? 1 : 0,
+                     leg.gpu ? "GPU" : "CPU", path ? 1 : 0, drawn ? 1 : 0, p,
+                     ok ? "PASS" : "FAIL");
+        selftest_scene_legs(shell, name, legs, i + 1, ok_in && ok);
+    });
 }
 
 // Shared arc tail: grab the frame, report, exit.
@@ -2433,8 +2584,12 @@ void register_verification_arcs(ShellT* the_shell) {
             run_when_manifold_ready(shell, [shell, name] {
                 shell->toggle_view_mode();
                 shell->sched().after(2000, [shell, name] {
-                    dump_and_exit(shell, name, "frame_dump_surface.bmp", true,
-                                  false);
+                    // The GPU-extracted surface, not a cloud or a host mesh.
+                    const bool surface =
+                        !shell->cloud_view() &&
+                        shell->director().surface_vbuf() != nullptr;
+                    dump_and_exit(shell, name, "frame_dump_surface.bmp",
+                                  surface, false);
                 });
             });
         }},
@@ -2459,74 +2614,32 @@ void register_verification_arcs(ShellT* the_shell) {
             });
         }},
 
-        // Live scene switching (the panel combo's path). Each hop must produce
-        // a RUNNING scene. NOT manifold-gated on purpose: switching away mid-
-        // atlas-build is part of the contract.
+        // Live scene switching (the panel combo's path): GPU -> GPU -> CPU ->
+        // CPU -> GPU, the renderer reinit-safety gauntlet. NOT manifold-gated
+        // on purpose: switching away mid-atlas-build is part of the contract.
         {"--selftest-scene", +[](ShellT* shell, const char* name) {
             shell->sched().after(2000, [shell, name] {
                 const bool hy_ok = shell->hy() != nullptr;
-                shell->request_scene("harmonic");
-                selftest_scene_wait_running(shell, "harmonic", 0, [shell, name,
-                                                                   hy_ok](
-                                                                      bool harm_runs) {
-                    const bool harm_ok =
-                        shell->hy() == nullptr && shell->tn() == nullptr;
-                    // The oscillating coherent state must report radiated power (emit P).
-                    const bool harm_emits =
-                        shell->status_text().find("emit P") != std::string::npos;
-                    std::fprintf(stderr, "%s: harmonic status: %s\n", name,
-                                 shell->status_text().c_str());
-                    shell->request_scene("tunnel");
-                    selftest_scene_wait_running(
-                        shell, "tunnel", 0,
-                        [shell, name, hy_ok, harm_ok, harm_emits,
-                         harm_runs](bool tn_runs) {
-                            const bool tn_ok = shell->tn() != nullptr;
-                            const bool leg3d = hy_ok && harm_ok && harm_emits &&
-                                               harm_runs && tn_ok && tn_runs;
-                            std::fprintf(
-                                stderr,
-                                "%s: hydrogen %d, harmonic %d "
-                                "(runs %d, emits %d), tunnel %d (runs %d)\n",
-                                name, hy_ok, harm_ok, harm_runs, harm_emits,
-                                tn_ok, tn_runs);
-                            // The 1D legs: GPU -> CPU -> CPU -> GPU, the
-                            // renderer reinit-safety gauntlet.
-                            shell->request_scene("harmonic1d");
-                            selftest_scene_wait_running(shell, "harmonic1d", 0,
-                                                        [shell, name, leg3d](
-                                                            bool h1_runs) {
-                                const bool h1_ok = shell->ln() != nullptr &&
-                                                   shell->hy() == nullptr;
-                                shell->request_scene("tunnel1d");
-                                selftest_scene_wait_running(shell, "tunnel1d", 0,
-                                                            [shell, name, leg3d,
-                                                             h1_ok, h1_runs](
-                                                                bool t1_runs) {
-                                    const bool t1_ok = shell->tn() != nullptr &&
-                                                       shell->ln() == nullptr;
-                                    shell->request_scene("harmonic");
-                                    selftest_scene_wait_running(
-                                        shell, "harmonic-return", 0,
-                                        [shell, name, leg3d, h1_ok, h1_runs,
-                                         t1_ok, t1_runs](bool ret_runs) {
-                                            const bool pass = leg3d && h1_ok &&
-                                                              h1_runs && t1_ok &&
-                                                              t1_runs && ret_runs;
-                                            std::fprintf(
-                                                stderr,
-                                                "%s: harmonic1d %d "
-                                                "(runs %d), tunnel1d %d (runs %d), "
-                                                "gpu-return runs %d  [%s]\n",
-                                                name, h1_ok, h1_runs, t1_ok,
-                                                t1_runs, ret_runs,
-                                                pass ? "PASS" : "FAIL");
-                                            shell->request_exit(pass ? 0 : 1);
-                                        });
-                                });
-                            });
-                        });
-                });
+                std::fprintf(stderr, "%s: hydrogen booted %d\n", name,
+                             hy_ok ? 1 : 0);
+                const auto harmonic = +[](ShellT* s) {
+                    return s->hy() == nullptr && s->tn() == nullptr &&
+                           s->ln() == nullptr;
+                };
+                const auto tunnel = +[](ShellT* s) {
+                    return s->tn() != nullptr && s->ln() == nullptr;
+                };
+                const auto harmonic1d = +[](ShellT* s) {
+                    return s->ln() != nullptr && s->hy() == nullptr;
+                };
+                const std::vector<SceneLeg<ShellT>> legs{
+                    {"harmonic", true, true, harmonic},
+                    {"tunnel", true, false, tunnel},
+                    {"harmonic1d", false, false, harmonic1d},
+                    {"tunnel1d", false, false, tunnel},
+                    {"harmonic", true, true, harmonic},
+                };
+                selftest_scene_legs(shell, name, legs, 0, hy_ok);
             });
         }},
 
@@ -2534,14 +2647,14 @@ void register_verification_arcs(ShellT* the_shell) {
         // SceneRenderer rebuild), verified headless. Condition-polled, not
         // wall-clocked: the swap defers compute init to the loop's init block,
         // which runs AFTER the poll -- a fixed-delay dump could read a
-        // never-rendered target (latent race).
+        // never-rendered target.
         {"--dump-frame-switch", +[](ShellT* shell, const char* name) {
             shell->sched().after(2000, [shell, name] {
-                shell->request_scene("harmonic");
-                selftest_scene_wait_running(shell, "switch-target", 0,
-                                            [shell, name](bool runs) {
-                    if (!runs) {
-                        std::fprintf(stderr, "%s: scene STALLED  [FAIL]\n",
+                selftest_hop(shell, "harmonic", [shell, name](bool runs) {
+                    if (!runs || !shell->director().gpu_ok()) {
+                        std::fprintf(stderr,
+                                     "%s: harmonic not running on the GPU path  "
+                                     "[FAIL]\n",
                                      name);
                         shell->request_exit(1);
                         return;
@@ -2568,11 +2681,15 @@ void register_verification_arcs(ShellT* the_shell) {
                     const auto finish = [shell, name, baseline, streak] {
                         const long long fresh =
                             shell->director().photon_count() - baseline;
-                        const bool pass = fresh >= 1 && *streak;
-                        std::fprintf(
-                            stderr, "%s: photons = %lld, streak %d  [%s]\n",
-                            name, fresh, *streak ? 1 : 0,
-                            pass ? "PASS" : "FAIL");
+                        // 1p_z has one way down.
+                        const bool ground =
+                            title_has(shell, "hw -> 0s");
+                        const bool pass = fresh >= 1 && *streak && ground;
+                        std::fprintf(stderr,
+                                     "%s: photons = %lld, streak %d, landed on "
+                                     "0s %d  [%s]\n",
+                                     name, fresh, *streak ? 1 : 0,
+                                     ground ? 1 : 0, pass ? "PASS" : "FAIL");
                         shell->request_exit(pass ? 0 : 1);
                     };
                     poll_until(
@@ -2627,12 +2744,7 @@ void register_verification_arcs(ShellT* the_shell) {
                         },
                         finish, finish);
                 };
-                poll_until(
-                    shell, 160, 20000,
-                    [shell] {
-                        return !project_fault_title_has(shell, "relaxing");
-                    },
-                    armed, armed);
+                after_relax(shell, name, armed);
             });
         }},
 
@@ -2656,17 +2768,12 @@ void register_verification_arcs(ShellT* the_shell) {
                         shell->request_exit(pass ? 0 : 1);
                     });
                 };
-                poll_until(
-                    shell, 160, 20000,
-                    [shell] {
-                        return !project_fault_title_has(shell, "relaxing");
-                    },
-                    measure_leg, measure_leg);
+                after_relax(shell, name, measure_leg);
             });
         }},
 
-        // Relax to 1s (<z>~0), switch on a sub-ionization +z field, require
-        // <z> to shift (Stark polarization).
+        // Relax to 1s (<z>~0), switch on a sub-ionization +z field: V = +E z
+        // must take <z> to -z.
         {"--selftest-efield", +[](ShellT* shell, const char* name) {
             run_when_manifold_ready(shell, [shell, name] {
                 shell->hy()->set_decay(false);  // keep the state put
@@ -2678,14 +2785,16 @@ void register_verification_arcs(ShellT* the_shell) {
                     shell->hy()->set_efield_e0(0.02);  // sub-ionization: clean polarization
                     const auto after_stark = [shell, name, z0] {
                         const double z1 = shell->hy()->mean_z();
-                        const bool pol = std::abs(z1 - z0) > 0.03;
+                        const bool pol = z0 - z1 > 0.03;
+                        // x1: real time goes on after the relax ends.
+                        shell->set_time_scale(1);
                         shell->hy()->set_relaxing();
                         const auto finish = [shell, name, z0, z1, pol] {
                             const double z2 = shell->hy()->mean_z();
-                            // alpha E = 0.09 a0 against the field; the box
+                            // alpha E = 0.099 a0 against the field; the box
                             // ground of the full tilt is the wall at -80.
                             const bool relax_pol =
-                                z0 - z2 > 0.03 && z0 - z2 < 0.3;
+                                z0 - z2 > 0.06 && z0 - z2 < 0.14;
                             const bool pass = pol && relax_pol;
                             std::fprintf(stderr,
                                          "%s: <z> %.4f -> %.4f -> "
@@ -2694,27 +2803,16 @@ void register_verification_arcs(ShellT* the_shell) {
                                          pass ? "PASS" : "FAIL");
                             shell->request_exit(pass ? 0 : 1);
                         };
-                        poll_until(
-                            shell, 160, 20000,
-                            [shell] {
-                                return !project_fault_title_has(shell,
-                                                                "relaxing");
-                            },
-                            finish, finish);
+                        after_relax(shell, name, finish);
                     };
                     poll_until(
                         shell, 160, 15000,
                         [shell, z0] {
-                            return std::abs(shell->hy()->mean_z() - z0) > 0.03;
+                            return z0 - shell->hy()->mean_z() > 0.03;
                         },
                         after_stark, after_stark);
                 };
-                poll_until(
-                    shell, 160, 20000,
-                    [shell] {
-                        return !project_fault_title_has(shell, "relaxing");
-                    },
-                    after_cool, after_cool);
+                after_relax(shell, name, after_cool);
             });
         }},
 
@@ -2764,12 +2862,7 @@ void register_verification_arcs(ShellT* the_shell) {
                         },
                         fluor_leg, fluor_leg);
                 };
-                poll_until(
-                    shell, 160, 20000,
-                    [shell] {
-                        return !project_fault_title_has(shell, "relaxing");
-                    },
-                    pump_leg, pump_leg);
+                after_relax(shell, name, pump_leg);
             });
         }},
 
@@ -2797,104 +2890,100 @@ void register_verification_arcs(ShellT* the_shell) {
         }},
 
         // Rotor arc ON THE H2+ SCENE (the ion rotates in place; no separate
-        // scene): a J = j_max - 1 kick about x must carry the axis z-hat to
+        // scene): a J = j_max kick about x must carry the axis z-hat to
         // -y-hat after a quarter period (R_x(+): z -> -y) while the electron
         // follows adiabatically and J stays put (sigma_g exerts no torque).
-        // Budgets: the band-limited Coulomb leaves a 0.27 mHa egg-box (point
-        // sampling wobbled <H_el> 5..14 mHa per quarter turn and its slope was
-        // a spurious torque) and per-kick V following removes the batch bias:
+        // Budgets over the 0.27 mHa egg-box of the band-limited Coulomb:
         // <H_el> drift < 2 mHa, J within 0.2%.
         {"--selftest-rotor", +[](ShellT* shell, const char* name) {
-            shell->sched().after(1000, [shell, name] {
-                selftest_scene_wait_running(shell, "h2plus", 0,
-                                            [shell, name](bool runs) {
-                    auto* ro = require_api(shell, name, shell->ro(), runs);
-                    if (ro == nullptr) {
-                        return;
-                    }
-                    // The atlas makes prepared(0) immediate; the cap's E(R)
-                    // scan (~10 s, background) must have landed too.
-                    poll_until(
-                        shell, 160, 300000,
-                        [shell] {
-                            return shell->ml()->prepared(0) &&
-                                   shell->ro()->j_max() > 0;
-                        },
-                        [shell, name] {
-                            auto* r = shell->ro();
-                            const double e0 = r->electronic_energy();
-                            // One below the cap: the egg-box torque may already
-                            // hold a few 1e-2 hbar before the kick lands.
-                            const int jm = r->j_max() - 1;
-                            if (!r->kick(0, static_cast<double>(jm))) {
-                                std::fprintf(stderr,
-                                             "%s: kick(x, J_max - 1 = %d) refused  "
-                                             "[FAIL]\n",
-                                             name, jm);
-                                shell->request_exit(1);
-                                return;
-                            }
-                            const double t_end = shell->director().sim_time() +
-                                                 0.25 * r->period();
-                            shell->set_time_scale(kTimeScaleMax);
-                            selftest_wait_sim_time(
-                                shell, t_end, 0,
-                                [shell, name, e0, jm](bool ok) {
-                                    auto* r = shell->ro();
-                                    const ses::Vec3d n = r->axis();
-                                    const double de =
-                                        std::abs(r->electronic_energy() - e0);
-                                    const bool pass =
-                                        ok && n.y < -0.95 && std::abs(n.x) < 0.1 &&
-                                        std::abs(n.z) < 0.3 && de < 2.0e-3 &&
-                                        std::abs(r->j() - jm) < 0.002 * jm;
-                                    std::fprintf(
-                                        stderr,
-                                        "%s: J %d (cap - 1), axis after T/4 = (%.3f, "
-                                        "%.3f, %.3f), <H_el> drift %.2e Ha, "
-                                        "J %.3f  [%s]\n",
-                                        name, jm, n.x, n.y, n.z, de, r->j(),
-                                        pass ? "PASS" : "FAIL");
-                                    shell->request_exit(pass ? 0 : 1);
-                                });
-                        },
-                        [shell, name] {
+            with_scene_api(shell, name, &ShellT::ro, [shell, name](RotorApi*) {
+                // The atlas makes prepared(0) immediate; the cap's E(R)
+                // scan (~10 s, background) must have landed too.
+                poll_until(
+                    shell, 160, 300000,
+                    [shell] {
+                        return shell->ml()->prepared(0) &&
+                               shell->ro()->j_max() > 0;
+                    },
+                    [shell, name] {
+                        auto* r = shell->ro();
+                        const double e0 = r->electronic_energy();
+                        const int jm = r->j_max();
+                        if (!r->kick(0, static_cast<double>(jm))) {
                             std::fprintf(stderr,
-                                         "%s: ground relax TIMEOUT  [FAIL]\n",
-                                         name);
+                                         "%s: kick(x, J_max = %d) refused  "
+                                         "[FAIL]\n",
+                                         name, jm);
                             shell->request_exit(1);
-                        });
-                });
+                            return;
+                        }
+                        const double t_end = shell->director().sim_time() +
+                                             0.25 * r->period();
+                        shell->set_time_scale(kTimeScaleMax);
+                        selftest_wait_sim_time(
+                            shell, t_end, 0,
+                            [shell, name, e0, jm](bool ok) {
+                                auto* r = shell->ro();
+                                const ses::Vec3d n = r->axis();
+                                const double de =
+                                    std::abs(r->electronic_energy() - e0);
+                                const bool pass =
+                                    ok && n.y < -0.95 && std::abs(n.x) < 0.1 &&
+                                    std::abs(n.z) < 0.3 && de < 2.0e-3 &&
+                                    std::abs(r->j() - jm) < 0.002 * jm;
+                                std::fprintf(
+                                    stderr,
+                                    "%s: J %d (the cap), axis after T/4 = (%.3f, "
+                                    "%.3f, %.3f), <H_el> drift %.2e Ha, "
+                                    "J %.3f  [%s]\n",
+                                    name, jm, n.x, n.y, n.z, de, r->j(),
+                                    pass ? "PASS" : "FAIL");
+                                shell->request_exit(pass ? 0 : 1);
+                            });
+                    },
+                    [shell, name] {
+                        std::fprintf(stderr,
+                                     "%s: ground relax TIMEOUT  [FAIL]\n",
+                                     name);
+                        shell->request_exit(1);
+                    });
             });
         }},
 
-        // Excite 3d_z2, require >= 2 photons: 3d cannot reach 1s directly
-        // (dl=2), so two photons prove 3d -> 2p -> 1s fired. Early-exits on
-        // the 2nd; the 120 s window is the worst-case FAIL bound (throughput
-        // is GPU-dependent).
+        // 3d_z2, decay armed once it is in psi: 3d cannot reach 1s directly
+        // (dl = 2), so exactly two photons, 3 -> 2 (1.89 eV) then 2 -> 1
+        // (10.20 eV). The 120 s window is the worst-case FAIL bound.
         {"--selftest-cascade", +[](ShellT* shell, const char* name) {
             run_when_manifold_ready(shell, [shell, name] {
-                const long long baseline = shell->hy()->photon_count();
-                shell->hy()->excite_n3();  // first in the cycle: 3d_z2
+                auto* h = shell->hy();
+                h->set_decay(false);
+                h->excite_n3();  // first in the cycle: 3d_z2
+                const double p3d = h->probe_population(k3DZ0);
+                const long long baseline = h->photon_count();
+                h->set_decay(true);
                 shell->set_time_scale(kTimeScaleMax);
+                const auto finish = [shell, name, p3d, baseline] {
+                    auto* h2 = shell->hy();
+                    const long long fresh = h2->photon_count() - baseline;
+                    const int nl = h2->spectro_count();
+                    const double first = h2->spectro_ev(nl - 2);
+                    const double last = h2->spectro_ev(nl - 1);
+                    const bool lines = std::abs(first - 1.89) < 0.15 &&
+                                       std::abs(last - 10.20) < 0.15;
+                    const bool pass = p3d > 0.95 && fresh == 2 && lines;
+                    std::fprintf(stderr,
+                                 "%s: P(3dz2) = %.3f, photons = %lld, last "
+                                 "lines %.2f, %.2f eV  [%s]\n",
+                                 name, p3d, fresh, first, last,
+                                 pass ? "PASS" : "FAIL");
+                    shell->request_exit(pass ? 0 : 1);
+                };
                 poll_until(
                     shell, 160, 120000,
                     [shell, baseline] {
                         return shell->hy()->photon_count() - baseline >= 2;
                     },
-                    [shell, name, baseline] {
-                        std::fprintf(stderr, "%s: photons = %lld  [PASS]\n",
-                                     name,
-                                     shell->hy()->photon_count() - baseline);
-                        shell->request_exit(0);
-                    },
-                    [shell, name, baseline] {
-                        const long long fresh =
-                            shell->hy()->photon_count() - baseline;
-                        std::fprintf(stderr, "%s: photons = %lld  [%s]\n", name,
-                                     fresh, fresh >= 2 ? "PASS" : "FAIL");
-                        shell->request_exit(fresh >= 2 ? 0 : 1);
-                    });
+                    finish, finish);
             });
         }},
 
@@ -2969,33 +3058,45 @@ void register_verification_arcs(ShellT* the_shell) {
             });
         }},
 
-        // Magnetic arc: 2p_x, B along z, require P(2p_y) > 0.3 -- psi ITSELF
-        // precesses. Probed periodically so the sin^2 phase cannot alias.
+        // Magnetic arc: B along z turns 2p_x toward 2p_y at B/2. The share
+        // P(2p_y) / (P(2p_x) + P(2p_y)) = sin^2(B t / 2) is exact: the
+        // diamagnetic term is even about z and mixes only the radial parts.
         {"--selftest-magnetic", +[](ShellT* shell, const char* name) {
             run_when_manifold_ready(shell, [shell, name] {
                 shell->hy()->set_decay(false);  // pure precession
                 shell->hy()->debug_prepare_state(kP2X);
-                shell->hy()->set_bfield_b(0.08);
+                shell->hy()->set_bfield_b(kMagneticArcB);
                 shell->set_time_scale(kTimeScaleMax);
+                const double t0 = shell->director().sim_time();
                 auto max_py = std::make_shared<double>(0.0);
-                const auto finish = [shell, name, max_py] {
-                    std::fprintf(stderr, "%s: max P(2p_y) = %.3f  [%s]\n", name,
-                                 *max_py, *max_py > 0.3 ? "PASS" : "FAIL");
-                    shell->request_exit(*max_py > 0.3 ? 0 : 1);
+                auto off = std::make_shared<double>(0.0);
+                const auto finish = [shell, name, max_py, off] {
+                    const bool ok = *max_py > 0.35 && *off < 0.05;
+                    std::fprintf(stderr,
+                                 "%s: max P(2p_y) = %.3f, its share off "
+                                 "sin^2(B t / 2) by <= %.3f  [%s]\n",
+                                 name, *max_py, *off, ok ? "PASS" : "FAIL");
+                    magnetic_direction_leg(shell, name, ok);
                 };
                 poll_until(
                     shell, 160, 90000,
-                    [shell, max_py] {
-                        *max_py = std::max(
-                            *max_py, shell->hy()->probe_population(kP2Y));
+                    [shell, max_py, off, t0] {
+                        const double px = shell->hy()->probe_population(kP2X);
+                        const double py = shell->hy()->probe_population(kP2Y);
+                        const double s = std::sin(
+                            0.5 * kMagneticArcB *
+                            (shell->director().sim_time() - t0));
+                        *off = std::max(*off, std::abs(py / (px + py) - s * s));
+                        *max_py = std::max(*max_py, py);
                         return *max_py > 0.35;
                     },
                     finish, finish);
             });
         }},
 
-        // Deterministic channel-table checks, then an X-pol pump from 1s: its
-        // photons can only flow through 2p_x, proving non-2p_z channels fire.
+        // Deterministic channel-table checks, then an X-pol pump from 1s: 2p_x
+        // fills and 2p_z stays empty (mirror z), so the photons that follow
+        // prove a non-2p_z channel fires.
         {"--selftest-manifold", +[](ShellT* shell, const char* name) {
             run_when_manifold_ready(shell, [shell, name] {
                 const double a_pz = shell->hy()->channel_a(kP2Z, kS1);
@@ -3042,34 +3143,54 @@ void register_verification_arcs(ShellT* the_shell) {
                     shell->request_exit(1);
                     return;
                 }
-                shell->hy()->set_relaxing();  // cool to 1s for the X-pol pump
+                shell->hy()->set_decay(false);  // the pump fills 2p_x first
+                shell->hy()->set_relaxing();    // cool to 1s for the X-pol pump
                 const auto pump_leg = [shell, name] {
                     shell->set_real_time();
                     shell->set_time_scale(kTimeScaleMax);  // explicit dial (no hidden pump boost)
                     shell->hy()->set_laser_axis(LaserAxis::X);  // cached: no block
-                    const long long baseline = shell->hy()->photon_count();
-                    const auto finish = [shell, name, baseline] {
-                        const long long fresh =
-                            shell->hy()->photon_count() - baseline;
+                    auto px = std::make_shared<double>(0.0);
+                    auto pz = std::make_shared<double>(0.0);
+                    const auto fluor_leg = [shell, name, px, pz] {
+                        const bool pumped = *px > 0.3 && *pz < 0.05;
                         std::fprintf(stderr,
-                                     "%s: x-pol photons = %lld  [%s]\n", name,
-                                     fresh, fresh >= 2 ? "PASS" : "FAIL");
-                        shell->request_exit(fresh >= 2 ? 0 : 1);
+                                     "%s: x-pol pump: P(2px) = %.3f, max "
+                                     "P(2pz) = %.3f  [%s]\n",
+                                     name, *px, *pz, pumped ? "PASS" : "FAIL");
+                        if (!pumped) {
+                            shell->request_exit(1);
+                            return;
+                        }
+                        const long long baseline = shell->hy()->photon_count();
+                        shell->hy()->set_decay(true);
+                        const auto finish = [shell, name, baseline] {
+                            const long long fresh =
+                                shell->hy()->photon_count() - baseline;
+                            std::fprintf(stderr,
+                                         "%s: x-pol photons = %lld  [%s]\n",
+                                         name, fresh,
+                                         fresh >= 2 ? "PASS" : "FAIL");
+                            shell->request_exit(fresh >= 2 ? 0 : 1);
+                        };
+                        poll_until(
+                            shell, 160, 180000,
+                            [shell, baseline] {
+                                return (shell->hy()->photon_count() -
+                                        baseline) >= 2;
+                            },
+                            finish, finish);
                     };
                     poll_until(
-                        shell, 160, 180000,
-                        [shell, baseline] {
-                            return (shell->hy()->photon_count() - baseline) >=
-                                   2;
+                        shell, 160, 60000,
+                        [shell, px, pz] {
+                            *px = shell->hy()->probe_population(kP2X);
+                            *pz = std::max(
+                                *pz, shell->hy()->probe_population(kP2Z));
+                            return *px > 0.3;
                         },
-                        finish, finish);
+                        fluor_leg, fluor_leg);
                 };
-                poll_until(
-                    shell, 160, 20000,
-                    [shell] {
-                        return !project_fault_title_has(shell, "relaxing");
-                    },
-                    pump_leg, pump_leg);
+                after_relax(shell, name, pump_leg);
             });
         }},
 
@@ -3088,7 +3209,7 @@ void register_verification_arcs(ShellT* the_shell) {
                     const double pz = shell->hy()->probe_population(kP2Z);
                     const bool n_ok =
                         shell->hy()->last_partial_outcome() == 2 &&
-                        ps > 0.35 && ps < 0.65 && pz > 0.35 && pz < 0.65;
+                        is_half(ps) && is_half(pz);
                     std::fprintf(stderr,
                                  "%s: n-shell -> %d, P(2s)=%.2f "
                                  "P(2pz)=%.2f  [%s]\n",
@@ -3114,8 +3235,8 @@ void register_verification_arcs(ShellT* the_shell) {
                             const double py =
                                 shell->hy()->probe_population(kP2Y);
                             const bool ring_ok =
-                                (m1 == 1 || m1 == -1) && px > 0.35 &&
-                                px < 0.65 && py > 0.35 && py < 0.65;
+                                (m1 == 1 || m1 == -1) && is_half(px) &&
+                                is_half(py);
                             std::fprintf(stderr,
                                          "%s: m -> %+d, "
                                          "P(px)=%.2f P(py)=%.2f  [%s]\n",
@@ -3152,10 +3273,8 @@ void register_verification_arcs(ShellT* the_shell) {
                 if (sp == nullptr) {
                     return;
                 }
-                // The quarter turn is read at x1: catch-up ticks drop, so the
-                // 1 s poll lags T/4 by at most ~1 au (<y> >= sin(pi/2 + 0.5)
-                // = 0.88). At x16 the poll landed ~5 quarter turns late, at
-                // an arbitrary phase.
+                // Read at x1: the 7-frame poll lags T/4 by <= 0.112 au
+                // (<y> >= cos(0.056)).
                 const double omega_l = sp->b(2);  // boot B is +z: omega_L = |B|
                 const double t_quarter =
                     0.25 * 2.0 * std::numbers::pi / omega_l;
@@ -3185,7 +3304,7 @@ void register_verification_arcs(ShellT* the_shell) {
                                  min_z](bool ok3) {
                                     const double echo =
                                         shell->sp()->echo_peak();
-                                    const bool larmor_ok = y_quarter > 0.8;
+                                    const bool larmor_ok = y_quarter > 0.98;
                                     const bool rabi_ok = *min_z < -0.8;
                                     const bool echo_ok = echo > 0.9;
                                     const bool pass = ok1 && ok2 && ok3 &&
@@ -3215,11 +3334,14 @@ void register_verification_arcs(ShellT* the_shell) {
                 }
                 shell->set_time_scale(kTimeScaleMax);
                 sn->set_alpha(0.1);
+                const double b_boot = sn->b(2);
+                sn->set_b(2, 0.0);  // the boot B aligns the spins even at J = 0
                 sn->set_j(0.5);
                 sn->seed_random();
-                selftest_wait_sim_time(shell, 120.0, 0, [shell,
-                                                         name](bool ok1) {
+                selftest_wait_sim_time(shell, 120.0, 0, [shell, name,
+                                                         b_boot](bool ok1) {
                     const double m_ferro = shell->sn()->magnetization();
+                    shell->sn()->set_b(2, b_boot);
                     shell->sn()->set_j(-0.5);
                     shell->sn()->seed_random();
                     selftest_wait_sim_time(
@@ -3240,17 +3362,20 @@ void register_verification_arcs(ShellT* the_shell) {
                                  arrow0](bool ok3) {
                                     const double arrow1 =
                                         shell->sn()->arrow_mean();
+                                    const bool gpu =
+                                        shell->director().steps_on_gpu();
                                     const bool pass =
                                         ok1 && ok2 && ok3 && m_ferro > 0.85 &&
                                         neel > 0.85 && m_res < 0.35 &&
-                                        arrow0 > 0.95 && arrow1 < 0.9;
+                                        arrow0 > 0.95 && arrow1 < 0.9 && gpu;
                                     std::fprintf(
                                         stderr,
                                         "%s: ferro |M| %.2f, "
                                         "Neel %.2f (|M| %.2f), exact arrows "
-                                        "%.2f -> %.2f  [%s]\n",
+                                        "%.2f -> %.2f, on the GPU %d  [%s]\n",
                                         name, m_ferro, neel, m_res, arrow0,
-                                        arrow1, pass ? "PASS" : "FAIL");
+                                        arrow1, gpu ? 1 : 0,
+                                        pass ? "PASS" : "FAIL");
                                     shell->request_exit(pass ? 0 : 1);
                                 });
                         });
@@ -3284,37 +3409,32 @@ void register_verification_arcs(ShellT* the_shell) {
         // QPC arc: the staircase foot vs the first channel at scene scale.
         // Full 4-point staircase pinned by tests/qpc2d_test.cpp.
         {"--selftest-qpc2d", +[](ShellT* shell, const char* name) {
-            shell->sched().after(1000, [shell, name] {
-                selftest_scene_wait_running(shell, "qpc2d", 0, [shell, name](
-                                                                   bool runs) {
-                    auto* qp = require_api(shell, name, shell->qp(), runs);
-                    if (qp == nullptr) {
-                        return;
-                    }
-                    const double t_run = 60.0;
-                    shell->set_time_scale(kTimeScaleMax);
-                    qp->set_gap(2.0);  // below the first mode
-                    selftest_wait_sim_time(shell, t_run, 0, [shell, name,
-                                                             t_run](bool ok1) {
-                        const double t_closed = shell->qp()->transmitted();
-                        shell->qp()->set_gap(4.5);  // one channel open
-                        selftest_wait_sim_time(
-                            shell, t_run, 0,
-                            [shell, name, ok1, t_closed](bool ok2) {
-                                const double t_open =
-                                    shell->qp()->transmitted();
-                                const bool pass = ok1 && ok2 &&
-                                                  t_open > 0.02 &&
-                                                  t_closed < 0.3 * t_open;
-                                std::fprintf(
-                                    stderr,
-                                    "%s: transmitted gap 2.0 = "
-                                    "%.3f, gap 4.5 = %.3f  [%s]\n",
-                                    name, t_closed, t_open,
-                                    pass ? "PASS" : "FAIL");
-                                shell->request_exit(pass ? 0 : 1);
-                            });
-                    });
+            with_scene_api(shell, name, &ShellT::qp,
+                           [shell, name](QpcApi* qp) {
+                const double t_run = 60.0;
+                shell->set_time_scale(kTimeScaleMax);
+                qp->set_gap(2.0);  // below the first mode
+                selftest_wait_sim_time(shell, t_run, 0, [shell, name,
+                                                         t_run](bool ok1) {
+                    const double t_closed = shell->qp()->transmitted();
+                    shell->qp()->set_gap(4.5);  // one channel open
+                    selftest_wait_sim_time(
+                        shell, t_run, 0,
+                        [shell, name, ok1, t_closed](bool ok2) {
+                            const double t_open =
+                                shell->qp()->transmitted();
+                            const bool pass = stepped_on_gpu(shell, name) &&
+                                              ok1 && ok2 && t_open > 0.1 &&
+                                              t_open < 0.3 &&
+                                              t_closed < 0.3 * t_open;
+                            std::fprintf(
+                                stderr,
+                                "%s: transmitted gap 2.0 = "
+                                "%.3f, gap 4.5 = %.3f  [%s]\n",
+                                name, t_closed, t_open,
+                                pass ? "PASS" : "FAIL");
+                            shell->request_exit(pass ? 0 : 1);
+                        });
                 });
             });
         }},
@@ -3322,70 +3442,58 @@ void register_verification_arcs(ShellT* the_shell) {
         // Carpet arc: full revival at T_rev = L^2/pi. Maxima tracked at row
         // cadence by the director (frame polling would miss the ~2 au peak).
         {"--selftest-carpet", +[](ShellT* shell, const char* name) {
-            shell->sched().after(1000, [shell, name] {
-                selftest_scene_wait_running(shell, "carpet1d", 0, [shell, name](
-                                                                      bool runs) {
-                    auto* cp = require_api(shell, name, shell->cp(), runs);
-                    if (cp == nullptr) {
-                        return;
-                    }
-                    const double t_rev = cp->revival_time();
-                    shell->set_time_scale(kTimeScaleMax);
-                    selftest_wait_sim_time(
-                        shell, 1.05 * t_rev, 0, [shell, name](bool ok1) {
-                            auto* c2 = shell->cp();
-                            const double mid = c2->mid_scramble_max();
-                            const double best = c2->best_revival();
-                            // A few-mode ring packet has large fractional
-                            // revivals (~0.63 mid-carpet): the honest gate is
-                            // the full revival standing clear above every mid
-                            // one.
-                            const bool pass = ok1 && best > 0.95 &&
-                                              mid < 0.85 && best > mid + 0.2;
-                            std::fprintf(stderr,
-                                         "%s: mid-carpet max "
-                                         "%.2f, revival %.2f (T_rev %.0f au)  "
-                                         "[%s]\n",
-                                         name, mid, best, c2->revival_time(),
-                                         pass ? "PASS" : "FAIL");
-                            shell->request_exit(pass ? 0 : 1);
-                        });
-                });
+            with_scene_api(shell, name, &ShellT::cp,
+                           [shell, name](CarpetApi* cp) {
+                const double t_rev = cp->revival_time();
+                shell->set_time_scale(kTimeScaleMax);
+                selftest_wait_sim_time(
+                    shell, 1.05 * t_rev, 0, [shell, name](bool ok1) {
+                        auto* c2 = shell->cp();
+                        const double mid = c2->mid_scramble_max();
+                        const double best = c2->best_revival();
+                        // A few-mode ring packet has large fractional
+                        // revivals (~0.63 mid-carpet): the honest gate is
+                        // the full revival standing clear above every mid
+                        // one.
+                        const bool pass = ok1 && best > 0.95 &&
+                                          mid < 0.85 && best > mid + 0.2;
+                        std::fprintf(stderr,
+                                     "%s: mid-carpet max "
+                                     "%.2f, revival %.2f (T_rev %.0f au)  "
+                                     "[%s]\n",
+                                     name, mid, best, c2->revival_time(),
+                                     pass ? "PASS" : "FAIL");
+                        shell->request_exit(pass ? 0 : 1);
+                    });
             });
         }},
 
         // Cat + photon-loss arc: the cat's <n> bleeds at kappa and photons
         // click (jumps fire). Parity-flip pinned in tests/mcwf1d_test.cpp.
         {"--selftest-cat", +[](ShellT* shell, const char* name) {
-            shell->sched().after(1000, [shell, name] {
-                selftest_scene_wait_running(shell, "harmonic1d", 0,
-                                            [shell, name](bool runs) {
-                    auto* ln = require_api(shell, name, shell->ln(), runs);
-                    if (ln == nullptr) {
-                        return;
-                    }
-                    ln->cat();
-                    const double w = ln->omega();
-                    const double n0 = ln->level_energy() / w - 0.5;
-                    ln->toggle_loss();
-                    const double t_mark = shell->director().sim_time();
-                    shell->set_time_scale(kTimeScaleMax);
-                    selftest_wait_sim_time(
-                        shell, t_mark + 80.0, 0, [shell, name, w, n0](bool ok1) {
-                            auto* l2 = shell->ln();
-                            const double n1 = l2->level_energy() / w - 0.5;
-                            const long long jumps = l2->jump_count();
-                            const bool pass = ok1 && n0 > 4.0 &&
-                                              n1 < 0.35 * n0 && jumps >= 3;
-                            std::fprintf(stderr,
-                                         "%s: <n> %.2f -> %.2f over "
-                                         "80 au (kappa 0.05), photons %lld  "
-                                         "[%s]\n",
-                                         name, n0, n1, jumps,
-                                         pass ? "PASS" : "FAIL");
-                            shell->request_exit(pass ? 0 : 1);
-                        });
-                });
+            with_scene_api(shell, name, &ShellT::ln,
+                           [shell, name](Ladder1dApi* ln) {
+                ln->cat();
+                const double w = ln->omega();
+                const double n0 = ln->level_energy() / w - 0.5;
+                ln->toggle_loss();
+                const double t_mark = shell->director().sim_time();
+                shell->set_time_scale(kTimeScaleMax);
+                selftest_wait_sim_time(
+                    shell, t_mark + 80.0, 0, [shell, name, w, n0](bool ok1) {
+                        auto* l2 = shell->ln();
+                        const double n1 = l2->level_energy() / w - 0.5;
+                        const long long jumps = l2->jump_count();
+                        const bool pass = ok1 && n0 > 4.0 &&
+                                          n1 < 0.35 * n0 && jumps >= 3;
+                        std::fprintf(stderr,
+                                     "%s: <n> %.2f -> %.2f over "
+                                     "80 au (kappa 0.05), photons %lld  "
+                                     "[%s]\n",
+                                     name, n0, n1, jumps,
+                                     pass ? "PASS" : "FAIL");
+                        shell->request_exit(pass ? 0 : 1);
+                    });
             });
         }},
 
@@ -3393,112 +3501,110 @@ void register_verification_arcs(ShellT* the_shell) {
         // raises land n=2 with <H> = 2.5 w; two lowers return to ground; the
         // third lower is REFUSED by the operator (a|0> = 0), level untouched.
         {"--selftest-ladder1d", +[](ShellT* shell, const char* name) {
-            shell->sched().after(1000, [shell, name] {
-                selftest_scene_wait_running(shell, "harmonic1d", 0,
-                                            [shell, name](bool runs) {
-                    auto* ln = require_api(shell, name, shell->ln(), runs);
-                    if (ln == nullptr) {
-                        return;
-                    }
-                    const double w0 = ln->omega();  // boot stiffness (scene truth)
-                    const bool up_ok = ln->ladder(Rung::Up) &&
-                                       ln->ladder(Rung::Up) && ln->level() == 2;
-                    const double e2 = ln->level_energy();
-                    const bool e_ok = std::abs(e2 - 2.5 * w0) < 1e-3;
-                    const bool down_ok = ln->ladder(Rung::Down) &&
-                                         ln->ladder(Rung::Down) &&
-                                         ln->level() == 0;
-                    const bool refuse_ok =
-                        !ln->ladder(Rung::Down) && ln->level() == 0;
-                    // Superposition: Var(H) classifies it (level -1); the
-                    // ladder acts linearly (no refusal -- every component is
-                    // reachable).
-                    ln->random_superposition();
-                    const bool mix_ok = ln->level() == -1 &&
-                                        ln->ladder(Rung::Up) &&
-                                        ln->level() == -1;
-                    // Quench: stiffen the well under the kept psi; reset must
-                    // land in the NEW well's ground E = w/2.
-                    ln->set_omega(0.5);
-                    shell->reset_simulation();
-                    const double e_ground = 0.5 * ln->omega();  // new w/2
-                    const bool quench_ok =
-                        ln->omega() == 0.5 && ln->level() == 0 &&
-                        std::abs(ln->level_energy() - e_ground) < 1e-3 &&
-                        ln->max_level() > 10;  // stiffer well: higher clean cap
-                    // Stable-rung round trip: 20 up + 20 down at w=0.5, far
-                    // past the raw chain's cap (14) where raw operators
-                    // disintegrate into high-k garbage on descent. Stable
-                    // rungs must land exactly back on the ground.
-                    bool trip_ok = ln->level() == 0;
-                    for (int i = 0; i < 20 && trip_ok; ++i) {
-                        trip_ok = ln->ladder(Rung::Up);
-                    }
-                    trip_ok = trip_ok && ln->level() == 20;
-                    for (int i = 0; i < 20 && trip_ok; ++i) {
-                        trip_ok = ln->ladder(Rung::Down);
-                    }
-                    trip_ok = trip_ok && ln->level() == 0 &&
-                              std::abs(ln->level_energy() - e_ground) < 1e-3;
-                    // The quenched superposition ladders through the truncated
-                    // Fock basis (exact coefficient action; the raw spectral
-                    // chain is useless at this grid's k_max), with the band as
-                    // its cap.
-                    ln->set_omega(1.0);
-                    const int cap_mix = ln->max_level();
-                    const bool fock_ok = ln->level() == -1 && cap_mix >= 50 &&
-                                         ln->ladder(Rung::Up);
-                    // Back on an eigenstate the cap is the widened box's
-                    // representability ceiling, far above the old raw chain's
-                    // teens.
-                    shell->press('2');
-                    const int cap_eigen = ln->max_level();
-                    const bool ceiling_ok =
-                        ln->level() == 0 && cap_eigen >= 100;
-                    const bool pass = up_ok && e_ok && down_ok && refuse_ok &&
-                                      mix_ok && quench_ok && trip_ok &&
-                                      fock_ok && ceiling_ok;
-                    std::fprintf(stderr,
-                                 "%s: up %d (E2 = %.4f Ha, ok %d), "
-                                 "down %d, ground-refuse %d, superposition %d, "
-                                 "quench %d, stable-trip20 %d, fock-mix %d "
-                                 "(band %d), eigen-ceiling %d (cap %d)  [%s]\n",
-                                 name, up_ok, e2, e_ok, down_ok, refuse_ok,
-                                 mix_ok, quench_ok, trip_ok, fock_ok, cap_mix,
-                                 ceiling_ok, cap_eigen, pass ? "PASS" : "FAIL");
-                    shell->request_exit(pass ? 0 : 1);
-                });
+            with_scene_api(shell, name, &ShellT::ln,
+                           [shell, name](Ladder1dApi* ln) {
+                const double w0 = ln->omega();  // boot stiffness (scene truth)
+                const bool up_ok = ln->ladder(Rung::Up) &&
+                                   ln->ladder(Rung::Up) && ln->level() == 2;
+                const double e2 = ln->level_energy();
+                const bool e_ok = std::abs(e2 - 2.5 * w0) < 1e-3;
+                const bool down_ok = ln->ladder(Rung::Down) &&
+                                     ln->ladder(Rung::Down) &&
+                                     ln->level() == 0;
+                const bool refuse_ok =
+                    !ln->ladder(Rung::Down) && ln->level() == 0;
+                // Superposition: Var(H) classifies it (level -1); the
+                // ladder acts linearly (no refusal -- every component is
+                // reachable).
+                ln->random_superposition();
+                // a+ maps the strip's weights p_n to (n+1) p_n on n+1.
+                double norm_up = 0.0;
+                double n_up = 0.0;
+                for (int i = 0; i < ln->spectrum_count(); ++i) {
+                    const double n1 =
+                        ln->spectrum_ev(i) / (w0 * kHaToEv) + 0.5;
+                    const double p = n1 * ln->spectrum_weight(i);
+                    norm_up += p;
+                    n_up += n1 * p;
+                }
+                const double e_mix = w0 * (n_up / norm_up + 0.5);
+                const bool mix_ok =
+                    ln->level() == -1 && ln->ladder(Rung::Up) &&
+                    ln->level() == -1 &&
+                    std::abs(ln->level_energy() - e_mix) < 1e-3;
+                // Quench: stiffen the well under the kept psi; reset must
+                // land in the NEW well's ground E = w/2.
+                ln->set_omega(0.5);
+                shell->reset_simulation();
+                const double e_ground = 0.5 * ln->omega();  // new w/2
+                const bool quench_ok =
+                    ln->omega() == 0.5 && ln->level() == 0 &&
+                    std::abs(ln->level_energy() - e_ground) < 1e-3 &&
+                    ln->max_level() > 10;  // stiffer well: higher clean cap
+                // 20 up + 20 down at w = 0.5 land exactly back on the ground.
+                bool trip_ok = ln->level() == 0;
+                for (int i = 0; i < 20 && trip_ok; ++i) {
+                    trip_ok = ln->ladder(Rung::Up);
+                }
+                trip_ok = trip_ok && ln->level() == 20;
+                for (int i = 0; i < 20 && trip_ok; ++i) {
+                    trip_ok = ln->ladder(Rung::Down);
+                }
+                trip_ok = trip_ok && ln->level() == 0 &&
+                          std::abs(ln->level_energy() - e_ground) < 1e-3;
+                // A quenched state is no eigenstate: the truncated Fock basis
+                // ladders it, its band the cap.
+                ln->set_omega(1.0);
+                const int cap_mix = ln->max_level();
+                // The w = 0.5 ground is a squeezed S|0> here: <H> = 0.625,
+                // and a+ S|0> ~ S|1> has three times that.
+                const bool fock_ok =
+                    ln->level() == -1 && cap_mix >= 50 &&
+                    std::abs(ln->level_energy() - 0.625) < 1e-3 &&
+                    ln->ladder(Rung::Up) &&
+                    std::abs(ln->level_energy() - 1.875) < 5e-3;
+                // On an eigenstate the cap is the box's representability ceiling.
+                shell->press('2');
+                const int cap_eigen = ln->max_level();
+                const bool ceiling_ok =
+                    ln->level() == 0 && cap_eigen >= 100;
+                const bool pass = up_ok && e_ok && down_ok && refuse_ok &&
+                                  mix_ok && quench_ok && trip_ok &&
+                                  fock_ok && ceiling_ok;
+                std::fprintf(stderr,
+                             "%s: up %d (E2 = %.4f Ha, ok %d), "
+                             "down %d, ground-refuse %d, superposition %d, "
+                             "quench %d, stable-trip20 %d, fock-mix %d "
+                             "(band %d), eigen-ceiling %d (cap %d)  [%s]\n",
+                             name, up_ok, e2, e_ok, down_ok, refuse_ok,
+                             mix_ok, quench_ok, trip_ok, fock_ok, cap_mix,
+                             ceiling_ok, cap_eigen, pass ? "PASS" : "FAIL");
+                shell->request_exit(pass ? 0 : 1);
             });
         }},
 
         // 1D tunneling arc: same physics as the 3D arc on its textbook axis.
-        // Sim-time polled like 3D tunnel (64k-point CPU steps cost real ms);
-        // assert a classically-forbidden T in a sane band.
+        // Assert a classically-forbidden T in a sane band.
         {"--selftest-tunnel1d", +[](ShellT* shell, const char* name) {
-            shell->sched().after(1000, [shell, name] {
-                selftest_scene_wait_running(shell, "tunnel1d", 0, [shell, name](
-                                                                      bool runs) {
-                    if (require_api(shell, name, shell->tn(), runs) ==
-                        nullptr) {
-                        return;
-                    }
-                    shell->set_time_scale(kTimeScaleMax);
-                    const auto finish = [shell, name] {
-                        const double t = shell->tn()->transmitted_max();
-                        const bool pass = t > 1e-3 && t < 0.5;
-                        std::fprintf(stderr, "%s: max T = %.4f  [%s]\n", name,
-                                     t, pass ? "PASS" : "FAIL");
-                        shell->request_exit(pass ? 0 : 1);
-                    };
-                    poll_until(
-                        shell, 160, 60000,
-                        [shell] {
-                            const double t = shell->tn()->transmitted_max();
-                            return shell->director().sim_time() >= 110.0 &&
-                                   t > 1e-3 && t < 0.5;
-                        },
-                        finish, finish);
-                });
+            with_scene_api(shell, name, &ShellT::tn,
+                           [shell, name](TunnelApi*) {
+                shell->set_time_scale(kTimeScaleMax);
+                const auto finish = [shell, name] {
+                    const double t = shell->tn()->transmitted_max();
+                    // 0.289 on this grid; V0 or the width doubled: 0.045.
+                    const bool pass =
+                        shell->director().sim_time() >= 110.0 && t > 0.2 &&
+                        t < 0.36;
+                    std::fprintf(stderr, "%s: max T = %.4f  [%s]\n", name,
+                                 t, pass ? "PASS" : "FAIL");
+                    shell->request_exit(pass ? 0 : 1);
+                };
+                poll_until(
+                    shell, 160, 60000,
+                    [shell] {
+                        return shell->director().sim_time() >= 110.0;
+                    },
+                    finish, finish);
             });
         }},
 
@@ -3506,79 +3612,65 @@ void register_verification_arcs(ShellT* the_shell) {
         // periods, appears right with P_R > 0.8 -- the ammonia-inversion
         // oscillation.
         {"--selftest-dw1d", +[](ShellT* shell, const char* name) {
-            shell->sched().after(1000, [shell, name] {
-                selftest_scene_wait_running(shell, "doublewell1d", 0,
-                                            [shell, name](bool runs) {
-                    auto* dw = require_api(shell, name, shell->dw(), runs);
-                    if (dw == nullptr) {
-                        return;
-                    }
-                    const double de = dw->splitting();
-                    const bool band_ok = de > 3e-3 && de < 5e-2;
-                    const bool left_ok = dw->p_left() > 0.9;
-                    shell->set_time_scale(kTimeScaleMax);
-                    auto best = std::make_shared<double>(0.0);
-                    poll_until(
-                        shell, 500, 30000,
-                        [shell, best] {
-                            *best = std::max(*best, shell->dw()->p_right());
-                            return *best > 0.8;
-                        },
-                        // A transfer passes only with the splitting in band
-                        // and a LEFT start: a right-well start reads P_R ~ 1
-                        // on the first poll.
-                        [shell, name, best, de, band_ok, left_ok] {
-                            const bool pass = band_ok && left_ok;
-                            std::fprintf(stderr,
-                                         "%s: transferred, max P_R = %.3f, "
-                                         "dE = %.2e (band %d), start left "
-                                         "%d  [%s]\n",
-                                         name, *best, de, band_ok, left_ok,
-                                         pass ? "PASS" : "FAIL");
-                            shell->request_exit(pass ? 0 : 1);
-                        },
-                        [shell, name, best, de, band_ok, left_ok] {
-                            std::fprintf(stderr,
-                                         "%s: dE = %.2e (band %d), start "
-                                         "left %d, max P_R = %.3f  [FAIL]\n",
-                                         name, de, band_ok, left_ok, *best);
-                            shell->request_exit(1);
-                        });
-                });
+            with_scene_api(shell, name, &ShellT::dw,
+                           [shell, name](DoubleWellApi* dw) {
+                const double de = dw->splitting();
+                const bool band_ok = de > 3e-3 && de < 5e-2;
+                const bool left_ok = dw->p_left() > 0.9;
+                shell->set_time_scale(kTimeScaleMax);
+                auto best = std::make_shared<double>(0.0);
+                poll_until(
+                    shell, 500, 30000,
+                    [shell, best] {
+                        *best = std::max(*best, shell->dw()->p_right());
+                        return *best > 0.8;
+                    },
+                    // A transfer passes only with the splitting in band
+                    // and a LEFT start: a right-well start reads P_R ~ 1
+                    // on the first poll.
+                    [shell, name, best, de, band_ok, left_ok] {
+                        const bool pass = band_ok && left_ok;
+                        std::fprintf(stderr,
+                                     "%s: transferred, max P_R = %.3f, "
+                                     "dE = %.2e (band %d), start left "
+                                     "%d  [%s]\n",
+                                     name, *best, de, band_ok, left_ok,
+                                     pass ? "PASS" : "FAIL");
+                        shell->request_exit(pass ? 0 : 1);
+                    },
+                    [shell, name, best, de, band_ok, left_ok] {
+                        std::fprintf(stderr,
+                                     "%s: dE = %.2e (band %d), start "
+                                     "left %d, max P_R = %.3f  [FAIL]\n",
+                                     name, de, band_ok, left_ok, *best);
+                        shell->request_exit(1);
+                    });
             });
         }},
 
         // Reflectionless arc: the sech^2 well shows max R below 5e-3 after
-        // transit; the equal square well (Key W) reflects visibly. Sim-time
-        // polled: a 64k-point step costs real ms, so the ~110 au transit takes
-        // what it takes.
+        // transit (~110 au); the equal square well (Key W) reflects visibly.
         {"--selftest-pt1d", +[](ShellT* shell, const char* name) {
-            shell->sched().after(1000, [shell, name] {
-                selftest_scene_wait_running(shell, "ptwell1d", 0, [shell, name](
-                                                                      bool runs) {
-                    if (require_api(shell, name, shell->rf(), runs) ==
-                        nullptr) {
-                        return;
-                    }
-                    shell->set_time_scale(kTimeScaleMax);
-                    selftest_wait_sim_time(shell, 160.0, 0, [shell,
-                                                             name](bool ok1) {
-                        const double r_pt = shell->rf()->reflected_max();
-                        const double t_mark = shell->director().sim_time();
-                        shell->rf()->toggle_well();  // -> square, relaunch
-                        selftest_wait_sim_time(shell, t_mark + 160.0, 0,
-                                               [shell, name, ok1,
-                                                r_pt](bool ok2) {
-                            const double r_sq = shell->rf()->reflected_max();
-                            const bool pass =
-                                ok1 && ok2 && r_pt < 5e-3 && r_sq > 3e-2;
-                            std::fprintf(stderr,
-                                         "%s: R(sech^2) = %.4f, "
-                                         "R(square) = %.4f (timely %d %d)  [%s]\n",
-                                         name, r_pt, r_sq, ok1, ok2,
-                                         pass ? "PASS" : "FAIL");
-                            shell->request_exit(pass ? 0 : 1);
-                        });
+            with_scene_api(shell, name, &ShellT::rf,
+                           [shell, name](ReflectApi*) {
+                shell->set_time_scale(kTimeScaleMax);
+                selftest_wait_sim_time(shell, 160.0, 0, [shell,
+                                                         name](bool ok1) {
+                    const double r_pt = shell->rf()->reflected_max();
+                    const double t_mark = shell->director().sim_time();
+                    shell->rf()->toggle_well();  // -> square, relaunch
+                    selftest_wait_sim_time(shell, t_mark + 160.0, 0,
+                                           [shell, name, ok1,
+                                            r_pt](bool ok2) {
+                        const double r_sq = shell->rf()->reflected_max();
+                        const bool pass =
+                            ok1 && ok2 && r_pt < 5e-3 && r_sq > 3e-2;
+                        std::fprintf(stderr,
+                                     "%s: R(sech^2) = %.4f, "
+                                     "R(square) = %.4f (timely %d %d)  [%s]\n",
+                                     name, r_pt, r_sq, ok1, ok2,
+                                     pass ? "PASS" : "FAIL");
+                        shell->request_exit(pass ? 0 : 1);
                     });
                 });
             });
@@ -3587,48 +3679,42 @@ void register_verification_arcs(ShellT* the_shell) {
         // Morse arc: exactly 6 bound levels; the ladder climbs to the top and
         // refuses past it; the top gap < bottom gap (anharmonic signature).
         {"--selftest-morse1d", +[](ShellT* shell, const char* name) {
-            shell->sched().after(1000, [shell, name] {
-                selftest_scene_wait_running(shell, "morse1d", 0, [shell, name](
-                                                                     bool runs) {
-                    auto* mo = require_api(shell, name, shell->mo(), runs);
-                    if (mo == nullptr) {
-                        return;
-                    }
-                    const int n = mo->bound_count();
-                    const bool count_ok = n == 6;
-                    // Climbs to the top level; a refusal below it (or more
-                    // than n rungs) fails here instead of spinning the arc.
-                    const auto climb_to_top = [mo, n] {
-                        for (int k = 0; k < n && mo->level() + 1 < n; ++k) {
-                            if (!mo->jump(Rung::Up)) {
-                                return false;
-                            }
+            with_scene_api(shell, name, &ShellT::mo,
+                           [shell, name](MorseApi* mo) {
+                const int n = mo->bound_count();
+                const bool count_ok = n == 6;
+                // Climbs to the top level; a refusal below it (or more
+                // than n rungs) fails here instead of spinning the arc.
+                const auto climb_to_top = [mo, n] {
+                    for (int k = 0; k < n && mo->level() + 1 < n; ++k) {
+                        if (!mo->jump(Rung::Up)) {
+                            return false;
                         }
-                        return mo->level() + 1 == n;
-                    };
-                    const double e0 = mo->level_energy();
-                    mo->jump(Rung::Up);
-                    const double e1 = mo->level_energy();
-                    const bool climb_ok = climb_to_top();
-                    const double e_top = mo->level_energy();
-                    mo->jump(Rung::Down);
-                    const double e_below = mo->level_energy();
-                    // past the top: dissociation
-                    const bool refuse_ok = climb_to_top() && !mo->jump(Rung::Up);
-                    const double gap_bot = e1 - e0;
-                    const double gap_top = e_top - e_below;
-                    const bool anharm_ok = gap_top < 0.6 * gap_bot;
-                    const bool pass =
-                        count_ok && climb_ok && refuse_ok && anharm_ok;
-                    std::fprintf(stderr,
-                                 "%s: bound %d, climb %d, "
-                                 "top-refuse %d, gaps %.4f -> %.4f (anharm %d)  "
-                                 "[%s]\n",
-                                 name, mo->bound_count(), climb_ok, refuse_ok,
-                                 gap_bot, gap_top, anharm_ok,
-                                 pass ? "PASS" : "FAIL");
-                    shell->request_exit(pass ? 0 : 1);
-                });
+                    }
+                    return mo->level() + 1 == n;
+                };
+                const double e0 = mo->level_energy();
+                mo->jump(Rung::Up);
+                const double e1 = mo->level_energy();
+                const bool climb_ok = climb_to_top();
+                const double e_top = mo->level_energy();
+                mo->jump(Rung::Down);
+                const double e_below = mo->level_energy();
+                // past the top: dissociation
+                const bool refuse_ok = climb_to_top() && !mo->jump(Rung::Up);
+                const double gap_bot = e1 - e0;
+                const double gap_top = e_top - e_below;
+                const bool anharm_ok = gap_top < 0.6 * gap_bot;
+                const bool pass =
+                    count_ok && climb_ok && refuse_ok && anharm_ok;
+                std::fprintf(stderr,
+                             "%s: bound %d, climb %d, "
+                             "top-refuse %d, gaps %.4f -> %.4f (anharm %d)  "
+                             "[%s]\n",
+                             name, mo->bound_count(), climb_ok, refuse_ok,
+                             gap_bot, gap_top, anharm_ok,
+                             pass ? "PASS" : "FAIL");
+                shell->request_exit(pass ? 0 : 1);
             });
         }},
 
@@ -3636,63 +3722,58 @@ void register_verification_arcs(ShellT* the_shell) {
         // (bright axis) and Phi=pi (Chambers shift: dark axis, first-dark
         // turns bright).
         {"--selftest-doubleslit2d", +[](ShellT* shell, const char* name) {
-            shell->sched().after(1000, [shell, name] {
-                selftest_scene_wait_running(shell, "doubleslit2d", 0,
-                                            [shell, name](bool runs) {
-                    auto* sl = require_api(shell, name, shell->sl(), runs);
-                    if (sl == nullptr) {
-                        return;
-                    }
-                    const double pi = std::numbers::pi;
-                    // First dark fringe: path difference lambda/2, y =
-                    // lambda L / (2 d). One electron per shot; geometry from
-                    // the scene API (k0 = 1: long wavelength); transit ~80 au
-                    // + tail.
-                    const double lam = 2.0 * pi / sl->k0();
-                    const double ell = sl->screen_distance();  // wall mid -> screen
-                    const double yd = lam * ell / (2.0 * sl->separation());
-                    const double t_run = 120.0;
-                    shell->set_time_scale(kTimeScaleMax);
-                    selftest_wait_sim_time(shell, t_run, 0, [shell, name, yd,
-                                                             pi, t_run](
-                                                                bool ok1) {
-                        const double b0 = shell->sl()->screen_at(0.0);
-                        const double d0 = shell->sl()->screen_at(yd);
-                        // Second electron: the screen keeps the first shot and
-                        // roughly doubles on axis.
-                        shell->sl()->refire();
-                        selftest_wait_sim_time(shell, 2.0 * t_run, 0,
-                                               [shell, name, yd, pi, t_run,
-                                                ok1, b0, d0](bool okr) {
-                            const double b2 = shell->sl()->screen_at(0.0);
-                            shell->sl()->set_flux(pi);  // full reset + refire
-                            selftest_wait_sim_time(
-                                shell, t_run, 0,
-                                [shell, name, yd, ok1, okr, b0, d0,
-                                 b2](bool ok2) {
-                                    const double bpi =
-                                        shell->sl()->screen_at(0.0);
-                                    const double dpi =
-                                        shell->sl()->screen_at(yd);
-                                    const bool young_ok = d0 < 0.35 * b0;
-                                    const bool accum_ok =
-                                        b2 > 1.6 * b0 && b2 < 2.4 * b0;
-                                    const bool ab_ok =
-                                        bpi < 0.35 * b0 && dpi > 0.5 * d0 &&
-                                        dpi > 0.35 * b0;
-                                    const bool pass = ok1 && okr && ok2 &&
-                                                      b0 > 0.0 && young_ok &&
-                                                      accum_ok && ab_ok;
-                                    std::fprintf(
-                                        stderr,
-                                        "%s: screen(axis/dark) "
-                                        "Phi=0: %.3e/%.3e, shot2 x%.2f, "
-                                        "Phi=pi: %.3e/%.3e  [%s]\n",
-                                        name, b0, d0, b0 > 0.0 ? b2 / b0 : 0.0,
-                                        bpi, dpi, pass ? "PASS" : "FAIL");
-                                    shell->request_exit(pass ? 0 : 1);
-                                });
-                        });
+            with_scene_api(shell, name, &ShellT::sl,
+                           [shell, name](SlitApi* sl) {
+                const double pi = std::numbers::pi;
+                // First dark fringe: path difference lambda/2, y =
+                // lambda L / (2 d). One electron per shot; geometry from
+                // the scene API (k0 = 1: long wavelength); transit ~80 au
+                // + tail.
+                const double lam = 2.0 * pi / sl->k0();
+                const double ell = sl->screen_distance();  // wall mid -> screen
+                const double yd = lam * ell / (2.0 * sl->separation());
+                const double t_run = 120.0;
+                shell->set_time_scale(kTimeScaleMax);
+                selftest_wait_sim_time(shell, t_run, 0, [shell, name, yd,
+                                                         pi, t_run](
+                                                            bool ok1) {
+                    const double b0 = shell->sl()->screen_at(0.0);
+                    const double d0 = shell->sl()->screen_at(yd);
+                    // Second electron: the screen keeps the first shot and
+                    // roughly doubles on axis.
+                    shell->sl()->refire();
+                    selftest_wait_sim_time(shell, 2.0 * t_run, 0,
+                                           [shell, name, yd, pi, t_run,
+                                            ok1, b0, d0](bool okr) {
+                        const double b2 = shell->sl()->screen_at(0.0);
+                        shell->sl()->set_flux(pi);  // full reset + refire
+                        selftest_wait_sim_time(
+                            shell, t_run, 0,
+                            [shell, name, yd, ok1, okr, b0, d0,
+                             b2](bool ok2) {
+                                const double bpi =
+                                    shell->sl()->screen_at(0.0);
+                                const double dpi =
+                                    shell->sl()->screen_at(yd);
+                                const bool young_ok = d0 < 0.35 * b0;
+                                const bool accum_ok =
+                                    b2 > 1.6 * b0 && b2 < 2.4 * b0;
+                                const bool ab_ok =
+                                    bpi < 0.35 * b0 && dpi > 0.5 * d0 &&
+                                    dpi > 0.35 * b0;
+                                const bool pass =
+                                    stepped_on_gpu(shell, name) && ok1 &&
+                                    okr && ok2 && b0 > 0.0 && young_ok &&
+                                    accum_ok && ab_ok;
+                                std::fprintf(
+                                    stderr,
+                                    "%s: screen(axis/dark) "
+                                    "Phi=0: %.3e/%.3e, shot2 x%.2f, "
+                                    "Phi=pi: %.3e/%.3e  [%s]\n",
+                                    name, b0, d0, b0 > 0.0 ? b2 / b0 : 0.0,
+                                    bpi, dpi, pass ? "PASS" : "FAIL");
+                                shell->request_exit(pass ? 0 : 1);
+                            });
                     });
                 });
             });
@@ -3700,33 +3781,28 @@ void register_verification_arcs(ShellT* the_shell) {
 
         // Landau arc: ride one cyclotron period -- antipode at T/2, home at T.
         {"--selftest-landau", +[](ShellT* shell, const char* name) {
-            shell->sched().after(1000, [shell, name] {
-                selftest_scene_wait_running(shell, "landau2d", 0, [shell, name](
-                                                                      bool runs) {
-                    auto* la = require_api(shell, name, shell->la(), runs);
-                    if (la == nullptr) {
-                        return;
-                    }
-                    const double pi = std::numbers::pi;
-                    const double r = la->radius_pred();
-                    const double period = 2.0 * pi / la->omega_c();
-                    shell->set_time_scale(kTimeScaleMax);
-                    // The director records antipode/closure distances at the
-                    // actual crossings; sim-time polls are far too coarse for
-                    // orbital phase.
-                    selftest_wait_sim_time(shell, 1.1 * period, 0,
-                                           [shell, name, r](bool ok1) {
-                        const double anti = shell->la()->antipode_dist();
-                        const double home = shell->la()->closure_dist();
-                        const bool pass = ok1 && anti >= 0.0 && home >= 0.0 &&
-                                          anti < 0.25 * r && home < 0.25 * r;
-                        std::fprintf(stderr,
-                                     "%s: r = %.2f, antipode "
-                                     "miss %.2f, closure miss %.2f  [%s]\n",
-                                     name, r, anti, home,
-                                     pass ? "PASS" : "FAIL");
-                        shell->request_exit(pass ? 0 : 1);
-                    });
+            with_scene_api(shell, name, &ShellT::la,
+                           [shell, name](LandauApi* la) {
+                const double pi = std::numbers::pi;
+                const double r = la->radius_pred();
+                const double period = 2.0 * pi / la->omega_c();
+                shell->set_time_scale(kTimeScaleMax);
+                // The director records antipode/closure distances at the
+                // actual crossings; sim-time polls are far too coarse for
+                // orbital phase.
+                selftest_wait_sim_time(shell, 1.1 * period, 0,
+                                       [shell, name, r](bool ok1) {
+                    const double anti = shell->la()->antipode_dist();
+                    const double home = shell->la()->closure_dist();
+                    const bool pass = stepped_on_gpu(shell, name) && ok1 &&
+                                      anti >= 0.0 && home >= 0.0 &&
+                                      anti < 0.25 * r && home < 0.25 * r;
+                    std::fprintf(stderr,
+                                 "%s: r = %.2f, antipode "
+                                 "miss %.2f, closure miss %.2f  [%s]\n",
+                                 name, r, anti, home,
+                                 pass ? "PASS" : "FAIL");
+                    shell->request_exit(pass ? 0 : 1);
                 });
             });
         }},
@@ -3735,36 +3811,30 @@ void register_verification_arcs(ShellT* the_shell) {
         // BOUNDED and comes home, while a free particle would fall
         // F T_B^2 / 2 away.
         {"--selftest-bloch", +[](ShellT* shell, const char* name) {
-            shell->sched().after(1000, [shell, name] {
-                selftest_scene_wait_running(shell, "bloch1d", 0, [shell, name](
-                                                                     bool runs) {
-                    auto* bl = require_api(shell, name, shell->bl(), runs);
-                    if (bl == nullptr) {
-                        return;
-                    }
-                    const double x0 = bl->mean_x();
-                    const double t_b = bl->bloch_period();
-                    const double free_fall = 0.5 * bl->force() * t_b * t_b;
-                    shell->set_time_scale(kTimeScaleMax);
-                    selftest_wait_sim_time(shell, t_b, 0,
-                                           [shell, name, x0, t_b,
-                                            free_fall](bool ok1) {
-                        const double dx =
-                            std::abs(shell->bl()->mean_x() - x0);
-                        const double exc = shell->bl()->excursion();
-                        const bool moved_ok = exc > 0.3;
-                        const bool bound_ok = exc < 0.15 * free_fall;
-                        const bool home_ok = dx < 2.0;
-                        const bool pass =
-                            ok1 && moved_ok && bound_ok && home_ok;
-                        std::fprintf(stderr,
-                                     "%s: T_B = %.0f, excursion "
-                                     "%.2f (free fall %.0f), |dx(T_B)| = %.2f  "
-                                     "[%s]\n",
-                                     name, t_b, exc, free_fall, dx,
-                                     pass ? "PASS" : "FAIL");
-                        shell->request_exit(pass ? 0 : 1);
-                    });
+            with_scene_api(shell, name, &ShellT::bl,
+                           [shell, name](BlochApi* bl) {
+                const double x0 = bl->mean_x();
+                const double t_b = bl->bloch_period();
+                const double free_fall = 0.5 * bl->force() * t_b * t_b;
+                shell->set_time_scale(kTimeScaleMax);
+                selftest_wait_sim_time(shell, t_b, 0,
+                                       [shell, name, x0, t_b,
+                                        free_fall](bool ok1) {
+                    const double dx =
+                        std::abs(shell->bl()->mean_x() - x0);
+                    const double exc = shell->bl()->excursion();
+                    const bool moved_ok = exc > 0.3;
+                    const bool bound_ok = exc < 0.15 * free_fall;
+                    const bool home_ok = dx < 2.0;
+                    const bool pass =
+                        ok1 && moved_ok && bound_ok && home_ok;
+                    std::fprintf(stderr,
+                                 "%s: T_B = %.0f, excursion "
+                                 "%.2f (free fall %.0f), |dx(T_B)| = %.2f  "
+                                 "[%s]\n",
+                                 name, t_b, exc, free_fall, dx,
+                                 pass ? "PASS" : "FAIL");
+                    shell->request_exit(pass ? 0 : 1);
                 });
             });
         }},
@@ -3772,36 +3842,30 @@ void register_verification_arcs(ShellT* the_shell) {
         // Anderson arc: the disordered wire insulates, the clean wire
         // conducts. Mirrors anderson1d_test.
         {"--selftest-anderson", +[](ShellT* shell, const char* name) {
-            shell->sched().after(1000, [shell, name] {
-                selftest_scene_wait_running(shell, "anderson1d", 0,
-                                            [shell, name](bool runs) {
-                    auto* an = require_api(shell, name, shell->an(), runs);
-                    if (an == nullptr) {
-                        return;
-                    }
-                    const double t_run = 110.0;
-                    shell->set_time_scale(kTimeScaleMax);
-                    selftest_wait_sim_time(shell, t_run, 0, [shell, name,
-                                                             t_run](bool ok1) {
-                        const double t_dis = shell->an()->transmitted();
-                        shell->an()->set_disorder(0.0);  // clean wire, refires
-                        selftest_wait_sim_time(
-                            shell, t_run, 0, [shell, name, ok1,
-                                              t_dis](bool ok2) {
-                                const double t_clean =
-                                    shell->an()->transmitted();
-                                const bool pass = ok1 && ok2 &&
-                                                  t_clean > 0.7 &&
-                                                  t_dis < 0.3 * t_clean;
-                                std::fprintf(
-                                    stderr,
-                                    "%s: transmitted disordered "
-                                    "%.3f, clean %.3f  [%s]\n",
-                                    name, t_dis, t_clean,
-                                    pass ? "PASS" : "FAIL");
-                                shell->request_exit(pass ? 0 : 1);
-                            });
-                    });
+            with_scene_api(shell, name, &ShellT::an,
+                           [shell, name](AndersonApi*) {
+                const double t_run = 110.0;
+                shell->set_time_scale(kTimeScaleMax);
+                selftest_wait_sim_time(shell, t_run, 0, [shell, name,
+                                                         t_run](bool ok1) {
+                    const double t_dis = shell->an()->transmitted();
+                    shell->an()->set_disorder(0.0);  // clean wire, refires
+                    selftest_wait_sim_time(
+                        shell, t_run, 0, [shell, name, ok1,
+                                          t_dis](bool ok2) {
+                            const double t_clean =
+                                shell->an()->transmitted();
+                            const bool pass = ok1 && ok2 &&
+                                              t_clean > 0.7 &&
+                                              t_dis < 0.3 * t_clean;
+                            std::fprintf(
+                                stderr,
+                                "%s: transmitted disordered "
+                                "%.3f, clean %.3f  [%s]\n",
+                                name, t_dis, t_clean,
+                                pass ? "PASS" : "FAIL");
+                            shell->request_exit(pass ? 0 : 1);
+                        });
                 });
             });
         }},
@@ -3809,38 +3873,32 @@ void register_verification_arcs(ShellT* the_shell) {
         // Billiard arc: circle keeps the center dark (|L| conserved), the
         // stadium fills it (chaos). Mirrors billiard2d_test.
         {"--selftest-billiard", +[](ShellT* shell, const char* name) {
-            shell->sched().after(1000, [shell, name] {
-                selftest_scene_wait_running(shell, "billiard2d", 0,
-                                            [shell, name](bool runs) {
-                    auto* bd = require_api(shell, name, shell->bd(), runs);
-                    if (bd == nullptr) {
-                        return;
-                    }
-                    const double t_run = 90.0;
-                    shell->set_time_scale(kTimeScaleMax);
-                    selftest_wait_sim_time(shell, t_run, 0, [shell, name,
-                                                             t_run](bool ok1) {
-                        const double f_circle =
-                            shell->bd()->avg_center_fraction();
-                        shell->bd()->toggle_shape();  // stadium, avg + clock reset
-                        selftest_wait_sim_time(
-                            shell, t_run, 0, [shell, name, ok1,
-                                              f_circle](bool ok2) {
-                                const double f_stad =
-                                    shell->bd()->avg_center_fraction();
-                                const bool pass = ok1 && ok2 &&
-                                                  f_circle >= 0.0 &&
-                                                  f_circle < 0.30 &&
-                                                  f_stad > 2.0 * f_circle;
-                                std::fprintf(
-                                    stderr,
-                                    "%s: center/interior circle "
-                                    "%.3f, stadium %.3f  [%s]\n",
-                                    name, f_circle, f_stad,
-                                    pass ? "PASS" : "FAIL");
-                                shell->request_exit(pass ? 0 : 1);
-                            });
-                    });
+            with_scene_api(shell, name, &ShellT::bd,
+                           [shell, name](BilliardApi*) {
+                const double t_run = 90.0;
+                shell->set_time_scale(kTimeScaleMax);
+                selftest_wait_sim_time(shell, t_run, 0, [shell, name,
+                                                         t_run](bool ok1) {
+                    const double f_circle =
+                        shell->bd()->avg_center_fraction();
+                    shell->bd()->toggle_shape();  // stadium, avg + clock reset
+                    selftest_wait_sim_time(
+                        shell, t_run, 0, [shell, name, ok1,
+                                          f_circle](bool ok2) {
+                            const double f_stad =
+                                shell->bd()->avg_center_fraction();
+                            const bool pass = stepped_on_gpu(shell, name) &&
+                                              ok1 && ok2 && f_circle >= 0.0 &&
+                                              f_circle < 0.30 &&
+                                              f_stad > 2.0 * f_circle;
+                            std::fprintf(
+                                stderr,
+                                "%s: center/interior circle "
+                                "%.3f, stadium %.3f  [%s]\n",
+                                name, f_circle, f_stad,
+                                pass ? "PASS" : "FAIL");
+                            shell->request_exit(pass ? 0 : 1);
+                        });
                 });
             });
         }},
@@ -3853,9 +3911,8 @@ void register_verification_arcs(ShellT* the_shell) {
                 if (cr == nullptr) {
                     return;
                 }
-                // The corral BOOTS inside its relax (sim time frozen), so the
-                // generic sim-time gate cannot apply: poll the capture
-                // directly (bounded: 240 x 1 s).
+                // Boots inside its relax (sim time frozen): poll the
+                // capture, not the sim time.
                 shell->set_time_scale(kTimeScaleMax);
                 poll_until(
                     shell, 160, 240000,
@@ -3870,7 +3927,8 @@ void register_verification_arcs(ShellT* the_shell) {
                         const double r = c->radius();
                         const double e_hard =
                             2.405 * 2.405 / (2.0 * c->mass() * r * r);
-                        const bool pass = conf > 0.85 && e > 0.9 * e_hard &&
+                        const bool pass = stepped_on_gpu(shell, name) &&
+                                          conf > 0.85 && e > 0.9 * e_hard &&
                                           e < 1.15 * e_hard;
                         std::fprintf(stderr,
                                      "%s: E0 = %.4f (J0 scale "
@@ -3891,147 +3949,129 @@ void register_verification_arcs(ShellT* the_shell) {
         // Quantum-dot arc: the relaxed ground (w0, B) must land on the
         // Fock-Darwin Omega; then B=0 must land on w0.
         {"--selftest-qdot", +[](ShellT* shell, const char* name) {
-            shell->sched().after(1000, [shell, name] {
-                selftest_scene_wait_running(shell, "qdot2d", 0, [shell, name](
-                                                                    bool runs) {
-                    auto* qd = require_api(shell, name, shell->qd(), runs);
-                    if (qd == nullptr) {
-                        return;
-                    }
-                    shell->set_time_scale(kTimeScaleMax);
-                    poll_until(
-                        shell, 160, 60000,
-                        [shell] { return !shell->qd()->relaxing(); },
-                        [shell, name] {
-                            auto* q = shell->qd();
-                            const double e1 = q->energy_meas();
-                            const double o1 = q->energy_pred();
-                            q->set_field(0.0);  // re-relax at B = 0
-                            poll_until(
-                                shell, 160, 60000,
-                                [shell] { return !shell->qd()->relaxing(); },
-                                [shell, name, e1, o1] {
-                                    auto* q2 = shell->qd();
-                                    const double e2 = q2->energy_meas();
-                                    const double o2 = q2->energy_pred();
-                                    const bool pass =
-                                        std::abs(e1 - o1) < 0.03 * o1 &&
-                                        std::abs(e2 - o2) < 0.03 * o2 &&
-                                        o1 > o2;
-                                    std::fprintf(
-                                        stderr,
-                                        "%s: E(B) = %.4f vs Omega %.4f, "
-                                        "E(0) = %.4f vs w0 %.4f  [%s]\n",
-                                        name, e1, o1, e2, o2,
-                                        pass ? "PASS" : "FAIL");
-                                    shell->request_exit(pass ? 0 : 1);
-                                },
-                                [shell, name] {
-                                    std::fprintf(
-                                        stderr,
-                                        "%s: B=0 relax TIMEOUT  [FAIL]\n",
-                                        name);
-                                    shell->request_exit(1);
-                                });
-                        },
-                        [shell, name] {
-                            std::fprintf(stderr,
-                                         "%s: boot relax TIMEOUT  [FAIL]\n",
-                                         name);
-                            shell->request_exit(1);
-                        });
-                });
+            with_scene_api(shell, name, &ShellT::qd, [shell, name](QdotApi*) {
+                shell->set_time_scale(kTimeScaleMax);
+                poll_until(
+                    shell, 160, 60000,
+                    [shell] { return !shell->qd()->relaxing(); },
+                    [shell, name] {
+                        auto* q = shell->qd();
+                        const double e1 = q->energy_meas();
+                        const double o1 = q->energy_pred();
+                        q->set_field(0.0);  // re-relax at B = 0
+                        poll_until(
+                            shell, 160, 60000,
+                            [shell] { return !shell->qd()->relaxing(); },
+                            [shell, name, e1, o1] {
+                                auto* q2 = shell->qd();
+                                const double e2 = q2->energy_meas();
+                                const double o2 = q2->energy_pred();
+                                const bool pass =
+                                    stepped_on_gpu(shell, name) &&
+                                    std::abs(e1 - o1) < 0.03 * o1 &&
+                                    std::abs(e2 - o2) < 0.03 * o2 &&
+                                    o1 > o2;
+                                std::fprintf(
+                                    stderr,
+                                    "%s: E(B) = %.4f vs Omega %.4f, "
+                                    "E(0) = %.4f vs w0 %.4f  [%s]\n",
+                                    name, e1, o1, e2, o2,
+                                    pass ? "PASS" : "FAIL");
+                                shell->request_exit(pass ? 0 : 1);
+                            },
+                            [shell, name] {
+                                std::fprintf(
+                                    stderr,
+                                    "%s: B=0 relax TIMEOUT  [FAIL]\n",
+                                    name);
+                                shell->request_exit(1);
+                            });
+                    },
+                    [shell, name] {
+                        std::fprintf(stderr,
+                                     "%s: boot relax TIMEOUT  [FAIL]\n",
+                                     name);
+                        shell->request_exit(1);
+                    });
             });
         }},
 
-        // H2+ arc: 1sigma_g then 1sigma_u* at fixed equilibrium R -- assert
+        // H2+ arc: 1sigma_g then 1sigma_u* at the fixed atlas R = 1.875 -- assert
         // 1sigma_u* above 1sigma_g and E_total binds vs the H(1s)+p limit.
         // State prep is ITP over frames: poll prepared(k), never wall-clock.
         {"--selftest-h2p", +[](ShellT* shell, const char* name) {
-            shell->sched().after(1000, [shell, name] {
-                selftest_scene_wait_running(shell, "h2plus", 0, [shell, name](
-                                                                    bool runs) {
-                    auto* ml = require_api(shell, name, shell->ml(), runs);
-                    if (ml == nullptr) {
-                        return;
-                    }
-                    shell->set_time_scale(kTimeScaleMax);
-                    ml->prepare(1);  // atlas: 1sigma_g, then 1sigma_u*
-                    poll_until(
-                        shell, 160, 60000,
-                        [shell] { return shell->ml()->prepared(1); },
-                        [shell, name] {
-                            auto* m = shell->ml();
-                            // -0.5 Ha = the H(1s)+p dissociation limit.
-                            const double e_g = m->energy(0);
-                            const double e_u = m->energy(1);
-                            const double et = e_g + m->nuclear_repulsion();
-                            // The SHOWN state (1sigma_u*) must be the grid's
-                            // own: its <H_el> within 5 mHa of the atlas
-                            // energy (raw sampling sits 30 mHa above; 145 for
-                            // sigma_g).
-                            const double e_grid = shell->ro()->electronic_energy();
-                            const bool order_ok = e_u > e_g;
-                            const bool bond_ok = et < -0.5;
-                            const bool flushed = std::abs(e_grid - e_u) < 5e-3;
-                            const bool pass = order_ok && bond_ok && flushed;
-                            std::fprintf(stderr,
-                                         "%s: E_g = %.4f, E_u = %.4f, "
-                                         "E_tot = %.4f < -0.5 (bound)?  "
-                                         "grid <H_el>(1su*) = %.4f  [%s]\n",
-                                         name, e_g, e_u, et, e_grid,
-                                         pass ? "PASS" : "FAIL");
-                            shell->request_exit(pass ? 0 : 1);
-                        },
-                        [shell, name] {
-                            if (!shell->ml()->prepared(1)) {
-                                std::fprintf(stderr,
-                                             "%s: chain TIMEOUT  [FAIL]\n",
-                                             name);
-                                shell->request_exit(1);
-                            }
-                        });
-                });
+            with_scene_api(shell, name, &ShellT::ml,
+                           [shell, name](MoleculeApi* ml) {
+                shell->set_time_scale(kTimeScaleMax);
+                ml->prepare(1);  // atlas: 1sigma_g, then 1sigma_u*
+                poll_until(
+                    shell, 160, 60000,
+                    [shell] { return shell->ml()->prepared(1); },
+                    [shell, name] {
+                        auto* m = shell->ml();
+                        // -0.5 Ha = the H(1s)+p dissociation limit.
+                        const double e_g = m->energy(0);
+                        const double e_u = m->energy(1);
+                        const double et = e_g + m->nuclear_repulsion();
+                        // The SHOWN state (1sigma_u*) must be the grid's
+                        // own: its <H_el> within 5 mHa of the atlas
+                        // energy (raw sampling sits 30 mHa above; 145 for
+                        // sigma_g).
+                        const double e_grid = shell->ro()->electronic_energy();
+                        const bool order_ok = e_u > e_g;
+                        const bool bond_ok = et < -0.5;
+                        const bool flushed = std::abs(e_grid - e_u) < 5e-3;
+                        const bool pass = order_ok && bond_ok && flushed;
+                        std::fprintf(stderr,
+                                     "%s: E_g = %.4f, E_u = %.4f, "
+                                     "E_tot = %.4f < -0.5 (bound)?  "
+                                     "grid <H_el>(1su*) = %.4f  [%s]\n",
+                                     name, e_g, e_u, et, e_grid,
+                                     pass ? "PASS" : "FAIL");
+                        shell->request_exit(pass ? 0 : 1);
+                    },
+                    [shell, name] {
+                        std::fprintf(stderr,
+                                     "%s: chain TIMEOUT  [FAIL]\n", name);
+                        shell->request_exit(1);
+                    });
             });
         }},
 
         // H2+ orbitals arc: the deflated chain climbs to 1pi_u (state 2); the
         // MO energies must order 1sigma_g < 1sigma_u* < 1pi_u.
         {"--selftest-h2p-orbitals", +[](ShellT* shell, const char* name) {
-            shell->sched().after(1000, [shell, name] {
-                selftest_scene_wait_running(shell, "h2plus", 0, [shell, name](
-                                                                    bool runs) {
-                    auto* ml = require_api(shell, name, shell->ml(), runs);
-                    if (ml == nullptr) {
-                        return;
-                    }
-                    shell->set_time_scale(kTimeScaleMax);
-                    ml->prepare(2);  // chain: sigma_g, sigma_u*, pi_u
-                    poll_until(
-                        shell, 160, 300000,
-                        [shell] { return shell->ml()->prepared(2); },
-                        [shell, name] {
-                            auto* m = shell->ml();
-                            const double e0 = m->energy(0);
-                            const double e1 = m->energy(1);
-                            const double e2 = m->energy(2);
-                            const bool order_ok = e0 < e1 && e1 < e2;
-                            std::fprintf(stderr,
-                                         "%s: E(1sg) = %.4f < "
-                                         "E(1su*) = %.4f < E(1pu) = %.4f?  [%s]\n",
-                                         name, e0, e1, e2,
-                                         order_ok ? "PASS" : "FAIL");
-                            shell->request_exit(order_ok ? 0 : 1);
-                        },
-                        [shell, name] {
-                            if (!shell->ml()->prepared(2)) {
-                                std::fprintf(stderr,
-                                             "%s: chain TIMEOUT  [FAIL]\n",
-                                             name);
-                                shell->request_exit(1);
-                            }
-                        });
-                });
+            with_scene_api(shell, name, &ShellT::ml,
+                           [shell, name](MoleculeApi* ml) {
+                shell->set_time_scale(kTimeScaleMax);
+                ml->prepare(2);  // chain: sigma_g, sigma_u*, pi_u
+                poll_until(
+                    shell, 160, 300000,
+                    [shell] { return shell->ml()->prepared(2); },
+                    [shell, name] {
+                        auto* m = shell->ml();
+                        const double e0 = m->energy(0);
+                        const double e1 = m->energy(1);
+                        const double e2 = m->energy(2);
+                        // psi is that state, not just the label.
+                        const double e_grid = shell->ro()->electronic_energy();
+                        const bool pass = e0 < e1 && e1 < e2 &&
+                                          m->shown() == 2 &&
+                                          std::abs(e_grid - e2) < 5e-3;
+                        std::fprintf(stderr,
+                                     "%s: E(1sg) = %.4f < "
+                                     "E(1su*) = %.4f < E(1pu) = %.4f?  grid "
+                                     "<H_el> = %.4f, state on screen %d  "
+                                     "[%s]\n",
+                                     name, e0, e1, e2, e_grid,
+                                     m->shown() + 1, pass ? "PASS" : "FAIL");
+                        shell->request_exit(pass ? 0 : 1);
+                    },
+                    [shell, name] {
+                        std::fprintf(stderr,
+                                     "%s: chain TIMEOUT  [FAIL]\n", name);
+                        shell->request_exit(1);
+                    });
             });
         }},
 
@@ -4040,129 +4080,115 @@ void register_verification_arcs(ShellT* the_shell) {
         // without climbing states 1 and 2; preparing 1 and 2 as well confirms
         // the deep quasi-degenerate carbon-core band and real-time containment.
         {"--selftest-benzene", +[](ShellT* shell, const char* name) {
-            shell->sched().after(1000, [shell, name] {
-                selftest_scene_wait_running(shell, "benzene", 0, [shell, name](
-                                                                     bool runs) {
-                    auto* ml = require_api(shell, name, shell->ml(), runs);
-                    if (ml == nullptr) {
+            with_scene_api(shell, name, &ShellT::ml,
+                           [shell, name](MoleculeApi* ml) {
+                shell->set_time_scale(kTimeScaleMax);
+                ml->prepare(2);
+                benzene_wait_state(shell, name, 2, 300000, [shell, name] {
+                    auto* m = shell->ml();
+                    if (m->prepared(0) || m->prepared(1)) {
+                        std::fprintf(stderr,
+                                     "%s: direct prepare(3) climbed lower "
+                                     "sectors (%d, %d)  [FAIL]\n",
+                                     name, m->prepared(0) ? 1 : 0,
+                                     m->prepared(1) ? 1 : 0);
+                        shell->request_exit(1);
                         return;
                     }
-                    shell->set_time_scale(kTimeScaleMax);
-                    ml->prepare(2);
-                    benzene_wait_state(shell, name, 2, 300000, [shell, name] {
-                        auto* m = shell->ml();
-                        if (m->prepared(0) || m->prepared(1)) {
-                            std::fprintf(stderr,
-                                         "%s: direct prepare(3) climbed lower "
-                                         "sectors (%d, %d)  [FAIL]\n",
-                                         name, m->prepared(0) ? 1 : 0,
-                                         m->prepared(1) ? 1 : 0);
-                            shell->request_exit(1);
-                            return;
-                        }
-                        m->prepare(0);
-                        benzene_wait_state(
-                            shell, name, 0, 300000, [shell, name] {
-                                shell->ml()->prepare(1);
-                                benzene_wait_state(
-                                    shell, name, 1, 300000, [shell, name] {
-                                        auto* m1 = shell->ml();
-                                        m1->prepare(2);  // cached: show at once
-                                        const double e0 = m1->energy(0);
-                                        const double e1 = m1->energy(1);
-                                        const double e2 = m1->energy(2);
-                                        const double lo =
-                                            std::min(e0, std::min(e1, e2));
-                                        const double hi =
-                                            std::max(e0, std::max(e1, e2));
-                                        const bool band_ok =
-                                            hi < -8.0 && (hi - lo) < 1.0;
-                                        std::fprintf(
-                                            stderr,
-                                            "%s: core band [%.3f, %.3f] "
-                                            "Ha (width %.3f)  [%s]\n",
-                                            name, lo, hi, hi - lo,
-                                            band_ok ? "PASS" : "FAIL");
-                                        if (!band_ok) {
-                                            shell->request_exit(1);
-                                            return;
-                                        }
-                                        shell->set_real_time();
-                                        shell->set_time_scale(kTimeScaleMax);
-                                        const double t0 =
-                                            shell->director().sim_time();
-                                        selftest_wait_sim_time(
-                                            shell, t0 + 5.0, 0,
-                                            [shell, name](bool ok_t) {
-                                                auto* m2 = shell->ml();
-                                                const double c =
-                                                    m2->containment(6.0);
-                                                const bool held =
-                                                    m2->shown() == 2;
-                                                const bool pass =
-                                                    ok_t && held && c > 0.9;
-                                                std::fprintf(
-                                                    stderr,
-                                                    "%s: P(r<6) = %.3f after "
-                                                    "5 au real time, state on "
-                                                    "screen %d  [%s]\n",
-                                                    name, c, m2->shown() + 1,
-                                                    pass ? "PASS" : "FAIL");
-                                                shell->request_exit(pass ? 0
-                                                                         : 1);
-                                            });
-                                    });
-                            });
-                    });
+                    m->prepare(0);
+                    benzene_wait_state(
+                        shell, name, 0, 300000, [shell, name] {
+                            shell->ml()->prepare(1);
+                            benzene_wait_state(
+                                shell, name, 1, 300000, [shell, name] {
+                                    auto* m1 = shell->ml();
+                                    m1->prepare(2);  // cached: show at once
+                                    const double e0 = m1->energy(0);
+                                    const double e1 = m1->energy(1);
+                                    const double e2 = m1->energy(2);
+                                    const double lo =
+                                        std::min(e0, std::min(e1, e2));
+                                    const double hi =
+                                        std::max(e0, std::max(e1, e2));
+                                    const bool conv = m1->converged(0) &&
+                                                      m1->converged(1) &&
+                                                      m1->converged(2);
+                                    const double near =
+                                        m1->core_proximity(0.55);
+                                    // [-27.440, -27.424] on this grid.
+                                    const bool band_ok =
+                                        lo > -28.0 && hi < -27.0 &&
+                                        (hi - lo) < 0.03 && conv &&
+                                        near > 0.9;
+                                    std::fprintf(
+                                        stderr,
+                                        "%s: core band [%.3f, %.3f] "
+                                        "Ha (width %.3f), converged %d, "
+                                        "P(d_C < 0.55) = %.3f  [%s]\n",
+                                        name, lo, hi, hi - lo, conv ? 1 : 0,
+                                        near, band_ok ? "PASS" : "FAIL");
+                                    if (!band_ok) {
+                                        shell->request_exit(1);
+                                        return;
+                                    }
+                                    shell->set_real_time();
+                                    shell->set_time_scale(kTimeScaleMax);
+                                    const double t0 =
+                                        shell->director().sim_time();
+                                    selftest_wait_sim_time(
+                                        shell, t0 + 5.0, 0,
+                                        [shell, name](bool ok_t) {
+                                            auto* m2 = shell->ml();
+                                            const double c =
+                                                m2->containment(6.0);
+                                            const bool held =
+                                                m2->shown() == 2;
+                                            const bool pass =
+                                                ok_t && held && c > 0.9;
+                                            std::fprintf(
+                                                stderr,
+                                                "%s: P(r<6) = %.3f after "
+                                                "5 au real time, state on "
+                                                "screen %d  [%s]\n",
+                                                name, c, m2->shown() + 1,
+                                                pass ? "PASS" : "FAIL");
+                                            shell->request_exit(pass ? 0
+                                                                     : 1);
+                                        });
+                                });
+                        });
                 });
             });
         }},
 
-        // Ladder contract. Seven Excite steps from boot land on the first
-        // state above the six carbon cores, every rung at its tolerance: a
-        // valence orbital spread off the nuclei (the ring). One more lands on
-        // the state above it: converged and in ONE mirror sector. A
-        // landed state only turns its phase in real time, before and
-        // after key 1, and takes Tab. A relax in flight keeps the Cloud
-        // view: Tab is refused, one started from Surface takes the view back.
-        // De-excite onto a cached state drops a relax in flight and puts that
-        // state back in psi; M and key 1 drop one that has just started, with
-        // no state left on screen. A cached state put back after that is what
-        // psi still holds frames later. De-excite then walks back over the
-        // cached states at once, and a position measurement leaves no state
-        // of the ladder on screen.
+        // Ladder contract: Excite climbs the six cores and two ring states; Tab is
+        // refused while a relax is in flight. Then the ring legs.
         {"--selftest-benzene-ring", +[](ShellT* shell, const char* name) {
-            shell->sched().after(1000, [shell, name] {
-                selftest_scene_wait_running(shell, "benzene", 0, [shell, name](
-                                                                     bool runs) {
-                    auto* ml = require_api(shell, name, shell->ml(), runs);
-                    if (ml == nullptr) {
-                        return;
-                    }
-                    shell->set_time_scale(kTimeScaleMax);
-                    for (int i = 0; i <= kBenzeneRing; ++i) {
-                        if (!ml->excite(Rung::Up)) {
-                            std::fprintf(stderr,
-                                         "%s: Excite refused at step %d  "
-                                         "[FAIL]\n",
-                                         name, i + 1);
-                            shell->request_exit(1);
-                            return;
-                        }
-                    }
-                    shell->toggle_view_mode();  // Tab during the relax
-                    if (!shell->cloud_view()) {
+            with_scene_api(shell, name, &ShellT::ml,
+                           [shell, name](MoleculeApi* ml) {
+                shell->set_time_scale(kTimeScaleMax);
+                for (int i = 0; i <= kBenzeneRing; ++i) {
+                    if (!ml->excite(Rung::Up)) {
                         std::fprintf(stderr,
-                                     "%s: the view left Cloud during a relax  "
+                                     "%s: Excite refused at step %d  "
                                      "[FAIL]\n",
-                                     name);
+                                     name, i + 1);
                         shell->request_exit(1);
                         return;
                     }
-                    benzene_wait_state(shell, name, kBenzeneRing, 520000,
-                                       [shell, name] {
-                        benzene_ring_leg(shell, name);
-                    });
+                }
+                shell->toggle_view_mode();  // Tab during the relax
+                if (!shell->cloud_view()) {
+                    std::fprintf(stderr,
+                                 "%s: the view left Cloud during a relax  "
+                                 "[FAIL]\n",
+                                 name);
+                    shell->request_exit(1);
+                    return;
+                }
+                benzene_wait_state(shell, name, kBenzeneRing, 520000,
+                                   [shell, name] {
+                    benzene_ring_leg(shell, name);
                 });
             });
         }},
@@ -4170,23 +4196,18 @@ void register_verification_arcs(ShellT* the_shell) {
         // Glass shell of the nucleus balls follows the opacity dial down to
         // nothing (render arc; CONTRACT for marker.frag + the shell stream).
         {"--selftest-benzene-shell", +[](ShellT* shell, const char* name) {
-            shell->sched().after(1000, [shell, name] {
-                selftest_scene_wait_running(shell, "benzene", 0, [shell, name](
-                                                                     bool runs) {
-                    if (require_api(shell, name, shell->ml(), runs) == nullptr) {
-                        return;
-                    }
-                    shell->toggle_pause();
-                    shell->toggle_view_mode();
-                    if (shell->cloud_view()) {
-                        std::fprintf(stderr, "%s: no Surface view  [FAIL]\n",
-                                     name);
-                        shell->request_exit(1);
-                        return;
-                    }
-                    benzene_shell_step(shell, name, 0,
-                                       std::make_shared<ShellFrames>());
-                });
+            with_scene_api(shell, name, &ShellT::ml,
+                           [shell, name](MoleculeApi*) {
+                shell->toggle_pause();
+                shell->toggle_view_mode();
+                if (shell->cloud_view()) {
+                    std::fprintf(stderr, "%s: no Surface view  [FAIL]\n",
+                                 name);
+                    shell->request_exit(1);
+                    return;
+                }
+                benzene_shell_step(shell, name, 0,
+                                   std::make_shared<ShellFrames>());
             });
         }},
 
@@ -4194,49 +4215,43 @@ void register_verification_arcs(ShellT* the_shell) {
         // its LCAO seed without touching pi 1 or pi 2; pi 1 and pi 2 then relax
         // directly in their own mirror sectors, and pi 1 holds under real time.
         {"--selftest-benzene-pi", +[](ShellT* shell, const char* name) {
-            shell->sched().after(1000, [shell, name] {
-                selftest_scene_wait_running(shell, "benzene", 0, [shell, name](
-                                                                     bool runs) {
-                    auto* ml = require_api(shell, name, shell->ml(), runs);
-                    if (ml == nullptr) {
-                        return;
-                    }
-                    const int top = kBenzenePi + kBenzenePiRungs - 1;
-                    shell->set_time_scale(kTimeScaleMax);
-                    ml->prepare(top);
-                    if (ml->pi_count() != 6 || ml->pending() != top) {
-                        std::fprintf(stderr,
-                                     "%s: pi chain of %d rungs, pending %d "
-                                     "(want 6, %d)  [FAIL]\n",
-                                     name, ml->pi_count(), ml->pending() + 1,
-                                     top + 1);
+            with_scene_api(shell, name, &ShellT::ml,
+                           [shell, name](MoleculeApi* ml) {
+                const int top = kBenzenePi + kBenzenePiRungs - 1;
+                shell->set_time_scale(kTimeScaleMax);
+                ml->prepare(top);
+                if (ml->pi_count() != 6 || ml->pending() != top) {
+                    std::fprintf(stderr,
+                                 "%s: pi chain of %d rungs, pending %d "
+                                 "(want 6, %d)  [FAIL]\n",
+                                 name, ml->pi_count(), ml->pending() + 1,
+                                 top + 1);
+                    shell->request_exit(1);
+                    return;
+                }
+                benzene_wait_state(shell, name, top, 900000, [shell, name] {
+                    auto* m = shell->ml();
+                    if (m->prepared(kBenzenePi) ||
+                        m->prepared(kBenzenePi + 1)) {
+                        std::fprintf(
+                            stderr,
+                            "%s: direct pi 3 climbed pi 1/2 (%d, %d)  "
+                            "[FAIL]\n",
+                            name, m->prepared(kBenzenePi) ? 1 : 0,
+                            m->prepared(kBenzenePi + 1) ? 1 : 0);
                         shell->request_exit(1);
                         return;
                     }
-                    benzene_wait_state(shell, name, top, 900000, [shell, name] {
-                        auto* m = shell->ml();
-                        if (m->prepared(kBenzenePi) ||
-                            m->prepared(kBenzenePi + 1)) {
-                            std::fprintf(
-                                stderr,
-                                "%s: direct pi 3 climbed pi 1/2 (%d, %d)  "
-                                "[FAIL]\n",
-                                name, m->prepared(kBenzenePi) ? 1 : 0,
-                                m->prepared(kBenzenePi + 1) ? 1 : 0);
-                            shell->request_exit(1);
-                            return;
-                        }
-                        m->prepare(kBenzenePi);
-                        benzene_wait_state(
-                            shell, name, kBenzenePi, 900000, [shell, name] {
-                                shell->ml()->prepare(kBenzenePi + 1);
-                                benzene_wait_state(
-                                    shell, name, kBenzenePi + 1, 900000,
-                                    [shell, name] {
-                                        benzene_pi_leg(shell, name);
-                                    });
-                            });
-                    });
+                    m->prepare(kBenzenePi);
+                    benzene_wait_state(
+                        shell, name, kBenzenePi, 900000, [shell, name] {
+                            shell->ml()->prepare(kBenzenePi + 1);
+                            benzene_wait_state(
+                                shell, name, kBenzenePi + 1, 900000,
+                                [shell, name] {
+                                    benzene_pi_leg(shell, name);
+                                });
+                        });
                 });
             });
         }},
@@ -4260,18 +4275,8 @@ void register_verification_arcs(ShellT* the_shell) {
         }},
 
         // A failed state projection (project seam) feeds no stale deposit to
-        // physics: hydrogen probe_population gives NaN; key E and an n-shell
-        // measurement are cancelled (psi, the laser, a relax and the
-        // ionization tally untouched, nothing drawn, the title says so);
-        // made ones end the drive (key E then flushes once) and the relax
-        // (key 2; an n-shell also key 3's), a made n-shell restarts the
-        // tally, as a decay jump does; the laser readouts are NaN for that
-        // title tick; a decay trial is skipped and its interval held for the
-        // next trial (a new state drops it: prepares, made measurements,
-        // resets, relax exits; key 1, an E or a B field or the laser
-        // switched on in real time and a cancelled measurement keep it; a
-        // re-arm drops all pending); then the trap's key E, decay trial and
-        // hold. No device loss: the scene keeps the GPU path.
+        // physics: probes read NaN, measurements are cancelled, a decay trial is
+        // skipped and its interval held; no device loss. One leg per path.
         {"--selftest-project-fault", +[](ShellT* shell, const char* name) {
             run_when_manifold_ready(shell, [shell, name] {
                 auto* h = require_api(shell, name, shell->hy());
@@ -4289,7 +4294,8 @@ void register_verification_arcs(ShellT* the_shell) {
 
         // Rutherford arc: head-on packet turns around near the classical
         // closest approach r_min = 2Z/E (never reaching the core) and
-        // backscatters.
+        // backscatters. <r> of the spread packet stays above r_min: 1.36 of it
+        // at the least.
         {"--selftest-rutherford", +[](ShellT* shell, const char* name) {
             run_when_manifold_ready(shell, [shell, name] {
                 if (require_api(shell, name, shell->director().rutherford()) ==
@@ -4303,7 +4309,7 @@ void register_verification_arcs(ShellT* the_shell) {
                     const double closest = r->closest_approach();
                     const double back = r->backscattered_fraction();
                     const bool approached =
-                        closest > 0.8 * rmin && closest < 2.0 * rmin;
+                        closest > 1.2 * rmin && closest < 2.0 * rmin;
                     const bool reflected = back > 0.1;
                     const bool pass = approached && reflected;
                     std::fprintf(stderr,
@@ -4319,7 +4325,7 @@ void register_verification_arcs(ShellT* the_shell) {
                         auto* r = shell->director().rutherford();
                         const double rmin = r->turning_point();
                         const double closest = r->closest_approach();
-                        return closest > 0.8 * rmin && closest < 2.0 * rmin &&
+                        return closest > 1.2 * rmin && closest < 2.0 * rmin &&
                                r->backscattered_fraction() > 0.1;
                     },
                     finish, finish);
@@ -4337,7 +4343,9 @@ void register_verification_arcs(ShellT* the_shell) {
                 shell->set_time_scale(kTimeScaleMax);
                 const auto finish = [shell, name] {
                     const double t = shell->tn()->transmitted_max();
-                    const bool pass = t > 1e-3 && t < 0.9;
+                    // 0.045 on this grid; V0 halved: 0.42.
+                    const bool pass = shell->director().sim_time() >= 110.0 &&
+                                      t > 0.03 && t < 0.07;
                     std::fprintf(stderr, "%s: max T = %.4f  [%s]\n", name, t,
                                  pass ? "PASS" : "FAIL");
                     shell->request_exit(pass ? 0 : 1);
@@ -4345,17 +4353,14 @@ void register_verification_arcs(ShellT* the_shell) {
                 poll_until(
                     shell, 320, 180000,
                     [shell] {
-                        const double t = shell->tn()->transmitted_max();
-                        return shell->director().sim_time() >= 110.0 &&
-                               t > 1e-3 && t < 0.9;
+                        return shell->director().sim_time() >= 110.0;
                     },
                     finish, finish);
             });
         }},
     };
     // One arc per process: the shell forces ONE arc's scene, and two arcs
-    // would race on request_exit (a hydrogen arc on another arc's forced
-    // scene dereferenced a null hy()). ctest registers one per entry.
+    // would race on request_exit. ctest registers one per entry.
     const Arc* chosen = nullptr;
     int given = 0;
     for (const Arc& a : kArcs) {

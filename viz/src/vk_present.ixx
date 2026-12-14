@@ -33,9 +33,11 @@ public:
     SwapchainPresenter& operator=(const SwapchainPresenter&) = delete;
 
     // Surface owned by the caller (SDL); everything else owned by the presenter.
-    bool init(ses_vk::DeviceContext& ctx, VkSurfaceKHR surface,
-              const unsigned char* vert_spv, std::size_t vert_size,
-              const unsigned char* frag_spv, std::size_t frag_size) {
+    [[nodiscard]] bool init(ses_vk::DeviceContext& ctx, VkSurfaceKHR surface,
+                            const unsigned char* vert_spv,
+                            std::size_t vert_size,
+                            const unsigned char* frag_spv,
+                            std::size_t frag_size) {
         ctx_ = &ctx;
         surface_ = surface;
 
@@ -155,8 +157,9 @@ public:
 
     // clear+blit scene_view + UI callback -> submit -> present. Acquires if the
     // shell did not; one frame in flight, fence-waited. False when skipped.
-    bool present(VkImageView scene_view,
-                 const std::function<void(VkCommandBuffer)>& record_ui) {
+    [[nodiscard]] bool present(
+        VkImageView scene_view,
+        const std::function<void(VkCommandBuffer)>& record_ui) {
         if (ctx_ == nullptr || stalled_) {
             return false;
         }

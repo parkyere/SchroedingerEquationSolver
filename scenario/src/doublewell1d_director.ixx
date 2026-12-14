@@ -45,6 +45,9 @@ public:
     double p_right() const override { return p_right_; }
     double barrier() const override { return vb_; }
     void set_barrier(double vb) override {
+        if (!std::isfinite(vb)) {
+            return;
+        }
         vb_ = std::clamp(vb, kDw1dBarrierMin, kDw1dBarrierMax);
         set_potential(ses::double_well_potential(grid1d_, vb_, kDw1dA));
         prepare_left();
@@ -95,7 +98,6 @@ private:
         ses::normalize(psi);
         set_state(std::move(psi));
         after_batch();
-        title_dirty_ = true;
     }
 
     double vb_ = kDw1dBarrier;

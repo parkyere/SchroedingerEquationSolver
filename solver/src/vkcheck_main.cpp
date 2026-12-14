@@ -5,7 +5,7 @@
 // path against a CPU double oracle (core/ code or an inline reference).
 //
 // SES_VK_VALIDATION=1 enables the layers (VK_ADD_LAYER_PATH / SDK registry);
-// any validation ERROR fails the run.
+// any validation ERROR fails the run, and so does a missing layer.
 //
 // Exit: 0 PASS, 1 FAIL, 77 SKIP (no Vulkan runtime; ctest maps 77 to SKIP).
 
@@ -20,16 +20,12 @@
 #include <scale_spv.h>
 #include <norm_peak_spv.h>
 #include <inner_product_spv.h>
+#include <weighted_norm_spv.h>
 #include <dipole_kick_spv.h>
 #include <mean_force_spv.h>
 #include <dipole_spv.h>
 #include <pack_half_spv.h>
 #include <unpack_half_spv.h>
-#include <fft_line8_spv.h>
-#include <fft_line64_spv.h>
-#include <fft_line128_spv.h>
-#include <fft_line256_spv.h>
-#include <fft_line512_spv.h>
 #include <spin_site_gate_spv.h>
 #include <spin_bond_gate_spv.h>
 #include <spin_fused_gate_spv.h>
@@ -38,14 +34,19 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <initializer_list>
 #include <limits>
 #include <optional>
+#include <span>
+#include <utility>
 #include <vector>
 import ses.vk.engine;
 import ses.magnetic;
@@ -75,33 +76,93 @@ import ses.vk.lattice2d_engine;
 
 namespace {
 
+// A build without VkFFT skips its checks; a failed PLAN in a build with it does
+// not excuse timestamp_profile.
+#ifdef SES_HAVE_VKFFT
+constexpr bool kBuiltWithVkFFT = true;
+#else
+constexpr bool kBuiltWithVkFFT = false;
+#endif
+
 constexpr VkDescriptorType kStorage = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 constexpr VkDescriptorType kUniform = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+constexpr VkDescriptorType kStorageImage = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+
+// Raw reduction dispatches: a lane strides kReduceGroups * 256 cells, so every
+// check below has >= 4 terms per lane (the engine's 256 groups reach that only
+// from 64^3 up).
+constexpr std::uint32_t kReduceGroups = 4;
 
 // The shared GPU-vs-oracle verdict: max |gpu - cpu| over interleaved rg32f
 // against the complex double reference, tolerance riding the reference
-// magnitude (formerly copy-pasted per check).
+// magnitude.
 struct ErrStats {
     double max_err = 0.0;
     double max_mag = 0.0;
-    // tol = abs_c + rel_c * max_mag; defaults = the engine-step envelope.
-    double tol(double abs_c = 1e-4, double rel_c = 1e-5) const {
-        return abs_c + rel_c * max_mag;
-    }
+    // fp32 envelope of the step/relax/FFT checks; measured max_err <= 1.2e-5
+    // (20..120 steps, Quadro P5000).
+    double tol() const { return 1e-4 + 1e-5 * max_mag; }
 };
+
+// Running max |err|; a NaN/inf pins it at inf (std::max would drop a NaN).
+double worst_of(double worst, double err) {
+    return std::isfinite(err) ? std::max(worst, std::abs(err))
+                              : std::numeric_limits<double>::infinity();
+}
+
+template <class A, class B>
+double max_abs_diff(const A& a, const B& b, std::size_t n) {
+    double worst = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        worst = worst_of(worst, static_cast<double>(a[i]) -
+                                    static_cast<double>(b[i]));
+    }
+    return worst;
+}
+
+// Bitwise equal (+0 != -0); a field holding a NaN is never a match.
+bool same_bits(std::span<const float> a, std::span<const float> b) {
+    return a.size() == b.size() &&
+           std::memcmp(a.data(), b.data(), a.size_bytes()) == 0 &&
+           std::none_of(a.begin(), a.end(),
+                        [](float x) { return std::isnan(x); });
+}
 
 template <class GpuVec, class CpuVec>
 ErrStats compare_interleaved(const GpuVec& gpu, const CpuVec& cpu) {
     ErrStats s;
     for (std::size_t i = 0; i < cpu.size(); ++i) {
-        s.max_err = std::max(s.max_err,
-                             std::abs(gpu[2 * i] - cpu[i].real()));
-        s.max_err = std::max(s.max_err,
-                             std::abs(gpu[2 * i + 1] - cpu[i].imag()));
+        s.max_err = worst_of(s.max_err, gpu[2 * i] - cpu[i].real());
+        s.max_err = worst_of(s.max_err, gpu[2 * i + 1] - cpu[i].imag());
         s.max_mag = std::max(s.max_mag, std::abs(cpu[i].real()));
         s.max_mag = std::max(s.max_mag, std::abs(cpu[i].imag()));
     }
     return s;
+}
+
+double rel_err(ses::Vec3d got, ses::Vec3d want) {
+    const double m = ses::length(want);
+    const double e = ses::length(got - want);
+    return m > 0.0 ? e / m : e;
+}
+
+double rel_err(const ses::DipoleMatrixElement& got,
+               const ses::DipoleMatrixElement& want) {
+    const ses::DipoleMatrixElement d{got.x - want.x, got.y - want.y,
+                                     got.z - want.z};
+    return std::sqrt(ses::dipole_strength_sq(d) /
+                     ses::dipole_strength_sq(want));
+}
+
+// The verdict of a setup step that died: names it, returns false.
+bool fail(const char* check, const char* step) {
+    std::printf("%s: %s FAIL\n", check, step);
+    return false;
+}
+
+bool read_or_fail(ses_vk::Engine& e, std::vector<float>& out,
+                  const char* name) {
+    return e.readback(out) || fail(name, "readback");
 }
 
 std::vector<float> to_rg32f(const std::vector<std::complex<double>>& src) {
@@ -113,70 +174,211 @@ std::vector<float> to_rg32f(const std::vector<std::complex<double>>& src) {
     return out;
 }
 
-// RAII teardown of a check's Vulkan objects. Declare LAST so its dtor runs
-// first, while the registered kernels/buffers are still alive.
-class Scope {
+// Raw-kernel rig: staged inputs -> passes in order, a compute barrier between
+// them -> readback of one slot. Any failed step leaves run() empty.
+class KernelFixture {
 public:
-    explicit Scope(ses_vk::DeviceContext& ctx) : ctx_(ctx) {}
-    Scope(const Scope&) = delete;
-    Scope& operator=(const Scope&) = delete;
-    ~Scope() {
-        arena.destroy(ctx_);
-        for (auto it = kernels.rbegin(); it != kernels.rend(); ++it) {
-            (*it)->destroy(ctx_);
+    struct Bind {
+        std::uint32_t binding;
+        int slot;
+    };
+
+    explicit KernelFixture(ses_vk::DeviceContext& ctx) : ctx_(ctx) {}
+    KernelFixture(const KernelFixture&) = delete;
+    KernelFixture& operator=(const KernelFixture&) = delete;
+    ~KernelFixture() {
+        if (ctx_.device_lost) {
+            vkDeviceWaitIdle(ctx_.device);  // a timed-out batch may still run
         }
-        for (auto it = buffers.rbegin(); it != buffers.rend(); ++it) {
-            ctx_.destroy_buffer(*it);
+        arena_.destroy(ctx_);
+        for (Pass& p : passes_) {
+            p.kernel.destroy(ctx_);
         }
+        for (Slot& s : slots_) {
+            ctx_.destroy_buffer(&s.buf);
+            ctx_.destroy_buffer(&s.staging);
+        }
+        ctx_.destroy_buffer(&readback_);
     }
-    ses_vk::OneShot shot;
-    ses_vk::DescriptorArena arena;
-    std::vector<ses_vk::Kernel*> kernels;
-    std::vector<ses_vk::Buffer*> buffers;
+
+    // Device-local storage buffer, contents undefined.
+    int storage(VkDeviceSize bytes) {
+        Slot& s = slots_.emplace_back();
+        s.type = kStorage;
+        s.bytes = bytes;
+        ok_ = ok_ && ctx_.create_device_buffer(bytes, &s.buf);
+        return last_slot();
+    }
+
+    template <class T>
+    int input(const std::vector<T>& data) {
+        const int id = storage(data.size() * sizeof(T));
+        Slot& s = slots_.back();
+        ok_ = ok_ && host_filled(data.data(), s.bytes,
+                                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &s.staging);
+        return id;
+    }
+
+    template <class P>
+    int uniform(const P& params) {
+        Slot& s = slots_.emplace_back();
+        s.type = kUniform;
+        s.bytes = sizeof(P);
+        ok_ = ok_ && host_filled(&params, s.bytes,
+                                 VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &s.buf);
+        return last_slot();
+    }
+
+    // Another owner's image, resting in SHADER_READ_ONLY_OPTIMAL: borrowed in
+    // GENERAL for the passes, handed back as found.
+    int borrowed_image(VkImage img, VkImageView view) {
+        Slot& s = slots_.emplace_back();
+        s.type = kStorageImage;
+        s.img = img;
+        s.view = view;
+        ok_ = ok_ && img != VK_NULL_HANDLE && view != VK_NULL_HANDLE;
+        return last_slot();
+    }
+
+    template <std::size_t N>
+    void pass(std::span<const unsigned char> spv, const Bind (&binds)[N],
+              std::uint32_t groups) {
+        Pass& p = passes_.emplace_back();
+        p.binds.assign(binds, binds + N);
+        p.groups = groups;
+        [&]<std::size_t... I>(std::index_sequence<I...>) {
+            ok_ = ok_ && p.kernel.create(
+                             ctx_, spv,
+                             {{binds[I].binding, slot(binds[I].slot).type}...});
+        }(std::make_index_sequence<N>{});
+    }
+
+    [[nodiscard]] std::vector<float> run(int out) {
+        const VkDeviceSize bytes = slot(out).bytes;
+        ses_vk::OneShot shot;
+        if (!ok_ ||
+            !ctx_.create_host_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                     &readback_) ||
+            !write_sets() || !shot.begin(ctx_)) {
+            return {};
+        }
+        const VkCommandBuffer cb = shot.cb();
+        for (const Slot& s : slots_) {
+            if (s.staging.buf != VK_NULL_HANDLE) {
+                const VkBufferCopy all{0, 0, s.bytes};
+                vkCmdCopyBuffer(cb, s.staging.buf, s.buf.buf, 1, &all);
+            }
+        }
+        ses_vk::barrier_transfer_to_compute(cb);
+        move_images(cb, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_IMAGE_LAYOUT_GENERAL);
+        for (std::size_t i = 0; i < passes_.size(); ++i) {
+            if (i > 0) {
+                ses_vk::barrier_compute_to_compute(cb);
+            }
+            passes_[i].kernel.bind(cb, passes_[i].set);
+            vkCmdDispatch(cb, passes_[i].groups, 1, 1);
+        }
+        move_images(cb, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        ses_vk::barrier_compute_to_transfer(cb);
+        const VkBufferCopy all{0, 0, bytes};
+        vkCmdCopyBuffer(cb, slot(out).buf.buf, readback_.buf, 1, &all);
+        ses_vk::barrier_transfer_to_host(cb);
+        if (!shot.submit_and_wait(ctx_)) {
+            return {};
+        }
+        vmaInvalidateAllocation(ctx_.allocator, readback_.alloc, 0,
+                                VK_WHOLE_SIZE);
+        const float* p = static_cast<const float*>(readback_.mapped);
+        return std::vector<float>(p, p + bytes / sizeof(float));
+    }
 
 private:
-    ses_vk::DeviceContext& ctx_;
-};
+    struct Slot {
+        ses_vk::Buffer buf;
+        ses_vk::Buffer staging;
+        VkImage img = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkDescriptorType type = kStorage;
+        VkDeviceSize bytes = 0;
+    };
+    struct Pass {
+        ses_vk::Kernel kernel;
+        std::vector<Bind> binds;
+        std::uint32_t groups = 0;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+    };
 
-// staging[src_off .. src_off+bytes) -> dst[0..bytes)
-struct UploadCopy {
-    const ses_vk::Buffer* dst;
-    VkDeviceSize src_off;
-    VkDeviceSize bytes;
-};
-
-void record_uploads(VkCommandBuffer cb, const ses_vk::Buffer& staging,
-                    std::initializer_list<UploadCopy> copies) {
-    for (const UploadCopy& c : copies) {
-        const VkBufferCopy r{c.src_off, 0, c.bytes};
-        vkCmdCopyBuffer(cb, staging.buf, c.dst->buf, 1, &r);
+    int last_slot() const { return static_cast<int>(slots_.size()) - 1; }
+    const Slot& slot(int i) const {
+        return slots_[static_cast<std::size_t>(i)];
     }
-    ses_vk::barrier_transfer_to_compute(cb);
-}
 
-// device src[0..bytes) -> staging[0..bytes), fenced for host reads.
-void record_readback(VkCommandBuffer cb, const ses_vk::Buffer& src,
-                     const ses_vk::Buffer& staging, VkDeviceSize bytes) {
-    ses_vk::barrier_compute_to_transfer(cb);
-    const VkBufferCopy r{0, 0, bytes};
-    vkCmdCopyBuffer(cb, src.buf, staging.buf, 1, &r);
-    ses_vk::barrier_transfer_to_host(cb);
-}
+    void move_images(VkCommandBuffer cb, VkImageLayout from, VkImageLayout to) {
+        constexpr VkPipelineStageFlags2 kStage =
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        constexpr VkAccessFlags2 kAccess =
+            VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+        for (const Slot& s : slots_) {
+            if (s.img != VK_NULL_HANDLE) {
+                ses_vk::image_layout_barrier(cb, s.img, from, to, kStage,
+                                             kAccess, kStage, kAccess);
+            }
+        }
+    }
 
-void flush(ses_vk::DeviceContext& ctx, const ses_vk::Buffer& b) {
-    vmaFlushAllocation(ctx.allocator, b.alloc, 0, VK_WHOLE_SIZE);
-}
+    bool host_filled(const void* src, VkDeviceSize bytes,
+                     VkBufferUsageFlags usage, ses_vk::Buffer* out) {
+        if (!ctx_.create_host_buffer(bytes, usage, out)) {
+            return false;
+        }
+        std::memcpy(out->mapped, src, bytes);
+        vmaFlushAllocation(ctx_.allocator, out->alloc, 0, VK_WHOLE_SIZE);
+        return true;
+    }
 
-void invalidate(ses_vk::DeviceContext& ctx, const ses_vk::Buffer& b) {
-    vmaInvalidateAllocation(ctx.allocator, b.alloc, 0, VK_WHOLE_SIZE);
-}
+    bool write_sets() {
+        std::uint32_t n_storage = 0;
+        std::uint32_t n_uniform = 0;
+        std::uint32_t n_image = 0;
+        for (const Pass& p : passes_) {
+            for (const Bind& b : p.binds) {
+                const VkDescriptorType type = slot(b.slot).type;
+                n_storage += type == kStorage;
+                n_uniform += type == kUniform;
+                n_image += type == kStorageImage;
+            }
+        }
+        if (!arena_.create(ctx_, static_cast<std::uint32_t>(passes_.size()),
+                           n_storage, n_uniform, 0, n_image)) {
+            return false;
+        }
+        for (Pass& p : passes_) {
+            p.set = arena_.allocate(ctx_, p.kernel.set_layout());
+            if (p.set == VK_NULL_HANDLE) {
+                return false;
+            }
+            for (const Bind& b : p.binds) {
+                const Slot& s = slot(b.slot);
+                if (s.type == kStorageImage) {
+                    arena_.write_image(ctx_, p.set, b.binding, s.view);
+                    continue;
+                }
+                arena_.write_buffer(ctx_, p.set, b.binding, s.type, s.buf.buf,
+                                    s.bytes);
+            }
+        }
+        return true;
+    }
 
-// 1D dispatch sized by the ses.vk.compute contract (kWorkgroupSize /
-// kFusedWorkgroup) -- no inline shader-mirror literals.
-void dispatch_1d(VkCommandBuffer cb, std::uint64_t n,
-                 std::uint32_t group = ses_vk::kWorkgroupSize) {
-    vkCmdDispatch(cb, ses_vk::group_count(n, group), 1, 1);
-}
+    ses_vk::DeviceContext& ctx_;
+    ses_vk::DescriptorArena arena_;
+    std::vector<Slot> slots_;
+    std::deque<Pass> passes_;  // Kernel does not move
+    ses_vk::Buffer readback_;
+    bool ok_ = true;
+};
 
 // psi <- psi * phase vs a CPU double reference; 1e-5 abs = fp32 on O(1) values.
 bool check_phase_multiply(ses_vk::DeviceContext& ctx) {
@@ -193,56 +395,18 @@ bool check_phase_multiply(ses_vk::DeviceContext& ctx) {
     }
     const std::vector<float> psi_f = to_rg32f(psi_d);
     const std::vector<float> phase_f = to_rg32f(phase_d);
-    const VkDeviceSize bytes = psi_f.size() * sizeof(float);
 
     struct alignas(16) Params {
         std::uint32_t n, pad0, pad1, pad2;
     };
-    ses_vk::Kernel k;
-    ses_vk::Buffer psi{}, phase{}, staging{}, ubo{};
-    Scope s(ctx);
-    s.kernels = {&k};
-    s.buffers = {&psi, &phase, &staging, &ubo};
-
-    if (!k.create(ctx, k_phase_multiply_spv, k_phase_multiply_spv_size,
-                  {{0, kStorage}, {1, kStorage}, {2, kUniform}})) {
-        return false;
-    }
-    if (!ctx.create_device_buffer(bytes, &psi) ||
-        !ctx.create_device_buffer(bytes, &phase) ||
-        !ctx.create_host_buffer(2 * bytes,
-                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                &staging) ||
-        !ctx.create_host_buffer(sizeof(Params),
-                                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &ubo)) {
-        return false;
-    }
-    std::memcpy(staging.mapped, psi_f.data(), bytes);
-    std::memcpy(static_cast<char*>(staging.mapped) + bytes, phase_f.data(),
-                bytes);
-    const Params params{static_cast<std::uint32_t>(n), 0, 0, 0};
-    std::memcpy(ubo.mapped, &params, sizeof(params));
-    flush(ctx, staging);
-    flush(ctx, ubo);
-
-    if (!s.arena.create(ctx, 1, 2, 1)) return false;
-    VkDescriptorSet set = s.arena.allocate(ctx, k.set_layout());
-    if (set == VK_NULL_HANDLE) return false;
-    s.arena.write_buffer(ctx, set, 0, kStorage, psi.buf);
-    s.arena.write_buffer(ctx, set, 1, kStorage, phase.buf);
-    s.arena.write_buffer(ctx, set, 2, kUniform, ubo.buf, sizeof(Params));
-
-    if (!s.shot.begin(ctx)) return false;
-    record_uploads(s.shot.cb(), staging,
-                   {{&psi, 0, bytes}, {&phase, bytes, bytes}});
-    k.bind(s.shot.cb(), set);
-    dispatch_1d(s.shot.cb(), n);
-    record_readback(s.shot.cb(), psi, staging, bytes);
-    if (!s.shot.submit_and_wait(ctx)) return false;
-    invalidate(ctx, staging);
-
-    const float* out = static_cast<const float*>(staging.mapped);
+    KernelFixture fx(ctx);
+    const int psi = fx.input(psi_f);
+    const int phase = fx.input(phase_f);
+    const int ubo = fx.uniform(Params{static_cast<std::uint32_t>(n), 0, 0, 0});
+    fx.pass(k_phase_multiply_spv,
+            {{0, psi}, {1, phase}, {2, ubo}}, ses_vk::group_count(n));
+    const std::vector<float> out = fx.run(psi);
+    if (out.empty()) return false;
     const double max_err = compare_interleaved(out, cpu).max_err;
     const bool pass = max_err < 1e-5;
     std::printf(
@@ -264,53 +428,20 @@ bool check_scale(ses_vk::DeviceContext& ctx) {
         cpu[i] = static_cast<double>(sc) * d0[i];
     }
     const std::vector<float> in = to_rg32f(d0);
-    const VkDeviceSize bytes = in.size() * sizeof(float);
 
     struct alignas(16) Params {
         std::uint32_t n;
         float scale;
         float pad0, pad1;
     };
-    ses_vk::Kernel k;
-    ses_vk::Buffer data{}, staging{}, ubo{};
-    Scope s(ctx);
-    s.kernels = {&k};
-    s.buffers = {&data, &staging, &ubo};
-
-    if (!k.create(ctx, k_scale_spv, k_scale_spv_size,
-                  {{0, kStorage}, {1, kUniform}})) {
-        return false;
-    }
-    if (!ctx.create_device_buffer(bytes, &data) ||
-        !ctx.create_host_buffer(bytes,
-                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                &staging) ||
-        !ctx.create_host_buffer(sizeof(Params),
-                                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &ubo)) {
-        return false;
-    }
-    std::memcpy(staging.mapped, in.data(), bytes);
-    const Params params{static_cast<std::uint32_t>(n), sc, 0.0f, 0.0f};
-    std::memcpy(ubo.mapped, &params, sizeof(params));
-    flush(ctx, staging);
-    flush(ctx, ubo);
-
-    if (!s.arena.create(ctx, 1, 1, 1)) return false;
-    VkDescriptorSet set = s.arena.allocate(ctx, k.set_layout());
-    if (set == VK_NULL_HANDLE) return false;
-    s.arena.write_buffer(ctx, set, 0, kStorage, data.buf);
-    s.arena.write_buffer(ctx, set, 1, kUniform, ubo.buf, sizeof(Params));
-
-    if (!s.shot.begin(ctx)) return false;
-    record_uploads(s.shot.cb(), staging, {{&data, 0, bytes}});
-    k.bind(s.shot.cb(), set);
-    dispatch_1d(s.shot.cb(), n);
-    record_readback(s.shot.cb(), data, staging, bytes);
-    if (!s.shot.submit_and_wait(ctx)) return false;
-    invalidate(ctx, staging);
-
-    const float* out = static_cast<const float*>(staging.mapped);
+    KernelFixture fx(ctx);
+    const int data = fx.input(in);
+    const int ubo =
+        fx.uniform(Params{static_cast<std::uint32_t>(n), sc, 0.0f, 0.0f});
+    fx.pass(k_scale_spv, {{0, data}, {1, ubo}},
+            ses_vk::group_count(n));
+    const std::vector<float> out = fx.run(data);
+    if (out.empty()) return false;
     const double max_err = compare_interleaved(out, cpu).max_err;
     const bool pass = max_err < 1e-5;
     std::printf("scale kernel (raw Vulkan): max |gpu - cpu| = %.3e  [%s]\n",
@@ -337,60 +468,24 @@ bool check_norm_peak(ses_vk::DeviceContext& ctx) {
         cpu_peak = std::max(cpu_peak, d);
     }
     const std::vector<float> in = to_rg32f(psi_d);
-    const VkDeviceSize psi_bytes = in.size() * sizeof(float);
-    const int groups = 256;
-    const VkDeviceSize part_bytes = 2u * groups * sizeof(float);
+    const VkDeviceSize part_bytes = 2u * kReduceGroups * sizeof(float);
 
     struct alignas(16) Params {
         std::uint32_t n, pad0, pad1, pad2;
     };
-    ses_vk::Kernel k;
-    ses_vk::Buffer psi{}, partials{}, staging{}, ubo{};
-    Scope s(ctx);
-    s.kernels = {&k};
-    s.buffers = {&psi, &partials, &staging, &ubo};
-
-    if (!k.create(ctx, k_norm_peak_spv, k_norm_peak_spv_size,
-                  {{0, kStorage}, {1, kUniform}, {2, kStorage}})) {
-        return false;
-    }
-    if (!ctx.create_device_buffer(psi_bytes, &psi) ||
-        !ctx.create_device_buffer(part_bytes, &partials) ||
-        !ctx.create_host_buffer(psi_bytes,
-                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                &staging) ||
-        !ctx.create_host_buffer(sizeof(Params),
-                                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &ubo)) {
-        return false;
-    }
-    std::memcpy(staging.mapped, in.data(), psi_bytes);
-    const Params params{static_cast<std::uint32_t>(n), 0, 0, 0};
-    std::memcpy(ubo.mapped, &params, sizeof(params));
-    flush(ctx, staging);
-    flush(ctx, ubo);
-
-    if (!s.arena.create(ctx, 1, 2, 1)) return false;
-    VkDescriptorSet set = s.arena.allocate(ctx, k.set_layout());
-    if (set == VK_NULL_HANDLE) return false;
-    s.arena.write_buffer(ctx, set, 0, kStorage, psi.buf);
-    s.arena.write_buffer(ctx, set, 1, kUniform, ubo.buf, sizeof(Params));
-    s.arena.write_buffer(ctx, set, 2, kStorage, partials.buf);
-
-    if (!s.shot.begin(ctx)) return false;
-    record_uploads(s.shot.cb(), staging, {{&psi, 0, psi_bytes}});
-    k.bind(s.shot.cb(), set);
-    vkCmdDispatch(s.shot.cb(), groups, 1, 1);
-    record_readback(s.shot.cb(), partials, staging, part_bytes);
-    if (!s.shot.submit_and_wait(ctx)) return false;
-    invalidate(ctx, staging);
-
-    const float* p = static_cast<const float*>(staging.mapped);
+    KernelFixture fx(ctx);
+    const int psi = fx.input(in);
+    const int ubo = fx.uniform(Params{static_cast<std::uint32_t>(n), 0, 0, 0});
+    const int partials = fx.storage(part_bytes);
+    fx.pass(k_norm_peak_spv,
+            {{0, psi}, {1, ubo}, {2, partials}}, kReduceGroups);
+    const std::vector<float> p = fx.run(partials);
+    if (p.empty()) return false;
     double gpu_sum = 0.0;
     double gpu_peak = 0.0;
-    for (int g = 0; g < groups; ++g) {
-        gpu_sum += p[2 * g];
-        gpu_peak = std::max(gpu_peak, static_cast<double>(p[2 * g + 1]));
+    for (std::size_t i = 0; i < p.size(); i += 2) {
+        gpu_sum += p[i];
+        gpu_peak = worst_of(gpu_peak, p[i + 1]);
     }
     const double sum_rel = std::abs(gpu_sum - cpu_sum) / cpu_sum;
     const double peak_rel = std::abs(gpu_peak - cpu_peak) / cpu_peak;
@@ -398,6 +493,43 @@ bool check_norm_peak(ses_vk::DeviceContext& ctx) {
     std::printf(
         "norm/peak reduce (raw Vulkan): rel err sum %.3e, peak %.3e  [%s]\n",
         sum_rel, peak_rel, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// sum |psi|^2 w, the CAP-tally reduction, vs a CPU double reference (rel 1e-5).
+bool check_weighted_norm(ses_vk::DeviceContext& ctx) {
+    const std::size_t n = 20000;
+    std::vector<std::complex<double>> psi_d(n);
+    std::vector<float> w(n);
+    double cpu = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double x = static_cast<double>(i);
+        psi_d[i] = std::complex<double>{0.5 * std::sin(0.013 * x),
+                                        0.3 * std::cos(0.017 * x) + 0.1};
+        w[i] = static_cast<float>(0.6 + 0.5 * std::sin(0.007 * x));
+        cpu += std::norm(psi_d[i]) * w[i];
+    }
+
+    struct alignas(16) Params {
+        std::uint32_t n, pad0, pad1, pad2;
+    };
+    KernelFixture fx(ctx);
+    const int psi = fx.input(to_rg32f(psi_d));
+    const int weight = fx.input(w);
+    const int partials = fx.storage(kReduceGroups * sizeof(float));
+    const int ubo = fx.uniform(Params{static_cast<std::uint32_t>(n), 0, 0, 0});
+    fx.pass(k_weighted_norm_spv,
+            {{0, psi}, {1, weight}, {2, partials}, {3, ubo}}, kReduceGroups);
+    const std::vector<float> p = fx.run(partials);
+    if (p.empty()) return false;
+    double gpu = 0.0;
+    for (const float x : p) {
+        gpu += x;
+    }
+    const double rel = std::abs(gpu - cpu) / cpu;
+    const bool pass = rel < 1e-5;
+    std::printf("weighted-norm kernel (raw Vulkan): rel err = %.3e  [%s]\n",
+                rel, pass ? "PASS" : "FAIL");
     return pass;
 }
 
@@ -413,81 +545,31 @@ bool check_inner_product(ses_vk::DeviceContext& ctx) {
         phi_d[i] =
             std::complex<double>{std::cos(0.011 * x), std::sin(0.029 * x) - 0.2};
     }
-    double cpu_re = 0.0;
-    double cpu_im = 0.0;
+    std::complex<double> cpu{};
     for (std::size_t i = 0; i < n; ++i) {
-        const double ar = phi_d[i].real();
-        const double ai = phi_d[i].imag();
-        const double br = psi_d[i].real();
-        const double bi = psi_d[i].imag();
-        cpu_re += ar * br + ai * bi;
-        cpu_im += ar * bi - ai * br;
+        cpu += std::conj(phi_d[i]) * psi_d[i];
     }
     const std::vector<float> psi_f = to_rg32f(psi_d);
     const std::vector<float> phi_f = to_rg32f(phi_d);
-    const VkDeviceSize bytes = psi_f.size() * sizeof(float);
-    const int groups = 256;
-    const VkDeviceSize part_bytes = 2u * groups * sizeof(float);
+    const VkDeviceSize part_bytes = 2u * kReduceGroups * sizeof(float);
 
     struct alignas(16) Params {
         std::uint32_t n, pad0, pad1, pad2;
     };
-    ses_vk::Kernel k;
-    ses_vk::Buffer psi{}, phi{}, partials{}, staging{}, ubo{};
-    Scope s(ctx);
-    s.kernels = {&k};
-    s.buffers = {&psi, &phi, &partials, &staging, &ubo};
-
-    if (!k.create(ctx, k_inner_product_spv, k_inner_product_spv_size,
-                  {{0, kStorage}, {1, kUniform}, {2, kStorage}, {3, kStorage}})) {
-        return false;
+    KernelFixture fx(ctx);
+    const int psi = fx.input(psi_f);
+    const int phi = fx.input(phi_f);
+    const int ubo = fx.uniform(Params{static_cast<std::uint32_t>(n), 0, 0, 0});
+    const int partials = fx.storage(part_bytes);
+    fx.pass(k_inner_product_spv,
+            {{0, psi}, {1, ubo}, {2, partials}, {3, phi}}, kReduceGroups);
+    const std::vector<float> p = fx.run(partials);
+    if (p.empty()) return false;
+    std::complex<double> gpu{};
+    for (std::size_t i = 0; i < p.size(); i += 2) {
+        gpu += std::complex<double>{p[i], p[i + 1]};
     }
-    if (!ctx.create_device_buffer(bytes, &psi) ||
-        !ctx.create_device_buffer(bytes, &phi) ||
-        !ctx.create_device_buffer(part_bytes, &partials) ||
-        !ctx.create_host_buffer(2 * bytes,
-                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                &staging) ||
-        !ctx.create_host_buffer(sizeof(Params),
-                                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &ubo)) {
-        return false;
-    }
-    std::memcpy(staging.mapped, psi_f.data(), bytes);
-    std::memcpy(static_cast<char*>(staging.mapped) + bytes, phi_f.data(), bytes);
-    const Params params{static_cast<std::uint32_t>(n), 0, 0, 0};
-    std::memcpy(ubo.mapped, &params, sizeof(params));
-    flush(ctx, staging);
-    flush(ctx, ubo);
-
-    if (!s.arena.create(ctx, 1, 3, 1)) return false;
-    VkDescriptorSet set = s.arena.allocate(ctx, k.set_layout());
-    if (set == VK_NULL_HANDLE) return false;
-    s.arena.write_buffer(ctx, set, 0, kStorage, psi.buf);
-    s.arena.write_buffer(ctx, set, 1, kUniform, ubo.buf, sizeof(Params));
-    s.arena.write_buffer(ctx, set, 2, kStorage, partials.buf);
-    s.arena.write_buffer(ctx, set, 3, kStorage, phi.buf);
-
-    if (!s.shot.begin(ctx)) return false;
-    record_uploads(s.shot.cb(), staging,
-                   {{&psi, 0, bytes}, {&phi, bytes, bytes}});
-    k.bind(s.shot.cb(), set);
-    vkCmdDispatch(s.shot.cb(), groups, 1, 1);
-    record_readback(s.shot.cb(), partials, staging, part_bytes);
-    if (!s.shot.submit_and_wait(ctx)) return false;
-    invalidate(ctx, staging);
-
-    const float* p = static_cast<const float*>(staging.mapped);
-    double gpu_re = 0.0;
-    double gpu_im = 0.0;
-    for (int g = 0; g < groups; ++g) {
-        gpu_re += p[2 * g];
-        gpu_im += p[2 * g + 1];
-    }
-    const double mag = std::sqrt(cpu_re * cpu_re + cpu_im * cpu_im);
-    const double err = std::sqrt((gpu_re - cpu_re) * (gpu_re - cpu_re) +
-                                 (gpu_im - cpu_im) * (gpu_im - cpu_im));
-    const double rel = (mag > 0.0) ? err / mag : err;
+    const double rel = std::abs(gpu - cpu) / std::abs(cpu);
     const bool pass = rel < 1e-5;
     std::printf("inner-product kernel (raw Vulkan): rel err = %.3e  [%s]\n",
                 rel, pass ? "PASS" : "FAIL");
@@ -527,7 +609,6 @@ bool check_dipole_kick(ses_vk::DeviceContext& ctx) {
         cpu[idx] = std::complex<double>{ar * wr - ai * wi, ar * wi + ai * wr};
     }
     const std::vector<float> in = to_rg32f(psi_d);
-    const VkDeviceSize bytes = in.size() * sizeof(float);
 
     struct alignas(16) Params {
         std::uint32_t n;
@@ -549,45 +630,13 @@ bool check_dipole_kick(ses_vk::DeviceContext& ctx) {
         params.axis[c] = static_cast<float>(axis[c]);
     }
 
-    ses_vk::Kernel k;
-    ses_vk::Buffer psi{}, staging{}, ubo{};
-    Scope s(ctx);
-    s.kernels = {&k};
-    s.buffers = {&psi, &staging, &ubo};
-
-    if (!k.create(ctx, k_dipole_kick_spv, k_dipole_kick_spv_size,
-                  {{0, kStorage}, {1, kUniform}})) {
-        return false;
-    }
-    if (!ctx.create_device_buffer(bytes, &psi) ||
-        !ctx.create_host_buffer(bytes,
-                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                &staging) ||
-        !ctx.create_host_buffer(sizeof(Params),
-                                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &ubo)) {
-        return false;
-    }
-    std::memcpy(staging.mapped, in.data(), bytes);
-    std::memcpy(ubo.mapped, &params, sizeof(params));
-    flush(ctx, staging);
-    flush(ctx, ubo);
-
-    if (!s.arena.create(ctx, 1, 1, 1)) return false;
-    VkDescriptorSet set = s.arena.allocate(ctx, k.set_layout());
-    if (set == VK_NULL_HANDLE) return false;
-    s.arena.write_buffer(ctx, set, 0, kStorage, psi.buf);
-    s.arena.write_buffer(ctx, set, 1, kUniform, ubo.buf, sizeof(Params));
-
-    if (!s.shot.begin(ctx)) return false;
-    record_uploads(s.shot.cb(), staging, {{&psi, 0, bytes}});
-    k.bind(s.shot.cb(), set);
-    dispatch_1d(s.shot.cb(), n);
-    record_readback(s.shot.cb(), psi, staging, bytes);
-    if (!s.shot.submit_and_wait(ctx)) return false;
-    invalidate(ctx, staging);
-
-    const float* out = static_cast<const float*>(staging.mapped);
+    KernelFixture fx(ctx);
+    const int psi = fx.input(in);
+    const int ubo = fx.uniform(params);
+    fx.pass(k_dipole_kick_spv, {{0, psi}, {1, ubo}},
+            ses_vk::group_count(n));
+    const std::vector<float> out = fx.run(psi);
+    if (out.empty()) return false;
     const double max_err = compare_interleaved(out, cpu).max_err;
     const bool pass = max_err < 1e-4;
     std::printf(
@@ -597,120 +646,54 @@ bool check_dipole_kick(ses_vk::DeviceContext& ctx) {
 }
 
 // <grad V> = sum |psi|^2 grad V: scalar V at binding 4 (periodic central
-// differences in-shader) -> vec4 partials, vs a CPU double reference
+// differences in-shader) -> vec4 partials, vs ses::mean_potential_gradient
 // (rel 1e-4).
 bool check_mean_force(ses_vk::DeviceContext& ctx) {
-    // The kernel takes periodic central differences of V in-shader, so the
-    // check feeds V (not a precomputed gradient); the CPU reference matches.
-    const std::uint32_t nx = 40, ny = 25, nz = 20;
-    const std::size_t n = std::size_t(nx) * ny * nz;
-    const double i2h[3] = {1.0 / (2.0 * 0.5), 1.0 / (2.0 * 0.4),
-                           1.0 / (2.0 * 0.25)};
-    std::vector<std::complex<double>> psi_d(n);
+    const ses::Grid3D g{ses::Grid1D{0.0, 20.0, 40}, ses::Grid1D{0.0, 10.0, 25},
+                        ses::Grid1D{0.0, 5.0, 20}};
+    const std::size_t n = static_cast<std::size_t>(g.size());
+    ses::Field3D psi_d{g};
     std::vector<double> v_d(n);
-    for (std::size_t i = 0; i < n; ++i) {
-        const double x = static_cast<double>(i);
-        psi_d[i] = std::complex<double>{0.4 * std::sin(0.011 * x),
-                                        0.3 * std::cos(0.013 * x) + 0.05};
-        const std::size_t ix = i % nx, iy = (i / nx) % ny, iz = i / (nx * ny);
-        v_d[i] = std::sin(0.31 * double(ix)) * std::cos(0.17 * double(iy)) +
-                 0.4 * std::sin(0.23 * double(iz)) - 0.2;
-    }
-    double cpu[3] = {0.0, 0.0, 0.0};
-    for (std::size_t i = 0; i < n; ++i) {
-        const std::size_t ix = i % nx, iy = (i / nx) % ny, iz = i / (nx * ny);
-        const std::size_t row = iz * nx * ny + iy * nx;
-        const std::size_t col = iz * nx * ny + ix;
-        const std::size_t pil = iy * nx + ix;
-        const double gx =
-            (v_d[row + (ix + 1) % nx] - v_d[row + (ix + nx - 1) % nx]) * i2h[0];
-        const double gy = (v_d[col + ((iy + 1) % ny) * nx] -
-                           v_d[col + ((iy + ny - 1) % ny) * nx]) *
-                          i2h[1];
-        const double gz = (v_d[pil + ((iz + 1) % nz) * nx * ny] -
-                           v_d[pil + ((iz + nz - 1) % nz) * nx * ny]) *
-                          i2h[2];
-        const double d =
-            psi_d[i].real() * psi_d[i].real() + psi_d[i].imag() * psi_d[i].imag();
-        cpu[0] += d * gx;
-        cpu[1] += d * gy;
-        cpu[2] += d * gz;
-    }
-    const std::vector<float> psi_f = to_rg32f(psi_d);
+    ses::for_each_cell(g, [&](int i, int j, int k, int c) {
+        psi_d.data()[static_cast<std::size_t>(c)] = {
+            0.4 * std::sin(0.011 * c), 0.3 * std::cos(0.013 * c) + 0.05};
+        v_d[static_cast<std::size_t>(c)] =
+            std::sin(0.31 * i) * std::cos(0.17 * j) +
+            0.4 * std::sin(0.23 * k) - 0.2;
+    });
+    const std::vector<float> psi_f = to_rg32f(psi_d.data());
     std::vector<float> v_f(n);
     for (std::size_t i = 0; i < n; ++i) {
         v_f[i] = static_cast<float>(v_d[i]);
     }
-    const VkDeviceSize psi_bytes = psi_f.size() * sizeof(float);
-    const VkDeviceSize v_bytes = v_f.size() * sizeof(float);
-    const int groups = 256;
-    const VkDeviceSize part_bytes = 4u * groups * sizeof(float);
+    const VkDeviceSize part_bytes = 4u * kReduceGroups * sizeof(float);
 
     struct alignas(16) Params {
         std::uint32_t n, nx, ny, nz;
         float inv_2h[4];
     };
-    ses_vk::Kernel k;
-    ses_vk::Buffer psi{}, vbuf{}, partials{}, staging{}, ubo{};
-    Scope s(ctx);
-    s.kernels = {&k};
-    s.buffers = {&psi, &vbuf, &partials, &staging, &ubo};
-
-    if (!k.create(ctx, k_mean_force_spv, k_mean_force_spv_size,
-                  {{0, kStorage}, {1, kUniform}, {2, kStorage}, {4, kStorage}})) {
-        return false;
+    KernelFixture fx(ctx);
+    const int psi = fx.input(psi_f);
+    const int vbuf = fx.input(v_f);
+    const auto inv_2h = [](const ses::Grid1D& a) {
+        return static_cast<float>(1.0 / (2.0 * a.spacing()));
+    };
+    const int ubo = fx.uniform(
+        Params{static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(g.x.n),
+               static_cast<std::uint32_t>(g.y.n),
+               static_cast<std::uint32_t>(g.z.n),
+               {inv_2h(g.x), inv_2h(g.y), inv_2h(g.z), 0.0f}});
+    const int partials = fx.storage(part_bytes);
+    fx.pass(k_mean_force_spv,
+            {{0, psi}, {1, ubo}, {2, partials}, {4, vbuf}}, kReduceGroups);
+    const std::vector<float> p = fx.run(partials);
+    if (p.empty()) return false;
+    ses::Vec3d gpu{};
+    for (std::size_t i = 0; i < p.size(); i += 4) {
+        gpu = gpu + ses::Vec3d{p[i], p[i + 1], p[i + 2]};
     }
-    if (!ctx.create_device_buffer(psi_bytes, &psi) ||
-        !ctx.create_device_buffer(v_bytes, &vbuf) ||
-        !ctx.create_device_buffer(part_bytes, &partials) ||
-        !ctx.create_host_buffer(psi_bytes + v_bytes,
-                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                &staging) ||
-        !ctx.create_host_buffer(sizeof(Params),
-                                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &ubo)) {
-        return false;
-    }
-    std::memcpy(staging.mapped, psi_f.data(), psi_bytes);
-    std::memcpy(static_cast<char*>(staging.mapped) + psi_bytes, v_f.data(),
-                v_bytes);
-    const Params params{static_cast<std::uint32_t>(n), nx, ny, nz,
-                        {static_cast<float>(i2h[0]), static_cast<float>(i2h[1]),
-                         static_cast<float>(i2h[2]), 0.0f}};
-    std::memcpy(ubo.mapped, &params, sizeof(params));
-    flush(ctx, staging);
-    flush(ctx, ubo);
-
-    if (!s.arena.create(ctx, 1, 3, 1)) return false;
-    VkDescriptorSet set = s.arena.allocate(ctx, k.set_layout());
-    if (set == VK_NULL_HANDLE) return false;
-    s.arena.write_buffer(ctx, set, 0, kStorage, psi.buf);
-    s.arena.write_buffer(ctx, set, 1, kUniform, ubo.buf, sizeof(Params));
-    s.arena.write_buffer(ctx, set, 2, kStorage, partials.buf);
-    s.arena.write_buffer(ctx, set, 4, kStorage, vbuf.buf);
-
-    if (!s.shot.begin(ctx)) return false;
-    record_uploads(s.shot.cb(), staging,
-                   {{&psi, 0, psi_bytes}, {&vbuf, psi_bytes, v_bytes}});
-    k.bind(s.shot.cb(), set);
-    vkCmdDispatch(s.shot.cb(), groups, 1, 1);
-    record_readback(s.shot.cb(), partials, staging, part_bytes);
-    if (!s.shot.submit_and_wait(ctx)) return false;
-    invalidate(ctx, staging);
-
-    const float* p = static_cast<const float*>(staging.mapped);
-    double gpu[3] = {0.0, 0.0, 0.0};
-    for (int g = 0; g < groups; ++g) {
-        gpu[0] += p[4 * g + 0];
-        gpu[1] += p[4 * g + 1];
-        gpu[2] += p[4 * g + 2];
-    }
-    const double mag =
-        std::sqrt(cpu[0] * cpu[0] + cpu[1] * cpu[1] + cpu[2] * cpu[2]);
-    const double err = std::sqrt((gpu[0] - cpu[0]) * (gpu[0] - cpu[0]) +
-                                 (gpu[1] - cpu[1]) * (gpu[1] - cpu[1]) +
-                                 (gpu[2] - cpu[2]) * (gpu[2] - cpu[2]));
-    const double rel = (mag > 0.0) ? err / mag : err;
+    const double rel = rel_err(g.cell_volume() * gpu,
+                               ses::mean_potential_gradient(psi_d, v_d, g));
     const bool pass = rel < 1e-4;
     std::printf("mean-force <grad V> (raw Vulkan): rel err = %.3e  [%s]\n", rel,
                 pass ? "PASS" : "FAIL");
@@ -718,46 +701,20 @@ bool check_mean_force(ses_vk::DeviceContext& ctx) {
 }
 
 // <to| r |from>: three complex reductions with grid coordinates, 6 floats
-// per workgroup, vs a CPU double reference (rel 1e-4).
+// per workgroup, vs ses::dipole_matrix_element (rel 1e-4).
 bool check_dipole(ses_vk::DeviceContext& ctx) {
-    const int nx = 8;
-    const int ny = 8;
-    const int nz = 8;
-    const std::size_t n = static_cast<std::size_t>(nx * ny * nz);
-    const double box_min[3] = {-4.0, -4.0, -4.0};
-    const double cell_h[3] = {1.0, 1.1, 0.9};
-
-    std::vector<std::complex<double>> to_d(n);
-    std::vector<std::complex<double>> from_d(n);
-    double cpu[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-    for (std::size_t idx = 0; idx < n; ++idx) {
-        const double x = static_cast<double>(idx);
-        to_d[idx] =
-            std::complex<double>{std::sin(0.11 * x) + 0.1, std::cos(0.07 * x)};
-        from_d[idx] =
-            std::complex<double>{std::cos(0.05 * x), std::sin(0.13 * x) - 0.2};
-        const int i = static_cast<int>(idx) % nx;
-        const int j = (static_cast<int>(idx) / nx) % ny;
-        const int kk = static_cast<int>(idx) / (nx * ny);
-        const double r[3] = {box_min[0] + i * cell_h[0],
-                             box_min[1] + j * cell_h[1],
-                             box_min[2] + kk * cell_h[2]};
-        const double ar = to_d[idx].real();
-        const double ai = to_d[idx].imag();
-        const double br = from_d[idx].real();
-        const double bi = from_d[idx].imag();
-        const double c_re = ar * br + ai * bi;
-        const double c_im = ar * bi - ai * br;
-        for (int a = 0; a < 3; ++a) {
-            cpu[2 * a + 0] += c_re * r[a];
-            cpu[2 * a + 1] += c_im * r[a];
-        }
+    const ses::Grid3D g{ses::Grid1D{-4.0, 4.0, 16}, ses::Grid1D{-4.0, 4.8, 16},
+                        ses::Grid1D{-4.0, 3.2, 16}};
+    ses::Field3D to_d{g};
+    ses::Field3D from_d{g};
+    for (std::size_t i = 0; i < to_d.data().size(); ++i) {
+        const double x = static_cast<double>(i);
+        to_d.data()[i] = {std::sin(0.11 * x) + 0.1, std::cos(0.07 * x)};
+        from_d.data()[i] = {std::cos(0.05 * x), std::sin(0.13 * x) - 0.2};
     }
-    const std::vector<float> to_f = to_rg32f(to_d);
-    const std::vector<float> from_f = to_rg32f(from_d);
-    const VkDeviceSize bytes = to_f.size() * sizeof(float);
-    const int groups = 256;
-    const VkDeviceSize part_bytes = 6u * groups * sizeof(float);
+    const std::vector<float> to_f = to_rg32f(to_d.data());
+    const std::vector<float> from_f = to_rg32f(from_d.data());
+    const VkDeviceSize part_bytes = 6u * kReduceGroups * sizeof(float);
 
     struct alignas(16) Params {
         std::uint32_t n;
@@ -767,74 +724,29 @@ bool check_dipole(ses_vk::DeviceContext& ctx) {
         float box_min[4];
         float cell_h[4];
     };
-    Params params{};
-    params.n = static_cast<std::uint32_t>(n);
-    params.nx = nx;
-    params.ny = ny;
-    for (int c = 0; c < 3; ++c) {
-        params.box_min[c] = static_cast<float>(box_min[c]);
-        params.cell_h[c] = static_cast<float>(cell_h[c]);
-    }
+    const auto f32 = [](double x) { return static_cast<float>(x); };
+    const Params params{
+        static_cast<std::uint32_t>(g.size()), g.x.n, g.y.n, 0,
+        {f32(g.x.xmin), f32(g.y.xmin), f32(g.z.xmin), 0.0f},
+        {f32(g.x.spacing()), f32(g.y.spacing()), f32(g.z.spacing()), 0.0f}};
 
-    ses_vk::Kernel k;
-    ses_vk::Buffer fto{}, ffrom{}, partials{}, staging{}, ubo{};
-    Scope s(ctx);
-    s.kernels = {&k};
-    s.buffers = {&fto, &ffrom, &partials, &staging, &ubo};
-
-    if (!k.create(ctx, k_dipole_spv, k_dipole_spv_size,
-                  {{0, kStorage}, {1, kUniform}, {2, kStorage}, {3, kStorage}})) {
-        return false;
+    KernelFixture fx(ctx);
+    const int to = fx.input(to_f);
+    const int from = fx.input(from_f);
+    const int ubo = fx.uniform(params);
+    const int partials = fx.storage(part_bytes);
+    fx.pass(k_dipole_spv,
+            {{0, to}, {1, ubo}, {2, partials}, {3, from}}, kReduceGroups);
+    const std::vector<float> p = fx.run(partials);
+    if (p.empty()) return false;
+    const double dv = g.cell_volume();
+    ses::DipoleMatrixElement gpu{};
+    for (std::size_t i = 0; i < p.size(); i += 6) {
+        gpu.x += dv * std::complex<double>{p[i], p[i + 1]};
+        gpu.y += dv * std::complex<double>{p[i + 2], p[i + 3]};
+        gpu.z += dv * std::complex<double>{p[i + 4], p[i + 5]};
     }
-    if (!ctx.create_device_buffer(bytes, &fto) ||
-        !ctx.create_device_buffer(bytes, &ffrom) ||
-        !ctx.create_device_buffer(part_bytes, &partials) ||
-        !ctx.create_host_buffer(part_bytes + 2 * bytes,
-                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                &staging) ||
-        !ctx.create_host_buffer(sizeof(Params),
-                                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &ubo)) {
-        return false;
-    }
-    std::memcpy(staging.mapped, to_f.data(), bytes);
-    std::memcpy(static_cast<char*>(staging.mapped) + bytes, from_f.data(),
-                bytes);
-    std::memcpy(ubo.mapped, &params, sizeof(params));
-    flush(ctx, staging);
-    flush(ctx, ubo);
-
-    if (!s.arena.create(ctx, 1, 3, 1)) return false;
-    VkDescriptorSet set = s.arena.allocate(ctx, k.set_layout());
-    if (set == VK_NULL_HANDLE) return false;
-    s.arena.write_buffer(ctx, set, 0, kStorage, fto.buf);
-    s.arena.write_buffer(ctx, set, 1, kUniform, ubo.buf, sizeof(Params));
-    s.arena.write_buffer(ctx, set, 2, kStorage, partials.buf);
-    s.arena.write_buffer(ctx, set, 3, kStorage, ffrom.buf);
-
-    if (!s.shot.begin(ctx)) return false;
-    record_uploads(s.shot.cb(), staging,
-                   {{&fto, 0, bytes}, {&ffrom, bytes, bytes}});
-    k.bind(s.shot.cb(), set);
-    vkCmdDispatch(s.shot.cb(), groups, 1, 1);
-    record_readback(s.shot.cb(), partials, staging, part_bytes);
-    if (!s.shot.submit_and_wait(ctx)) return false;
-    invalidate(ctx, staging);
-
-    const float* p = static_cast<const float*>(staging.mapped);
-    double gpu[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-    for (int g = 0; g < groups; ++g) {
-        for (int c = 0; c < 6; ++c) {
-            gpu[c] += p[6 * g + c];
-        }
-    }
-    double mag2 = 0.0;
-    double err2 = 0.0;
-    for (int c = 0; c < 6; ++c) {
-        mag2 += cpu[c] * cpu[c];
-        err2 += (gpu[c] - cpu[c]) * (gpu[c] - cpu[c]);
-    }
-    const double rel = (mag2 > 0.0) ? std::sqrt(err2 / mag2) : std::sqrt(err2);
+    const double rel = rel_err(gpu, ses::dipole_matrix_element(to_d, from_d));
     const bool pass = rel < 1e-4;
     std::printf("dipole <to|r|from> (raw Vulkan): rel err = %.3e  [%s]\n", rel,
                 pass ? "PASS" : "FAIL");
@@ -842,8 +754,8 @@ bool check_dipole(ses_vk::DeviceContext& ctx) {
 }
 
 // fp16 storage codec roundtrip: pack fp32 -> half, unpack half -> fp32. Two
-// dispatches with an EXPLICIT compute-to-compute barrier on the half buffer
-// (read-after-write hazard). Tolerance is fp16 storage precision.
+// dispatches, the second reading what the first wrote. Tolerance is fp16
+// storage precision.
 bool check_fp16_roundtrip(ses_vk::DeviceContext& ctx) {
     const std::size_t n = 4096;
     std::vector<std::complex<double>> src_d(n);
@@ -853,67 +765,21 @@ bool check_fp16_roundtrip(ses_vk::DeviceContext& ctx) {
                                         0.5 * std::cos(0.03 * x)};
     }
     const std::vector<float> src_f = to_rg32f(src_d);
-    const VkDeviceSize fp32_bytes = src_f.size() * sizeof(float);
-    const VkDeviceSize half_bytes = n * sizeof(std::uint32_t);
 
     struct alignas(16) Params {
         std::uint32_t n, pad0, pad1, pad2;
     };
-    ses_vk::Kernel pack;
-    ses_vk::Kernel unpack;
-    ses_vk::Buffer src{}, half{}, dst{}, staging{}, ubo{};
-    Scope s(ctx);
-    s.kernels = {&pack, &unpack};
-    s.buffers = {&src, &half, &dst, &staging, &ubo};
-
-    if (!pack.create(ctx, k_pack_half_spv, k_pack_half_spv_size,
-                     {{0, kStorage}, {1, kUniform}, {6, kStorage}}) ||
-        !unpack.create(ctx, k_unpack_half_spv, k_unpack_half_spv_size,
-                       {{0, kStorage}, {1, kUniform}, {6, kStorage}})) {
-        return false;
-    }
-    if (!ctx.create_device_buffer(fp32_bytes, &src) ||
-        !ctx.create_device_buffer(half_bytes, &half) ||
-        !ctx.create_device_buffer(fp32_bytes, &dst) ||
-        !ctx.create_host_buffer(fp32_bytes,
-                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                &staging) ||
-        !ctx.create_host_buffer(sizeof(Params),
-                                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &ubo)) {
-        return false;
-    }
-    std::memcpy(staging.mapped, src_f.data(), fp32_bytes);
-    const Params params{static_cast<std::uint32_t>(n), 0, 0, 0};
-    std::memcpy(ubo.mapped, &params, sizeof(params));
-    flush(ctx, staging);
-    flush(ctx, ubo);
-
-    if (!s.arena.create(ctx, 2, 4, 2)) return false;
-    VkDescriptorSet pack_set = s.arena.allocate(ctx, pack.set_layout());
-    VkDescriptorSet unpack_set = s.arena.allocate(ctx, unpack.set_layout());
-    if (pack_set == VK_NULL_HANDLE || unpack_set == VK_NULL_HANDLE) {
-        return false;
-    }
-    s.arena.write_buffer(ctx, pack_set, 0, kStorage, src.buf);
-    s.arena.write_buffer(ctx, pack_set, 1, kUniform, ubo.buf, sizeof(Params));
-    s.arena.write_buffer(ctx, pack_set, 6, kStorage, half.buf);
-    s.arena.write_buffer(ctx, unpack_set, 0, kStorage, dst.buf);
-    s.arena.write_buffer(ctx, unpack_set, 1, kUniform, ubo.buf, sizeof(Params));
-    s.arena.write_buffer(ctx, unpack_set, 6, kStorage, half.buf);
-
-    if (!s.shot.begin(ctx)) return false;
-    record_uploads(s.shot.cb(), staging, {{&src, 0, fp32_bytes}});
-    pack.bind(s.shot.cb(), pack_set);
-    dispatch_1d(s.shot.cb(), n);
-    ses_vk::barrier_compute_to_compute(s.shot.cb());
-    unpack.bind(s.shot.cb(), unpack_set);
-    dispatch_1d(s.shot.cb(), n);
-    record_readback(s.shot.cb(), dst, staging, fp32_bytes);
-    if (!s.shot.submit_and_wait(ctx)) return false;
-    invalidate(ctx, staging);
-
-    const float* out = static_cast<const float*>(staging.mapped);
+    KernelFixture fx(ctx);
+    const int src = fx.input(src_f);
+    const int half = fx.storage(n * sizeof(std::uint32_t));
+    const int dst = fx.storage(src_f.size() * sizeof(float));
+    const int ubo = fx.uniform(Params{static_cast<std::uint32_t>(n), 0, 0, 0});
+    fx.pass(k_pack_half_spv,
+            {{0, src}, {1, ubo}, {6, half}}, ses_vk::group_count(n));
+    fx.pass(k_unpack_half_spv,
+            {{0, dst}, {1, ubo}, {6, half}}, ses_vk::group_count(n));
+    const std::vector<float> out = fx.run(dst);
+    if (out.empty()) return false;
     const double max_err = compare_interleaved(out, src_d).max_err;
     const bool pass = max_err < 5e-3;
     std::printf(
@@ -924,21 +790,19 @@ bool check_fp16_roundtrip(ses_vk::DeviceContext& ctx) {
 }
 
 // Radix-2 shared-memory line FFT at a baked N: forward unnormalized DFT of one
-// line vs ses::fft (CPU double). Tol rides N past 256 (1e-3 at the reference):
-// unnormalized magnitudes grow with N, scaling fp32 rounding.
-bool check_line_fft(ses_vk::DeviceContext& ctx, int N, const unsigned char* spv,
-                    std::size_t spv_size) {
+// line vs ses::fft (CPU double). Broadband input of O(1) samples, tol 1e-6 of
+// the largest bin (~ N / 2): fp32 rounding scales with it.
+bool line_fft_matches(ses_vk::DeviceContext& ctx, int N) {
     std::vector<std::complex<double>> line(static_cast<std::size_t>(N));
     for (int i = 0; i < N; ++i) {
         line[static_cast<std::size_t>(i)] =
-            std::complex<double>{std::sin(0.3 * i) + 0.1 * i,
+            std::complex<double>{std::sin(0.3 * i) + static_cast<double>(i) / N,
                                  std::cos(0.7 * i) - 0.2};
     }
     std::vector<std::complex<double>> cpu = line;
     ses::fft(cpu);  // forward, unnormalized -- same convention as the kernel
 
     const std::vector<float> in = to_rg32f(line);
-    const VkDeviceSize bytes = in.size() * sizeof(float);
 
     struct alignas(16) Params {
         std::int32_t mod_a, mul_b, mul_c, stride, n_lines, pad0, pad1, pad2;
@@ -950,49 +814,27 @@ bool check_line_fft(ses_vk::DeviceContext& ctx, int N, const unsigned char* spv,
     params.stride = 1;
     params.n_lines = 1;
 
-    ses_vk::Kernel k;
-    ses_vk::Buffer data{}, staging{}, ubo{};
-    Scope s(ctx);
-    s.kernels = {&k};
-    s.buffers = {&data, &staging, &ubo};
+    KernelFixture fx(ctx);
+    const int data = fx.input(in);
+    const int ubo = fx.uniform(params);
+    const ses_vk::EngineKernels blobs = ses_vk::engine_blobs(N);
+    fx.pass(blobs.fft, {{0, data}, {1, ubo}}, 1);  // one line
+    const std::vector<float> out = fx.run(data);
+    if (out.empty()) return false;
+    const ErrStats cmp = compare_interleaved(out, cpu);
+    const double tol = 1e-6 * cmp.max_mag;
+    const bool pass = cmp.max_err < tol;
+    std::printf("line FFT N=%d (raw Vulkan): max |gpu - cpu| = %.3e (tol %.3e)"
+                "  [%s]\n",
+                N, cmp.max_err, tol, pass ? "PASS" : "FAIL");
+    return pass;
+}
 
-    if (!k.create(ctx, spv, spv_size, {{0, kStorage}, {1, kUniform}})) {
-        return false;
+bool check_line_fft(ses_vk::DeviceContext& ctx) {
+    bool pass = true;
+    for (const int n : {64, 128, 256, 512}) {
+        pass = line_fft_matches(ctx, n) && pass;
     }
-    if (!ctx.create_device_buffer(bytes, &data) ||
-        !ctx.create_host_buffer(bytes,
-                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                &staging) ||
-        !ctx.create_host_buffer(sizeof(Params),
-                                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &ubo)) {
-        return false;
-    }
-    std::memcpy(staging.mapped, in.data(), bytes);
-    std::memcpy(ubo.mapped, &params, sizeof(params));
-    flush(ctx, staging);
-    flush(ctx, ubo);
-
-    if (!s.arena.create(ctx, 1, 1, 1)) return false;
-    VkDescriptorSet set = s.arena.allocate(ctx, k.set_layout());
-    if (set == VK_NULL_HANDLE) return false;
-    s.arena.write_buffer(ctx, set, 0, kStorage, data.buf);
-    s.arena.write_buffer(ctx, set, 1, kUniform, ubo.buf, sizeof(Params));
-
-    if (!s.shot.begin(ctx)) return false;
-    record_uploads(s.shot.cb(), staging, {{&data, 0, bytes}});
-    k.bind(s.shot.cb(), set);
-    vkCmdDispatch(s.shot.cb(), 1, 1, 1);  // n_lines = 1 workgroup
-    record_readback(s.shot.cb(), data, staging, bytes);
-    if (!s.shot.submit_and_wait(ctx)) return false;
-    invalidate(ctx, staging);
-
-    const float* out = static_cast<const float*>(staging.mapped);
-    const double max_err = compare_interleaved(out, cpu).max_err;
-    const double tol = 1e-3 * std::max(1.0, N / 256.0);
-    const bool pass = max_err < tol;
-    std::printf("line FFT N=%d (raw Vulkan): max |gpu - cpu| = %.3e  [%s]\n", N,
-                max_err, pass ? "PASS" : "FAIL");
     return pass;
 }
 
@@ -1031,6 +873,23 @@ ses::SpinLattice neel_lattice() {
         }
     }
     return lat;
+}
+
+// The app reads only bloch(), never state(): the 48 floats a SpinEngine call
+// refreshed vs ses::exact_site_bloch of the CPU state. fp32 tree-sum of 2^16
+// terms: ~1e-5.
+constexpr double kBlochTol = 5e-4;
+
+double bloch_err(const float* gb, const ses::SpinState16& ref) {
+    double worst = 0.0;
+    for (int i = 0; i < ses::kExactSites; ++i) {
+        const ses::Vec3d p = ses::exact_site_bloch(ref, i);
+        const std::size_t o = static_cast<std::size_t>(3 * i);
+        worst = worst_of(worst, gb[o + 0] - p.x);
+        worst = worst_of(worst, gb[o + 1] - p.y);
+        worst = worst_of(worst, gb[o + 2] - p.z);
+    }
+    return worst;
 }
 
 // Exact 2^16 spin gates on GPU (fp32) vs ses.spinexact (fp64): a mixed site-
@@ -1077,52 +936,13 @@ bool check_spin_step(ses_vk::DeviceContext& ctx) {
         }
     }
 
-    const VkDeviceSize bytes = dim * 2 * sizeof(float);
-
-    ses_vk::Kernel site_k, bond_k;
-    ses_vk::Buffer data{}, staging{};
-    std::vector<ses_vk::Buffer> ubos(seq.size());
-    Scope s(ctx);
-    s.kernels = {&site_k, &bond_k};
-    s.buffers = {&data, &staging};
-    for (auto& u : ubos) {
-        s.buffers.push_back(&u);
-    }
-    if (!site_k.create(ctx, k_spin_site_gate_spv, k_spin_site_gate_spv_size,
-                       {{0, kStorage}, {1, kUniform}}) ||
-        !bond_k.create(ctx, k_spin_bond_gate_spv, k_spin_bond_gate_spv_size,
-                       {{0, kStorage}, {1, kUniform}})) {
-        return false;
-    }
-    if (!ctx.create_device_buffer(bytes, &data) ||
-        !ctx.create_host_buffer(bytes,
-                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                &staging)) {
-        return false;
-    }
-    std::memcpy(staging.mapped, in.data(), bytes);
-    flush(ctx, staging);
-
-    const std::uint32_t half_n = static_cast<std::uint32_t>(dim / 2);
-    const std::uint32_t quarter_n = static_cast<std::uint32_t>(dim / 4);
-    const int ng = static_cast<int>(seq.size());
-    if (!s.arena.create(ctx, ng, ng, ng)) {
-        return false;
-    }
-    std::vector<VkDescriptorSet> sets(seq.size(), VK_NULL_HANDLE);
-    for (int gi = 0; gi < ng; ++gi) {
-        const Gate& g = seq[static_cast<std::size_t>(gi)];
-        const std::size_t usz =
-            g.bond ? sizeof(BondParams) : sizeof(SiteParams);
-        if (!ctx.create_host_buffer(usz, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                                    &ubos[static_cast<std::size_t>(gi)])) {
-            return false;
-        }
+    KernelFixture fx(ctx);
+    const int data = fx.input(in);
+    for (const Gate& g : seq) {
         if (g.bond) {
             const ses::BondGate bg = ses::bond_gate_params(g.param);
             BondParams bp{};
-            bp.quarter_n = quarter_n;
+            bp.quarter_n = static_cast<std::uint32_t>(dim / 4);
             bp.site_i = static_cast<std::uint32_t>(g.a);
             bp.site_j = static_cast<std::uint32_t>(g.b);
             bp.gate[0] = static_cast<float>(bg.phase.real());
@@ -1131,13 +951,13 @@ bool check_spin_step(ses_vk::DeviceContext& ctx) {
             bp.gate[3] = static_cast<float>(bg.diag.imag());
             bp.off4[0] = static_cast<float>(bg.off.real());
             bp.off4[1] = static_cast<float>(bg.off.imag());
-            std::memcpy(ubos[static_cast<std::size_t>(gi)].mapped, &bp,
-                        sizeof(bp));
+            fx.pass(k_spin_bond_gate_spv, {{0, data}, {1, fx.uniform(bp)}},
+                    ses_vk::group_count(bp.quarter_n));
         } else {
             const ses::SiteGate sg =
                 ses::site_gate_matrix(g.nx, g.ny, g.nz, g.param);
             SiteParams sp{};
-            sp.half_n = half_n;
+            sp.half_n = static_cast<std::uint32_t>(dim / 2);
             sp.site = static_cast<std::uint32_t>(g.a);
             sp.row0[0] = static_cast<float>(sg.a00.real());
             sp.row0[1] = static_cast<float>(sg.a00.imag());
@@ -1147,43 +967,12 @@ bool check_spin_step(ses_vk::DeviceContext& ctx) {
             sp.row1[1] = static_cast<float>(sg.a10.imag());
             sp.row1[2] = static_cast<float>(sg.a11.real());
             sp.row1[3] = static_cast<float>(sg.a11.imag());
-            std::memcpy(ubos[static_cast<std::size_t>(gi)].mapped, &sp,
-                        sizeof(sp));
+            fx.pass(k_spin_site_gate_spv, {{0, data}, {1, fx.uniform(sp)}},
+                    ses_vk::group_count(sp.half_n));
         }
-        flush(ctx, ubos[static_cast<std::size_t>(gi)]);
-        sets[static_cast<std::size_t>(gi)] = s.arena.allocate(
-            ctx, g.bond ? bond_k.set_layout() : site_k.set_layout());
-        if (sets[static_cast<std::size_t>(gi)] == VK_NULL_HANDLE) {
-            return false;
-        }
-        s.arena.write_buffer(ctx, sets[static_cast<std::size_t>(gi)], 0,
-                             kStorage, data.buf);
-        s.arena.write_buffer(ctx, sets[static_cast<std::size_t>(gi)], 1,
-                             kUniform, ubos[static_cast<std::size_t>(gi)].buf,
-                             usz);
     }
-
-    if (!s.shot.begin(ctx)) {
-        return false;
-    }
-    record_uploads(s.shot.cb(), staging, {{&data, 0, bytes}});
-    for (int gi = 0; gi < ng; ++gi) {
-        if (gi > 0) {
-            ses_vk::barrier_compute_to_compute(s.shot.cb());
-        }
-        const Gate& g = seq[static_cast<std::size_t>(gi)];
-        ses_vk::Kernel& k = g.bond ? bond_k : site_k;
-        k.bind(s.shot.cb(), sets[static_cast<std::size_t>(gi)]);
-        const std::uint32_t items = g.bond ? quarter_n : half_n;
-        dispatch_1d(s.shot.cb(), items);
-    }
-    record_readback(s.shot.cb(), data, staging, bytes);
-    if (!s.shot.submit_and_wait(ctx)) {
-        return false;
-    }
-    invalidate(ctx, staging);
-
-    const float* out = static_cast<const float*>(staging.mapped);
+    const std::vector<float> out = fx.run(data);
+    if (out.empty()) return false;
     const double max_err = compare_interleaved(out, cpu.c).max_err;
     // fp32 unitary gates: per-amplitude error is round-off x gate count.
     const double tol = 1e-5 * static_cast<double>(seq.size()) + 1e-6;
@@ -1213,9 +1002,14 @@ bool check_spin_engine_step(ses_vk::DeviceContext& ctx) {
     }
     eng.set_params(bx, by, bz, jj, dt);
     ses::SpinState16 boot = ses::exact_from_product(lat);
-    eng.upload(boot.c);
-    eng.step(steps);
-    eng.download_state();  // step() reads back only Bloch now; pull the full state
+    if (!eng.upload(boot.c) || !eng.step(steps)) {
+        return fail("spin engine step", "batch");
+    }
+    const double b_err = bloch_err(eng.bloch(), cpu);
+    // step() reads back only Bloch
+    if (!eng.download_state()) {
+        return fail("spin engine step", "download");
+    }
     const float* out = eng.state();
     const double max_err = compare_interleaved(out, cpu.c).max_err;
     double norm = 0.0;
@@ -1225,10 +1019,11 @@ bool check_spin_engine_step(ses_vk::DeviceContext& ctx) {
     }
     eng.destroy();
     // fp32 over 40 steps: per-amplitude error stays ~1e-4.
-    const bool pass = max_err < 2e-4 && std::abs(norm - 1.0) < 1e-3;
+    const bool pass = max_err < 2e-4 && std::abs(norm - 1.0) < 1e-3 &&
+                      b_err < kBlochTol;
     std::printf("spin engine %d steps (raw Vulkan, 2^16): max |gpu - cpu| = "
-                "%.3e, norm %.6f  [%s]\n",
-                steps, max_err, norm, pass ? "PASS" : "FAIL");
+                "%.3e, norm %.6f, bloch %.3e  [%s]\n",
+                steps, max_err, norm, b_err, pass ? "PASS" : "FAIL");
     return pass;
 }
 
@@ -1246,19 +1041,13 @@ bool check_spin_bloch(ses_vk::DeviceContext& ctx) {
         std::printf("spin bloch: init FAIL\n");
         return false;
     }
-    eng.upload(st.c);  // upload folds a reduce -> bloch() reflects this state
-    const float* gb = eng.bloch();
-    double max_err = 0.0;
-    for (int i = 0; i < ses::kExactSites; ++i) {
-        const ses::Vec3d p = ses::exact_site_bloch(st, i);
-        const std::size_t o = static_cast<std::size_t>(3 * i);
-        max_err = std::max(max_err, std::abs(gb[o + 0] - p.x));
-        max_err = std::max(max_err, std::abs(gb[o + 1] - p.y));
-        max_err = std::max(max_err, std::abs(gb[o + 2] - p.z));
+    // upload folds a reduce -> bloch() reflects this state
+    if (!eng.upload(st.c)) {
+        return fail("spin bloch", "upload");
     }
+    const double max_err = bloch_err(eng.bloch(), st);
     eng.destroy();
-    // fp32 tree-sum of 2^16 terms vs fp64: absolute error stays ~1e-5.
-    const bool pass = max_err < 5e-4;
+    const bool pass = max_err < kBlochTol;
     std::printf("spin bloch reduce (raw Vulkan, 16 sites): max |gpu - cpu| = "
                 "%.3e  [%s]\n",
                 max_err, pass ? "PASS" : "FAIL");
@@ -1306,58 +1095,14 @@ bool check_spin_fused_gate(ses_vk::DeviceContext& ctx) {
                     << (4u * b);
     }
 
-    const VkDeviceSize sbytes = dim * 2 * sizeof(float);
-    const VkDeviceSize gbytes = gm.size() * sizeof(float);
-    ses_vk::Kernel fk;
-    ses_vk::Buffer data{}, staging{}, gmat{}, ubo{};
-    Scope s(ctx);
-    s.kernels = {&fk};
-    s.buffers = {&data, &staging, &gmat, &ubo};
-    if (!fk.create(ctx, k_spin_fused_gate_spv, k_spin_fused_gate_spv_size,
-                   {{0, kStorage}, {1, kStorage}, {2, kUniform}})) {
-        return false;
-    }
-    if (!ctx.create_device_buffer(sbytes, &data) ||
-        !ctx.create_host_buffer(sbytes,
-                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                &staging) ||
-        !ctx.create_host_buffer(gbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                                &gmat) ||
-        !ctx.create_host_buffer(sizeof(FusedParams),
-                                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &ubo)) {
-        return false;
-    }
-    std::memcpy(staging.mapped, in.data(), sbytes);
-    flush(ctx, staging);
-    std::memcpy(gmat.mapped, gm.data(), gbytes);
-    flush(ctx, gmat);
-    std::memcpy(ubo.mapped, &fp, sizeof(fp));
-    flush(ctx, ubo);
-    if (!s.arena.create(ctx, 1, 2, 1)) {
-        return false;
-    }
-    VkDescriptorSet set = s.arena.allocate(ctx, fk.set_layout());
-    if (set == VK_NULL_HANDLE) {
-        return false;
-    }
-    s.arena.write_buffer(ctx, set, 0, kStorage, data.buf);
-    s.arena.write_buffer(ctx, set, 1, kStorage, gmat.buf, gbytes);
-    s.arena.write_buffer(ctx, set, 2, kUniform, ubo.buf, sizeof(FusedParams));
-
-    if (!s.shot.begin(ctx)) {
-        return false;
-    }
-    record_uploads(s.shot.cb(), staging, {{&data, 0, sbytes}});
-    fk.bind(s.shot.cb(), set);
-    dispatch_1d(s.shot.cb(), fp.n_orbits, ses_vk::kFusedWorkgroup);
-    record_readback(s.shot.cb(), data, staging, sbytes);
-    if (!s.shot.submit_and_wait(ctx)) {
-        return false;
-    }
-    invalidate(ctx, staging);
-
-    const float* out = static_cast<const float*>(staging.mapped);
+    KernelFixture fx(ctx);
+    const int data = fx.input(in);
+    const int gmat = fx.input(gm);
+    const int ubo = fx.uniform(fp);
+    fx.pass(k_spin_fused_gate_spv, {{0, data}, {1, gmat}, {2, ubo}},
+            ses_vk::group_count(fp.n_orbits, ses_vk::kFusedWorkgroup));
+    const std::vector<float> out = fx.run(data);
+    if (out.empty()) return false;
     const double max_err = compare_interleaved(out, cpu.c).max_err;
     const bool pass = max_err < 1e-5;
     std::printf("spin fused gate k=%zu (raw Vulkan, 2^16): max |gpu - cpu| = "
@@ -1366,88 +1111,57 @@ bool check_spin_fused_gate(ses_vk::DeviceContext& ctx) {
     return pass;
 }
 
-// GPU qubit relabel (spin_permute.comp) vs CPU ses::permute_qubits, using the
-// lattice transpose -- the local/global reorder pass (no runtime user yet).
+// GPU qubit relabel (spin_permute.comp) vs CPU ses::permute_qubits -- the
+// local/global reorder pass (no runtime user yet). The transpose is its own
+// inverse; only the 3-cycle tells perm from perm^-1.
 bool check_spin_permute(ses_vk::DeviceContext& ctx) {
     struct alignas(16) PermParams {
         std::uint32_t n, plo, phi, n_sites;
     };
     const std::size_t dim = ses::kExactDim;
-    const std::vector<int> perm = ses::lattice_transpose_perm();
+    const std::vector<int> transpose = ses::lattice_transpose_perm();
+    std::vector<int> cycled = transpose;  // sites 0, 5, 10 are fixed by it
+    cycled[0] = 5;
+    cycled[5] = 10;
+    cycled[10] = 0;
 
     ses::SpinState16 st;
     st.c = test_state(dim, /*normalize=*/false);
-    const ses::SpinState16 cpu = ses::permute_qubits(st, perm);
-
     const std::vector<float> in = to_rg32f(st.c);
-    PermParams pp{};
-    pp.n = static_cast<std::uint32_t>(dim);
-    pp.n_sites = static_cast<std::uint32_t>(ses::kExactSites);
-    for (int b = 0; b < 8; ++b) {
-        pp.plo |= (static_cast<std::uint32_t>(perm[static_cast<std::size_t>(b)])
-                   & 0xFu)
-                  << (4u * static_cast<std::uint32_t>(b));
-    }
-    for (int b = 8; b < 16; ++b) {
-        pp.phi |= (static_cast<std::uint32_t>(perm[static_cast<std::size_t>(b)])
-                   & 0xFu)
-                  << (4u * static_cast<std::uint32_t>(b - 8));
-    }
 
-    const VkDeviceSize bytes = dim * 2 * sizeof(float);
-    ses_vk::Kernel pk;
-    ses_vk::Buffer src{}, dst{}, staging{}, ubo{};
-    Scope s(ctx);
-    s.kernels = {&pk};
-    s.buffers = {&src, &dst, &staging, &ubo};
-    if (!pk.create(ctx, k_spin_permute_spv, k_spin_permute_spv_size,
-                   {{0, kStorage}, {1, kStorage}, {2, kUniform}})) {
-        return false;
-    }
-    if (!ctx.create_device_buffer(bytes, &src) ||
-        !ctx.create_device_buffer(bytes, &dst) ||
-        !ctx.create_host_buffer(bytes,
-                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                &staging) ||
-        !ctx.create_host_buffer(sizeof(PermParams),
-                                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &ubo)) {
-        return false;
-    }
-    std::memcpy(staging.mapped, in.data(), bytes);
-    flush(ctx, staging);
-    std::memcpy(ubo.mapped, &pp, sizeof(pp));
-    flush(ctx, ubo);
-    if (!s.arena.create(ctx, 1, 2, 1)) {
-        return false;
-    }
-    VkDescriptorSet set = s.arena.allocate(ctx, pk.set_layout());
-    if (set == VK_NULL_HANDLE) {
-        return false;
-    }
-    s.arena.write_buffer(ctx, set, 0, kStorage, src.buf);
-    s.arena.write_buffer(ctx, set, 1, kStorage, dst.buf);
-    s.arena.write_buffer(ctx, set, 2, kUniform, ubo.buf, sizeof(PermParams));
+    struct Case {
+        const char* label;
+        std::vector<int> perm;
+    };
+    const Case cases[] = {{"transpose", transpose},
+                          {"transpose + 3-cycle", cycled}};
+    bool all_pass = true;
+    for (const Case& c : cases) {
+        const ses::SpinState16 cpu = ses::permute_qubits(st, c.perm);
+        PermParams pp{};
+        pp.n = static_cast<std::uint32_t>(dim);
+        pp.n_sites = static_cast<std::uint32_t>(ses::kExactSites);
+        for (std::uint32_t b = 0; b < pp.n_sites; ++b) {
+            const std::uint32_t to = static_cast<std::uint32_t>(c.perm[b]) & 0xFu;
+            (b < 8 ? pp.plo : pp.phi) |= to << (4u * (b % 8u));
+        }
 
-    if (!s.shot.begin(ctx)) {
-        return false;
+        KernelFixture fx(ctx);
+        const int src = fx.input(in);
+        const int dst = fx.storage(in.size() * sizeof(float));
+        const int ubo = fx.uniform(pp);
+        fx.pass(k_spin_permute_spv,
+                {{0, src}, {1, dst}, {2, ubo}}, ses_vk::group_count(pp.n));
+        const std::vector<float> out = fx.run(dst);
+        if (out.empty()) return false;
+        const double max_err = compare_interleaved(out, cpu.c).max_err;
+        const bool pass = max_err < 1e-6;  // exact data move, fp32 input round-off
+        std::printf("spin permute (raw Vulkan, 2^16 %s): max |gpu - cpu| = "
+                    "%.3e  [%s]\n",
+                    c.label, max_err, pass ? "PASS" : "FAIL");
+        all_pass = all_pass && pass;
     }
-    record_uploads(s.shot.cb(), staging, {{&src, 0, bytes}});
-    pk.bind(s.shot.cb(), set);
-    dispatch_1d(s.shot.cb(), pp.n);
-    record_readback(s.shot.cb(), dst, staging, bytes);
-    if (!s.shot.submit_and_wait(ctx)) {
-        return false;
-    }
-    invalidate(ctx, staging);
-
-    const float* out = static_cast<const float*>(staging.mapped);
-    const double max_err = compare_interleaved(out, cpu.c).max_err;
-    const bool pass = max_err < 1e-6;  // exact data move, only fp32 input round-off
-    std::printf("spin permute (raw Vulkan, 2^16 transpose): max |gpu - cpu| = "
-                "%.3e  [%s]\n",
-                max_err, pass ? "PASS" : "FAIL");
-    return pass;
+    return all_pass;
 }
 
 // GPU mean-field Heisenberg (SpinMeanFieldEngine) vs CPU ses::spinlattice_step
@@ -1497,13 +1211,11 @@ bool check_spin_mf(ses_vk::DeviceContext& ctx) {
         up[static_cast<std::size_t>(i)] = lat.s[static_cast<std::size_t>(i)].up;
         dn[static_cast<std::size_t>(i)] = lat.s[static_cast<std::size_t>(i)].dn;
     }
-    eng.upload(up, dn);
-    eng.step(nsteps);
-    const float* gb = eng.bloch();
-    double max_err = 0.0;
-    for (int i = 0; i < 3 * ns; ++i) {
-        max_err = std::max(max_err, std::abs(gb[i] - cb[i]));
+    if (!eng.upload(up, dn) || !eng.step(nsteps)) {
+        return fail("spin mean-field", "batch");
     }
+    const float* gb = eng.bloch();
+    const double max_err = max_abs_diff(gb, cb, 3 * ns);
     eng.destroy();
     // fp32 mean-field (trig + normalize per step): per-component error ~1e-4.
     const bool pass = max_err < 3e-3;
@@ -1631,8 +1343,7 @@ bool check_spin_mf_poles(ses_vk::DeviceContext& ctx) {
 bool check_spin_chebyshev_order(ses_vk::DeviceContext&) {
     bool all_pass = true;
     for (const double alpha : {1e-9, 0.6, 2.4, 9.6, 40.0, 200.0}) {
-        const int full =
-            static_cast<int>(std::ceil(alpha)) + ses::kChebTailPad;
+        const int full = ses::chebyshev_order(alpha);
         const std::vector<double> j = ses::chebyshev_bessel_j(full, alpha);
         const int k = ses_vk::chebyshev_fp32_order(j);
         double tail = 0.0;
@@ -1737,38 +1448,68 @@ bool check_spin_mf_measure(ses_vk::DeviceContext& ctx) {
         up[static_cast<std::size_t>(i)] = lat.s[static_cast<std::size_t>(i)].up;
         dn[static_cast<std::size_t>(i)] = lat.s[static_cast<std::size_t>(i)].dn;
     }
-    eng.upload(up, dn);
-    eng.measure(n0, n1, n2, u);
-    const float* gb = eng.bloch();
-    double max_err = 0.0;
-    for (int i = 0; i < 3 * ns; ++i) {
-        max_err = std::max(max_err, std::abs(gb[i] - cb[i]));
+    if (!eng.upload(up, dn) || !eng.measure(n0, n1, n2, u)) {
+        return fail("spin mf measure", "measure");
     }
+    const double max_err = max_abs_diff(eng.bloch(), cb, 3 * ns);
+    // B = J = alpha = 0: a step only re-reads bloch() from the stored spinors,
+    // so this sees whether the collapse reached them.
+    if (!eng.step(1)) {
+        return fail("spin mf measure", "idle step");
+    }
+    const double stored_err = max_abs_diff(eng.bloch(), cb, 3 * ns);
     eng.destroy();
-    const bool pass = max_err < 1e-5;
+    const bool pass = max_err < 1e-5 && stored_err < 1e-5;
     std::printf("spin mf measure (raw Vulkan, %d sites): max |gpu - cpu| = "
-                "%.3e  [%s]\n",
-                ns, max_err, pass ? "PASS" : "FAIL");
+                "%.3e, after an idle step %.3e  [%s]\n",
+                ns, max_err, stored_err, pass ? "PASS" : "FAIL");
     return pass;
 }
 
-// GPU exact projective measurement (rotate n->z, Born-sample a basis state,
-// collapse, rotate back). Oracle uses idempotence: a B-hat eigenstate product
-// (sites 0,5 anti-aligned, rest aligned) is |m0> in the B-hat basis, so
-// measuring must return m0 and leave the state unchanged.
-bool check_spin_measure_exact(ses_vk::DeviceContext& ctx) {
-    const double n0 = 0.36, n1 = -0.48, n2 = 0.8;  // unit axis
+// Product state |m> of the n-axis basis: site i is -n where bit i is set.
+ses::SpinState16 axis_basis_state(ses::Vec3d n, std::uint32_t m) {
     ses::SpinLattice lat;
     lat.nx = ses::kExactSide;
     lat.ny = ses::kExactSide;
     lat.s.resize(ses::kExactSites);
     for (int i = 0; i < ses::kExactSites; ++i) {
-        const double s = (i == 0 || i == 5) ? -1.0 : 1.0;  // bits 0,5 -> down
+        const double s = ((m >> i) & 1u) != 0 ? -1.0 : 1.0;
         lat.s[static_cast<std::size_t>(i)] =
-            ses::spinor_from_bloch(s * n0, s * n1, s * n2);
+            ses::spinor_from_bloch(s * n.x, s * n.y, s * n.z);
     }
-    ses::SpinState16 st = ses::exact_from_product(lat);
-    const std::uint32_t m_expect = (1u << 0) | (1u << 5);  // = 33
+    return ses::exact_from_product(lat);
+}
+
+// GPU exact projective measurement (rotate n->z, Born-sample a basis state,
+// collapse, rotate back). An n-basis product |33> must come back unchanged;
+// an entangled superposition of n-basis products must land on the one whose
+// CDF interval holds u. States compare up to a global phase.
+bool check_spin_measure_exact(ses_vk::DeviceContext& ctx) {
+    const ses::Vec3d n{0.36, -0.48, 0.8};  // unit axis
+    const std::uint32_t m_expect = 33;
+    const ses::SpinState16 st = axis_basis_state(n, m_expect);
+
+    // CDF {0.15, 0.35, 0.75, 1}: 300 and 301 share one 256-amplitude chunk of
+    // the sampler, 40000 is the mode.
+    struct Branch {
+        std::uint32_t m;
+        double weight;
+        double u;  // a draw inside its CDF interval
+    };
+    constexpr Branch kBranches[] = {{300, 0.15, 0.07},
+                                    {301, 0.20, 0.25},
+                                    {40000, 0.40, 0.55},
+                                    {65534, 0.25, 0.90}};
+    ses::SpinState16 mixed;
+    mixed.c.assign(ses::kExactDim, {});
+    for (const Branch& b : kBranches) {
+        const std::complex<double> w =
+            std::polar(std::sqrt(b.weight), 0.7 * static_cast<double>(b.m % 7));
+        const ses::SpinState16 s = axis_basis_state(n, b.m);
+        for (std::size_t k = 0; k < s.c.size(); ++k) {
+            mixed.c[k] += w * s.c[k];
+        }
+    }
 
     ses_vk::SpinEngine eng;
     if (!eng.initialize(ctx)) {
@@ -1776,39 +1517,45 @@ bool check_spin_measure_exact(ses_vk::DeviceContext& ctx) {
         return false;
     }
     eng.set_params(0.0, 0.0, 0.0, 0.0, 0.05);
-    eng.upload(st.c);
-    const std::optional<std::uint32_t> m = eng.measure_exact(n0, n1, n2, 0.5);
-    eng.download_state();
-    const float* out = eng.state();
-    // Collapse fixes only the amplitudes up to a global phase, so compare
-    // magnitudes (phase-invariant): the eigenstate measurement is idempotent.
-    double max_err = 0.0;
-    for (std::size_t k = 0; k < eng.dim(); ++k) {
-        const double mag = std::hypot(out[2 * k], out[2 * k + 1]);
-        max_err = std::max(max_err, std::abs(mag - std::abs(st.c[k])));
-    }
+    const auto lands_on = [&](const ses::SpinState16& in, double u,
+                              std::uint32_t want) {
+        const ses::SpinState16 ref = axis_basis_state(n, want);
+        if (!eng.upload(in.c)) {
+            return fail("spin measure exact", "upload");
+        }
+        const std::optional<std::uint32_t> m =
+            eng.measure_exact(n.x, n.y, n.z, u);
+        const double b_err = bloch_err(eng.bloch(), ref);
+        if (!eng.download_state()) {
+            return fail("spin measure exact", "download");
+        }
+        const float* out = eng.state();
+        double amp_err = 0.0;
+        std::complex<double> ov{};
+        for (std::size_t k = 0; k < eng.dim(); ++k) {
+            const std::complex<double> z{out[2 * k], out[2 * k + 1]};
+            amp_err = worst_of(amp_err, std::abs(z) - std::abs(ref.c[k]));
+            ov += std::conj(ref.c[k]) * z;
+        }
+        const bool ok = m.has_value() && *m == want && amp_err < 1e-4 &&
+                        std::abs(ov) > 1.0 - 1e-4 && b_err < kBlochTol;
+        std::printf("spin measure exact (raw Vulkan, 2^16): u=%.2f m=%u (want "
+                    "%u), |amp| err = %.3e, 1 - |overlap| = %.3e, bloch %.3e  "
+                    "[%s]\n",
+                    u, m.value_or(0xffffffffu), want, amp_err,
+                    1.0 - std::abs(ov), b_err, ok ? "PASS" : "FAIL");
+        return ok;
+    };
     // Top-of-CDF draw: 1 - 2^-26 is in [0, 1) in double and narrows to 1.0f
     // in float, exercising the shader clamp so it collapses onto 33, never 65535u.
     constexpr double kTopU = 1.0 - (1.0 / 67108864.0);  // 1 - 2^-26
     static_assert(kTopU < 1.0 && static_cast<float>(kTopU) == 1.0f);
-    eng.upload(st.c);
-    const std::optional<std::uint32_t> m_top =
-        eng.measure_exact(n0, n1, n2, kTopU);
-    eng.download_state();
-    const float* out_top = eng.state();
-    double max_err_top = 0.0;
-    for (std::size_t k = 0; k < eng.dim(); ++k) {
-        const double mag = std::hypot(out_top[2 * k], out_top[2 * k + 1]);
-        max_err_top = std::max(max_err_top, std::abs(mag - std::abs(st.c[k])));
+    bool pass = lands_on(st, 0.5, m_expect);
+    pass = lands_on(st, kTopU, m_expect) && pass;
+    for (const Branch& b : kBranches) {
+        pass = lands_on(mixed, b.u, b.m) && pass;
     }
     eng.destroy();
-    const bool pass = m.has_value() && *m == m_expect && max_err < 1e-4 &&
-                      m_top.has_value() && *m_top == m_expect &&
-                      max_err_top < 1e-4;
-    std::printf("spin measure exact (raw Vulkan, 2^16): m=%u top=%u (want %u), "
-                "idempotent |amp| err = %.3e / %.3e  [%s]\n",
-                m.value_or(0xffffffffu), m_top.value_or(0xffffffffu), m_expect,
-                max_err, max_err_top, pass ? "PASS" : "FAIL");
     return pass;
 }
 
@@ -1845,61 +1592,15 @@ bool check_spin_hamiltonian(ses_vk::DeviceContext& ctx) {
     hp.n = static_cast<std::uint32_t>(dim);
     hp.n_sites = static_cast<std::uint32_t>(ses::kExactSites);
 
-    const VkDeviceSize bytes = dim * 2 * sizeof(float);
-    ses_vk::Kernel hk;
-    ses_vk::Buffer inbuf{}, outbuf{}, staging{}, bondbuf{}, ubo{};
-    Scope s(ctx);
-    s.kernels = {&hk};
-    s.buffers = {&inbuf, &outbuf, &staging, &bondbuf, &ubo};
-    if (!hk.create(ctx, k_spin_hamiltonian_spv, k_spin_hamiltonian_spv_size,
-                   {{0, kStorage}, {1, kStorage}, {2, kStorage},
-                    {3, kUniform}})) {
-        return false;
-    }
-    if (!ctx.create_device_buffer(bytes, &inbuf) ||
-        !ctx.create_device_buffer(bytes, &outbuf) ||
-        !ctx.create_host_buffer(bytes,
-                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                &staging) ||
-        !ctx.create_host_buffer(bflat.size() * sizeof(std::uint32_t),
-                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &bondbuf) ||
-        !ctx.create_host_buffer(sizeof(HParams),
-                                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &ubo)) {
-        return false;
-    }
-    std::memcpy(staging.mapped, fin.data(), bytes);
-    flush(ctx, staging);
-    std::memcpy(bondbuf.mapped, bflat.data(),
-                bflat.size() * sizeof(std::uint32_t));
-    flush(ctx, bondbuf);
-    std::memcpy(ubo.mapped, &hp, sizeof(hp));
-    flush(ctx, ubo);
-    if (!s.arena.create(ctx, 1, 3, 1)) {
-        return false;
-    }
-    VkDescriptorSet set = s.arena.allocate(ctx, hk.set_layout());
-    if (set == VK_NULL_HANDLE) {
-        return false;
-    }
-    s.arena.write_buffer(ctx, set, 0, kStorage, inbuf.buf);
-    s.arena.write_buffer(ctx, set, 1, kStorage, outbuf.buf);
-    s.arena.write_buffer(ctx, set, 2, kStorage, bondbuf.buf);
-    s.arena.write_buffer(ctx, set, 3, kUniform, ubo.buf, sizeof(HParams));
-
-    if (!s.shot.begin(ctx)) {
-        return false;
-    }
-    record_uploads(s.shot.cb(), staging, {{&inbuf, 0, bytes}});
-    hk.bind(s.shot.cb(), set);
-    dispatch_1d(s.shot.cb(), dim);
-    record_readback(s.shot.cb(), outbuf, staging, bytes);
-    if (!s.shot.submit_and_wait(ctx)) {
-        return false;
-    }
-    invalidate(ctx, staging);
-
-    const float* out = static_cast<const float*>(staging.mapped);
+    KernelFixture fx(ctx);
+    const int psi = fx.input(fin);
+    const int hpsi = fx.storage(fin.size() * sizeof(float));
+    const int bonds = fx.input(bflat);
+    const int ubo = fx.uniform(hp);
+    fx.pass(k_spin_hamiltonian_spv, {{0, psi}, {1, hpsi}, {2, bonds}, {3, ubo}},
+            ses_vk::group_count(dim));
+    const std::vector<float> out = fx.run(hpsi);
+    if (out.empty()) return false;
     const double max_err = compare_interleaved(out, cpu.c).max_err;
     const bool pass = max_err < 1e-5;
     std::printf("spin hamiltonian H*psi (raw Vulkan, 2^16): max |gpu - cpu| = "
@@ -1926,13 +1627,16 @@ bool check_spin_chebyshev(ses_vk::DeviceContext& ctx) {
     double worst_err = 0.0;
     double worst_inv = 0.0;
     double worst_norm_err = 0.0;
+    double worst_bloch = 0.0;
     for (const double dt : {0.2, 0.8}) {
         ses::SpinState16 ref = st;
         ses::chebyshev_evolve(ref, bx, by, bz, jj, dt);
         eng.set_params(bx, by, bz, jj, dt);
-        eng.upload(st.c);
-        eng.chebyshev_step(dt);
-        eng.download_state();
+        if (!eng.upload(st.c) || !eng.chebyshev_step(dt) ||
+            !eng.download_state()) {
+            return fail("spin chebyshev", "forward batch");
+        }
+        worst_bloch = worst_of(worst_bloch, bloch_err(eng.bloch(), ref));
         const float* out = eng.state();
         worst_err = std::max(worst_err, compare_interleaved(out, ref.c).max_err);
         double norm = 0.0;
@@ -1940,18 +1644,23 @@ bool check_spin_chebyshev(ses_vk::DeviceContext& ctx) {
             norm += static_cast<double>(out[2 * m]) * out[2 * m] +
                     static_cast<double>(out[2 * m + 1]) * out[2 * m + 1];
         }
-        worst_norm_err = std::max(worst_norm_err, std::abs(norm - 1.0));
-        eng.chebyshev_step(-dt);
-        eng.download_state();
+        worst_norm_err = worst_of(worst_norm_err, norm - 1.0);
+        if (!eng.chebyshev_step(-dt) || !eng.download_state()) {
+            return fail("spin chebyshev", "inverse batch");
+        }
+        worst_bloch = worst_of(worst_bloch, bloch_err(eng.bloch(), st));
         worst_inv =
             std::max(worst_inv, compare_interleaved(eng.state(), st.c).max_err);
     }
     eng.destroy();
     const bool pass =
-        worst_err < 2e-3 && worst_norm_err < 1e-3 && worst_inv < 2e-3;
+        worst_err < 2e-3 && worst_norm_err < 1e-3 && worst_inv < 2e-3 &&
+        worst_bloch < kBlochTol;
     std::printf("spin chebyshev exp(-iHt) (raw Vulkan, 2^16, dt=0.2,0.8): max "
-                "|gpu - cpu| = %.3e, inv = %.3e, |norm - 1| = %.3e  [%s]\n",
-                worst_err, worst_inv, worst_norm_err, pass ? "PASS" : "FAIL");
+                "|gpu - cpu| = %.3e, inv = %.3e, |norm - 1| = %.3e, bloch "
+                "%.3e  [%s]\n",
+                worst_err, worst_inv, worst_norm_err, worst_bloch,
+                pass ? "PASS" : "FAIL");
     return pass;
 }
 
@@ -1976,7 +1685,6 @@ bool check_fft3(ses_vk::DeviceContext& ctx) {
     ses::fft(cpu);  // 3-D forward, x/y/z line FFTs (same convention)
 
     const std::vector<float> in = to_rg32f(original.data());
-    const VkDeviceSize bytes = in.size() * sizeof(float);
 
     struct alignas(16) AxisParams {
         std::int32_t mod_a, mul_b, mul_c, stride, n_lines, p0, p1, p2;
@@ -1990,73 +1698,24 @@ bool check_fft3(ses_vk::DeviceContext& ctx) {
         {nx * ny, 1, 0, nx * ny, nx * ny, 0, 0, 0},  // z-lines
     };
 
-    ses_vk::Kernel k;
-    ses_vk::Buffer data{}, staging{}, ubo0{}, ubo1{}, ubo2{};
-    ses_vk::Buffer* ubos[3] = {&ubo0, &ubo1, &ubo2};
-    Scope s(ctx);
-    s.kernels = {&k};
-    s.buffers = {&data, &staging, &ubo0, &ubo1, &ubo2};
-
-    if (!k.create(ctx, k_fft_line8_spv, k_fft_line8_spv_size,
-                  {{0, kStorage}, {1, kUniform}})) {
-        return false;
+    KernelFixture fx(ctx);
+    const int data = fx.input(in);
+    const ses_vk::EngineKernels blobs = ses_vk::engine_blobs(nx);
+    for (const AxisParams& ax_params : axp) {
+        fx.pass(blobs.fft, {{0, data}, {1, fx.uniform(ax_params)}},
+                static_cast<std::uint32_t>(ax_params.n_lines));
     }
-    if (!ctx.create_device_buffer(bytes, &data) ||
-        !ctx.create_host_buffer(bytes,
-                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                &staging)) {
-        return false;
-    }
-    for (int a = 0; a < 3; ++a) {
-        if (!ctx.create_host_buffer(sizeof(AxisParams),
-                                    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                                    ubos[a])) {
-            return false;
-        }
-        std::memcpy(ubos[a]->mapped, &axp[a], sizeof(AxisParams));
-        flush(ctx, *ubos[a]);
-    }
-    std::memcpy(staging.mapped, in.data(), bytes);
-    flush(ctx, staging);
-
-    if (!s.arena.create(ctx, 3, 3, 3)) return false;
-    VkDescriptorSet sets[3] = {};
-    for (int a = 0; a < 3; ++a) {
-        sets[a] = s.arena.allocate(ctx, k.set_layout());
-        if (sets[a] == VK_NULL_HANDLE) return false;
-        s.arena.write_buffer(ctx, sets[a], 0, kStorage, data.buf);
-        s.arena.write_buffer(ctx, sets[a], 1, kUniform, ubos[a]->buf,
-                             sizeof(AxisParams));
-    }
-
-    if (!s.shot.begin(ctx)) return false;
-    record_uploads(s.shot.cb(), staging, {{&data, 0, bytes}});
-    for (int a = 0; a < 3; ++a) {
-        if (a > 0) {
-            ses_vk::barrier_compute_to_compute(s.shot.cb());
-        }
-        k.bind(s.shot.cb(), sets[a]);
-        vkCmdDispatch(s.shot.cb(), static_cast<std::uint32_t>(axp[a].n_lines),
-                      1, 1);
-    }
-    record_readback(s.shot.cb(), data, staging, bytes);
-    if (!s.shot.submit_and_wait(ctx)) return false;
-    invalidate(ctx, staging);
-
-    const float* out = static_cast<const float*>(staging.mapped);
+    const std::vector<float> out = fx.run(data);
+    if (out.empty()) return false;
     const ErrStats cmp = compare_interleaved(out, cpu.data());
     const double max_err = cmp.max_err;
-    const double tol = cmp.tol(1e-3, 1e-5);
+    const double tol = cmp.tol();
     const bool pass = max_err < tol;
     std::printf(
         "fft3 8x8x8 (raw Vulkan): max |gpu - cpu| = %.3e (tol %.3e)  [%s]\n",
         max_err, tol, pass ? "PASS" : "FAIL");
     return pass;
 }
-
-// 8^3 blob set = the engine registry itself (single source: engine_blobs.ixx).
-ses_vk::EngineKernels engine_blobs_8() { return ses_vk::engine_blobs(8); }
 
 // One production Strang-step check through ses_vk::Engine, 20 steps vs
 // SplitOperator3D::step (CPU double oracle), covering BOTH FFT paths:
@@ -2080,10 +1739,16 @@ bool check_engine_step_modes(ses_vk::DeviceContext& ctx, const ses::Grid3D& g,
         const bool want_vkfft = (mode == 0);
         engine.set_use_vkfft(want_vkfft);
         if (want_vkfft && !engine.vkfft_active()) {
-            continue;  // plan unavailable: the hand-rolled pass covers it
+            std::printf("%s: no native VkFFT plan, line FFT only  [SKIP]\n",
+                        label);
+            continue;
         }
-        engine.upload_state(psi0.data());
-        engine.step(20);
+        if (!engine.upload_state(psi0.data())) {
+            return fail(label, "upload");
+        }
+        if (!engine.step(20)) {
+            return fail(label, "step");
+        }
         std::vector<float> gpu_out;
         if (!engine.readback(gpu_out)) {
             std::printf("%s: readback FAIL\n", label);
@@ -2121,16 +1786,7 @@ std::vector<double> planar_bowl_potential(const ses::Grid3D& g) {
 bool check_lattice2d_step(ses_vk::DeviceContext& ctx) {
     const ses::Grid1D axis{-10.0, 10.0, 64};
     const ses::Grid3D g{axis, axis, ses::Grid1D{0.0, 2.0, 1}};
-    const double w0 = 0.5;
-    std::vector<double> v(static_cast<std::size_t>(g.size()));
-    for (int j = 0; j < g.y.n; ++j) {
-        for (int i = 0; i < g.x.n; ++i) {
-            const double x = g.x.coord(i);
-            const double y = g.y.coord(j);
-            v[static_cast<std::size_t>(g.flat(i, j, 0))] =
-                0.5 * w0 * w0 * (x * x + y * y);
-        }
-    }
+    const std::vector<double> v = planar_bowl_potential(g);
     const double dt = 0.01;
     ses::Field3D psi0 = ses::gaussian_wavepacket(
         g, ses::Vec3d{1.5, 0.0, 0.0}, ses::Vec3d{2.0, 2.0, 2.0},
@@ -2153,8 +1809,7 @@ bool check_lattice2d_step(ses_vk::DeviceContext& ctx) {
             std::printf("lattice2d step: upload FAIL\n");
             return false;
         }
-        eng.step(20);
-        if (!eng.download()) {
+        if (!eng.step(20) || !eng.download()) {
             std::printf("lattice2d step: download FAIL\n");
             return false;
         }
@@ -2162,7 +1817,7 @@ bool check_lattice2d_step(ses_vk::DeviceContext& ctx) {
 
         const ErrStats cmp = compare_interleaved(out, cpu.data());
         const double max_err = cmp.max_err;
-        const double tol = cmp.tol(3e-4, 5e-5);
+        const double tol = cmp.tol();
         const bool pass = max_err < tol;
         std::printf(
             "lattice2d 20 steps (B=%.1f): max |gpu - cpu| = %.3e (tol %.3e)  "
@@ -2179,16 +1834,7 @@ bool check_lattice2d_step(ses_vk::DeviceContext& ctx) {
 bool check_lattice2d_relax(ses_vk::DeviceContext& ctx) {
     const ses::Grid1D axis{-10.0, 10.0, 64};
     const ses::Grid3D g{axis, axis, ses::Grid1D{0.0, 2.0, 1}};
-    const double w0 = 0.5;
-    std::vector<double> v(static_cast<std::size_t>(g.size()));
-    for (int j = 0; j < g.y.n; ++j) {
-        for (int i = 0; i < g.x.n; ++i) {
-            const double x = g.x.coord(i);
-            const double y = g.y.coord(j);
-            v[static_cast<std::size_t>(g.flat(i, j, 0))] =
-                0.5 * w0 * w0 * (x * x + y * y);
-        }
-    }
+    const std::vector<double> v = planar_bowl_potential(g);
     const double dt = 0.01;
     const double b = 0.6;
     ses::Field3D psi0 = ses::gaussian_wavepacket(
@@ -2210,8 +1856,7 @@ bool check_lattice2d_relax(ses_vk::DeviceContext& ctx) {
         std::printf("lattice2d relax: upload FAIL\n");
         return false;
     }
-    eng.relax(30);
-    if (!eng.download()) {
+    if (!eng.relax(30) || !eng.download()) {
         std::printf("lattice2d relax: download FAIL\n");
         return false;
     }
@@ -2219,7 +1864,7 @@ bool check_lattice2d_relax(ses_vk::DeviceContext& ctx) {
 
     const ErrStats cmp = compare_interleaved(out, cpu.data());
     const double max_err = cmp.max_err;
-    const double tol = cmp.tol(1e-3, 2e-4);
+    const double tol = cmp.tol();
     const bool pass = max_err < tol;
     std::printf(
         "lattice2d relax 30 (B=%.1f): max |gpu - cpu| = %.3e (tol %.3e)  [%s]\n",
@@ -2263,8 +1908,7 @@ bool check_lattice2d_absorb_solenoid(ses_vk::DeviceContext& ctx) {
         std::printf("lattice2d absorber: upload FAIL\n");
         return false;
     }
-    eng.step(20);
-    if (!eng.download()) {
+    if (!eng.step(20) || !eng.download()) {
         std::printf("lattice2d absorber: download FAIL\n");
         return false;
     }
@@ -2272,7 +1916,7 @@ bool check_lattice2d_absorb_solenoid(ses_vk::DeviceContext& ctx) {
 
     const ErrStats cmp = compare_interleaved(out, cpu.data());
     const double max_err = cmp.max_err;
-    const double tol = cmp.tol(3e-4, 5e-5);
+    const double tol = cmp.tol();
     const bool pass = max_err < tol;
     std::printf(
         "lattice2d 20 steps (solenoid pi/2 + absorber): max |gpu - cpu| = %.3e "
@@ -2291,7 +1935,7 @@ bool check_engine_step(ses_vk::DeviceContext& ctx) {
         g, ses::Vec3d{1.0, 0.0, 0.0}, ses::Vec3d{1.2, 1.2, 1.2},
         ses::Vec3d{0.0, 0.5, 0.0});
     return check_engine_step_modes(ctx, g, v, psi0, 0.02, 1.0,
-                                   engine_blobs_8(), "engine 20 steps");
+                                   ses_vk::engine_blobs(8), "engine 20 steps");
 }
 
 // The Strang step on a PLANAR 512x512x1 grid (the 2D scenes' shape) vs
@@ -2304,11 +1948,8 @@ bool check_engine_planar(ses_vk::DeviceContext& ctx) {
     const ses::Field3D psi0 = ses::gaussian_wavepacket(
         g, ses::Vec3d{2.0, 0.0, 1.0}, ses::Vec3d{1.5, 1.5, 1.0},
         ses::Vec3d{0.5, 0.0, 0.0});
-    ses_vk::EngineKernels blobs = engine_blobs_8();
-    blobs.fft = k_fft_line512_spv;
-    blobs.fft_size = k_fft_line512_spv_size;
     return check_engine_step_modes(ctx, g, planar_bowl_potential(g), psi0,
-                                   0.02, 1.0, blobs,
+                                   0.02, 1.0, ses_vk::engine_blobs(g.x.n),
                                    "engine 20 steps 512x512x1 planar");
 }
 
@@ -2321,11 +1962,8 @@ bool check_engine_planar_mass(ses_vk::DeviceContext& ctx) {
     const ses::Field3D psi0 = ses::gaussian_wavepacket(
         g, ses::Vec3d{2.0, 0.0, 1.0}, ses::Vec3d{1.5, 1.5, 1.0},
         ses::Vec3d{0.5, 0.0, 0.0});
-    ses_vk::EngineKernels blobs = engine_blobs_8();
-    blobs.fft = k_fft_line512_spv;
-    blobs.fft_size = k_fft_line512_spv_size;
     return check_engine_step_modes(ctx, g, planar_bowl_potential(g), psi0,
-                                   0.02, 0.38, blobs,
+                                   0.02, 0.38, ses_vk::engine_blobs(g.x.n),
                                    "engine 20 steps 512x512x1 planar m*=0.38");
 }
 
@@ -2333,7 +1971,7 @@ bool check_engine_planar_mass(ses_vk::DeviceContext& ctx) {
 // compute queue (the app overlaps it with rendering). Two chained batches
 // with the display bridge exercise the internal wait + the volume ping-pong;
 // the result must match the CPU oracle like the blocking step, and the
-// display view must be live after the flip.
+// display view must flip once per COMPLETED batch, never for one in flight.
 bool check_engine_step_async(ses_vk::DeviceContext& ctx) {
     const ses::Grid1D axis{-4.0, 4.0, 8};
     const ses::Grid3D g{axis, axis, axis};
@@ -2345,7 +1983,7 @@ bool check_engine_step_async(ses_vk::DeviceContext& ctx) {
                                                  ses::Vec3d{1.2, 1.2, 1.2},
                                                  ses::Vec3d{0.0, 0.5, 0.0});
     ses_vk::Engine engine;
-    if (!engine.initialize(ctx, g, engine_blobs_8(), v, dt, psi0.data())) {
+    if (!engine.initialize(ctx, g, ses_vk::engine_blobs(8), v, dt, psi0.data())) {
         std::printf("engine step_async (raw Vulkan): engine init FAIL\n");
         return false;
     }
@@ -2355,9 +1993,14 @@ bool check_engine_step_async(ses_vk::DeviceContext& ctx) {
     }
     ses::Field3D cpu = psi0;
     cpu_prop.step(cpu, 20);
-    engine.step_async(10, {.bridge = true});
-    engine.step_async(10, {.bridge = true});  // waits + flips internally
+    const VkImageView first = engine.volume_view();
+    const bool sent = engine.step_async(10, {.bridge = true});
+    const bool held = engine.volume_view() == first;
+    const bool ran =
+        engine.step_async(10, {.bridge = true}) && sent;  // waits + flips
+    const bool flipped = engine.volume_view() != first;
     engine.wait_async();
+    const bool flipped_back = engine.volume_view() == first;
     std::vector<float> gpu_out;
     if (!engine.readback(gpu_out)) {
         std::printf("engine step_async (raw Vulkan): readback FAIL\n");
@@ -2366,12 +2009,12 @@ bool check_engine_step_async(ses_vk::DeviceContext& ctx) {
     const ErrStats cmp = compare_interleaved(gpu_out, cpu.data());
     const double max_err = cmp.max_err;
     const double tol = cmp.tol();
-    const bool view_ok = engine.volume_view() != VK_NULL_HANDLE;
-    const bool pass = max_err < tol && view_ok;
+    const bool view_ok = held && flipped && flipped_back;
+    const bool pass = ran && max_err < tol && view_ok;
     std::printf(
         "engine step_async 2x10 + ping-pong (raw Vulkan): max |gpu - cpu| = "
-        "%.3e (tol %.3e), display view %s  [%s]\n",
-        max_err, tol, view_ok ? "live" : "NULL", pass ? "PASS" : "FAIL");
+        "%.3e (tol %.3e), display view held %d flipped %d back %d  [%s]\n",
+        max_err, tol, held, flipped, flipped_back, pass ? "PASS" : "FAIL");
     return pass;
 }
 
@@ -2390,14 +2033,13 @@ bool check_engine_absorber(ses_vk::DeviceContext& ctx) {
                                                  ses::Vec3d{1.2, 1.2, 1.2},
                                                  ses::Vec3d{0.0, 0.5, 0.0});
     ses_vk::Engine engine;
-    if (!engine.initialize(ctx, g, engine_blobs_8(), v, dt, psi0.data()) ||
+    if (!engine.initialize(ctx, g, ses_vk::engine_blobs(8), v, dt, psi0.data()) ||
         !engine.set_absorber(mask)) {
         std::printf("engine absorber per-step: init FAIL\n");
         return false;
     }
-    engine.step(5, {.absorb = true});
     std::vector<float> gpu_out;
-    if (!engine.readback(gpu_out)) {
+    if (!engine.step(5, {.absorb = true}) || !engine.readback(gpu_out)) {
         std::printf("engine absorber per-step: readback FAIL\n");
         return false;
     }
@@ -2419,14 +2061,31 @@ bool check_engine_absorber(ses_vk::DeviceContext& ctx) {
     return pass;
 }
 
-// GPU marching cubes vs the CPU oracle at 64^3 (512 cell blocks exercise the
-// scan stitching, not just one workgroup). Both sides classify the SAME
-// fp32-quantized density against the SAME float-rounded iso, so the triangle
-// COUNT must match exactly; GPU emits block-major, CPU row-major, so both
-// meshes are canonicalized by a grid-rounded triangle key before the
+// mc_scan's indirect buffer: the VkDrawIndirectCommand the renderer draws
+// (words 0..3), then the raw and the clamped triangle totals.
+std::optional<std::array<std::uint32_t, 6>> read_mc_draw(
+    ses_vk::DeviceContext& ctx, const ses_vk::Engine& e) {
+    ses_vk::Buffer host{};
+    std::optional<std::array<std::uint32_t, 6>> draw;
+    constexpr VkDeviceSize kBytes = sizeof(*draw);
+    if (ctx.create_host_buffer(kBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                               &host) &&
+        ses_vk::copy_sync(ctx, e.mc_indirect_buffer(), host.buf, kBytes,
+                          ses_vk::CopyDir::to_host)) {
+        vmaInvalidateAllocation(ctx.allocator, host.alloc, 0, VK_WHOLE_SIZE);
+        std::memcpy(&draw.emplace(), host.mapped, kBytes);
+    }
+    ctx.destroy_buffer(&host);
+    return draw;
+}
+
+// GPU marching cubes vs the CPU oracle on an n^3 grid. Both sides classify the
+// SAME fp32-quantized density against the SAME float-rounded iso, so the
+// triangle COUNT must match exactly; GPU emits block-major, CPU row-major, so
+// both meshes are canonicalized by a grid-rounded triangle key before the
 // per-vertex compare (position/normal tight, colour by cyclic hue distance).
-bool check_engine_marching_cubes(ses_vk::DeviceContext& ctx) {
-    const ses::Grid1D axis{-8.0, 8.0, 64};
+bool mc_matches_cpu(ses_vk::DeviceContext& ctx, int n) {
+    const ses::Grid1D axis{-8.0, 8.0, n};
     const ses::Grid3D g{axis, axis, axis};
     const std::vector<double> v(static_cast<std::size_t>(g.size()), 0.0);
     // Two offset lobes with opposite momenta: a lumpy surface with real
@@ -2465,11 +2124,9 @@ bool check_engine_marching_cubes(ses_vk::DeviceContext& ctx) {
         }
     }
 
-    ses_vk::EngineKernels b = engine_blobs_8();
-    b.fft = k_fft_line64_spv;
-    b.fft_size = k_fft_line64_spv_size;
     ses_vk::Engine engine;
-    if (!engine.initialize(ctx, g, b, v, 0.02, psi.data())) {
+    if (!engine.initialize(ctx, g, ses_vk::engine_blobs(n), v, 0.02,
+                           psi.data())) {
         std::printf("engine marching cubes: engine init FAIL\n");
         return false;
     }
@@ -2481,12 +2138,28 @@ bool check_engine_marching_cubes(ses_vk::DeviceContext& ctx) {
     }
     const int gpu_tris = engine.mc_extract(iso);
     std::vector<float> gpu_v;
-    if (gpu_tris < 0 || !engine.mc_read_vertices(gpu_v, gpu_tris)) {
+    const auto draw = read_mc_draw(ctx, engine);
+    if (gpu_tris < 0 || !draw || !engine.mc_read_vertices(gpu_v, gpu_tris)) {
         std::printf("engine marching cubes: extract/readback FAIL\n");
         engine.destroy();
         return false;
     }
+    // A cap below the surface keeps a clean prefix of the full extraction.
+    const int cap = gpu_tris / 2;
+    std::vector<float> cut_v;
+    const bool cut_ok =
+        cap > 0 && engine.mc_prepare(cap) && engine.mc_extract(iso) == cap &&
+        engine.mc_read_vertices(cut_v, cap) &&
+        same_bits(cut_v, std::span(gpu_v).first(cut_v.size()));
+    const auto cut_draw = read_mc_draw(ctx, engine);
     engine.destroy();
+    const auto tris = static_cast<std::uint32_t>(gpu_tris);
+    const auto kept = static_cast<std::uint32_t>(cap);
+    const bool draw_ok =
+        *draw == std::array<std::uint32_t, 6>{3 * tris, 1, 0, 0, tris, tris} &&
+        cut_draw.has_value() &&
+        *cut_draw ==
+            std::array<std::uint32_t, 6>{3 * kept, 1, 0, 0, tris, kept};
 
     const ses::Mesh cpu_mesh = ses::marching_cubes(den, g, iso);
     const std::vector<ses::Rgb> cpu_col = ses::phase_colors(cpu_mesh, psi);
@@ -2496,6 +2169,7 @@ bool check_engine_marching_cubes(ses_vk::DeviceContext& ctx) {
     double max_pos = 0.0;
     double max_nrm = 0.0;
     double max_col = 0.0;
+    double max_sv = 0.0;  // off the S = V = 1 wheel: |max - 1|, |min|
     if (pass && gpu_tris > 0) {
         // Canonical order: sort by a triangle key rounded to a 1e-3 grid
         // (positions agree to ~1e-6, so both sides round identically). The
@@ -2532,17 +2206,13 @@ bool check_engine_marching_cubes(ses_vk::DeviceContext& ctx) {
         const auto less = [](const Key& a, const Key& b) { return a.k < b.k; };
         std::sort(ck.begin(), ck.end(), less);
         std::sort(gk.begin(), gk.end(), less);
-        // Compare the HUE ANGLE recovered from RGB, cyclically: the phase
-        // wheel (S=V=1) is DISCONTINUOUS in RGB at its six seams, where the
-        // fp32-GPU and fp64-CPU atan2 land in adjacent sextants and a raw
-        // channel diff jumps to ~1.0 (a coordinate artifact). A seam flip is
-        // ~0 hue distance, a real bug is large; both sides are pure wheel
-        // outputs, so the hexagon inversion below is exact.
+        // Hue distance is cyclic: raw RGB jumps by ~1 at the wheel's six seams,
+        // where fp32 and fp64 atan2 land in adjacent sextants. S = V = 1 on
+        // both sides makes the hexagon inversion exact.
         const auto hue01 = [](double r, double g, double b) {
             const double mx = std::max({r, g, b});
             const double mn = std::min({r, g, b});
             const double d = mx - mn;
-            if (d < 1e-6) return -1.0;  // gray: wheel never emits it
             double h;
             if (mx == r) {
                 h = std::fmod((g - b) / d + 6.0, 6.0);
@@ -2559,34 +2229,41 @@ bool check_engine_marching_cubes(ses_vk::DeviceContext& ctx) {
                 &gpu_v[static_cast<std::size_t>(gk[static_cast<std::size_t>(t)].idx) * 27u];
             for (int vtx = 0; vtx < 3; ++vtx) {
                 const ses::Vec3d& p = cpu_mesh.vertices[3 * ci + vtx];
-                const ses::Vec3d& n = cpu_mesh.normals[3 * ci + vtx];
+                const ses::Vec3d& nc = cpu_mesh.normals[3 * ci + vtx];
                 const ses::Rgb& col = cpu_col[static_cast<std::size_t>(3 * ci + vtx)];
                 const float* gv = tv + vtx * 9;
-                max_pos = std::max({max_pos, std::abs(gv[0] - p.x),
-                                    std::abs(gv[1] - p.y),
-                                    std::abs(gv[2] - p.z)});
-                max_nrm = std::max({max_nrm, std::abs(gv[3] - n.x),
-                                    std::abs(gv[4] - n.y),
-                                    std::abs(gv[5] - n.z)});
-                const double hg = hue01(gv[6], gv[7], gv[8]);
-                const double hc = hue01(col.r, col.g, col.b);
-                if (hg < 0.0 || hc < 0.0) {
-                    continue;  // degenerate gray (unreachable on the wheel)
-                }
-                double dh = std::abs(hg - hc);
-                dh = std::min(dh, 1.0 - dh);  // cyclic
-                max_col = std::max(max_col, dh);
+                const double p_ref[3] = {p.x, p.y, p.z};
+                const double n_ref[3] = {nc.x, nc.y, nc.z};
+                max_pos = worst_of(max_pos, max_abs_diff(gv, p_ref, 3));
+                max_nrm = worst_of(max_nrm, max_abs_diff(gv + 3, n_ref, 3));
+                max_sv = worst_of(max_sv, std::max({gv[6], gv[7], gv[8]}) - 1.0);
+                max_sv = worst_of(max_sv, std::min({gv[6], gv[7], gv[8]}));
+                const double dh = std::abs(hue01(gv[6], gv[7], gv[8]) -
+                                           hue01(col.r, col.g, col.b));
+                max_col = worst_of(max_col, std::min(dh, 1.0 - dh));  // cyclic
             }
         }
-        // max_col is now a cyclic hue distance in [0, 0.5]; 2e-2 = 7.2 deg,
-        // far above fp32 seam jitter, far below any real colour bug.
-        pass = max_pos < 1e-3 && max_nrm < 2e-2 && max_col < 2e-2;
+        // Cyclic hue distance in [0, 0.5]. A nearest-sample or half-cell slip
+        // of the phase lookup moves it ~1e-2 on this field.
+        pass = max_pos < 1e-3 && max_nrm < 2e-2 && max_col < 1e-3 &&
+               max_sv < 1e-5;
     }
+    pass = pass && draw_ok && cut_ok;
     std::printf(
-        "engine marching cubes (raw Vulkan): tris %d vs cpu %d, max |dpos| = "
-        "%.3e, |dnrm| = %.3e, cyclic dhue = %.3e  [%s]\n",
-        gpu_tris, cpu_tris, max_pos, max_nrm, max_col, pass ? "PASS" : "FAIL");
+        "engine marching cubes %d^3 (raw Vulkan): tris %d vs cpu %d, max "
+        "|dpos| = %.3e, |dnrm| = %.3e, cyclic dhue = %.3e, off-wheel %.1e, "
+        "draw args %d, capped prefix %d  [%s]\n",
+        n, gpu_tris, cpu_tris, max_pos, max_nrm, max_col, max_sv,
+        draw_ok ? 1 : 0, cut_ok ? 1 : 0, pass ? "PASS" : "FAIL");
     return pass;
+}
+
+// 64^3 = 512 cell blocks, one per mc_scan lane; 128^3 = 4096, four per lane
+// (the running sum inside a lane's chunk).
+bool check_engine_marching_cubes(ses_vk::DeviceContext& ctx) {
+    const bool one_per_lane = mc_matches_cpu(ctx, 64);
+    const bool chunked = mc_matches_cpu(ctx, 128);
+    return one_per_lane && chunked;
 }
 
 #ifdef SES_HAVE_VKFFT
@@ -2601,24 +2278,22 @@ bool check_native_vkfft_perf(ses_vk::DeviceContext& ctx) {
     ses::Field3D psi0 = ses::gaussian_wavepacket(g, ses::Vec3d{2.0, 0.0, 0.0},
                                                  ses::Vec3d{1.5, 1.5, 1.5},
                                                  ses::Vec3d{0.0, 0.3, 0.0});
-    ses_vk::EngineKernels b = engine_blobs_8();
-    b.fft = k_fft_line64_spv;
-    b.fft_size = k_fft_line64_spv_size;
     ses_vk::Engine engine;
-    if (!engine.initialize(ctx, g, b, v, 0.02, psi0.data())) {
+    if (!engine.initialize(ctx, g, ses_vk::engine_blobs(g.x.n), v, 0.02, psi0.data())) {
         std::printf("native vkfft perf: engine init FAIL\n");
         return false;
     }
     if (!engine.vkfft_active()) {
-        std::printf("native vkfft perf: plan unavailable -- skipped\n");
+        std::printf("native vkfft perf: plan unavailable  [SKIP]\n");
         return true;
     }
-    auto time_steps = [&engine, &psi0](bool vkfft) {
+    bool ran = true;
+    auto time_steps = [&engine, &psi0, &ran](bool vkfft) {
         engine.set_use_vkfft(vkfft);
-        engine.upload_state(psi0.data());
-        engine.step(5);  // warm-up (pipelines, driver JIT)
+        // warm-up (pipelines, driver JIT)
+        ran = engine.upload_state(psi0.data()) && engine.step(5) && ran;
         const auto beg = std::chrono::steady_clock::now();
-        engine.step(30);
+        ran = engine.step(30) && ran;
         const auto end = std::chrono::steady_clock::now();
         return std::chrono::duration<double, std::milli>(end - beg).count() /
                30.0;
@@ -2629,15 +2304,58 @@ bool check_native_vkfft_perf(ses_vk::DeviceContext& ctx) {
         "native vkfft perf 64^3: line FFT %.2f ms/step, VkFFT %.2f ms/step "
         "(x%.2f)  [INFO]\n",
         ms_line, ms_vkfft, ms_vkfft > 0.0 ? ms_line / ms_vkfft : 0.0);
-    return true;
+    return ran;
 }
 #endif  // SES_HAVE_VKFFT
 
+// CPU twin of RelaxStats and the log gain. The propagator hides its renorm, so
+// the Strang body is replayed from its tables: N = sum |psi|^2 dV before the
+// renorm, E = -ln N / (2 dtau), peak = max |psi|^2 / N, gain = sum ln(N) / 2.
+struct CpuRelaxStats {
+    double energy = 0.0;
+    double peak = 0.0;
+    double gain = 0.0;
+};
+
+CpuRelaxStats cpu_relax_stats(const ses::ImaginaryTimePropagator3D& relaxer,
+                              ses::Field3D psi, double dtau, int nsteps) {
+    const std::vector<double>& half_v = relaxer.half_potential_weight();
+    const std::vector<double>& kin = relaxer.kinetic_weight();
+    std::vector<std::complex<double>>& a = psi.data();
+    const auto mul = [&a](const std::vector<double>& w) {
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            a[i] *= w[i];
+        }
+    };
+    CpuRelaxStats out;
+    for (int s = 0; s < nsteps; ++s) {
+        mul(half_v);
+        ses::fft(psi);
+        mul(kin);
+        ses::ifft(psi);
+        mul(half_v);
+        double sum = 0.0;
+        double peak = 0.0;
+        for (const std::complex<double>& z : a) {
+            sum += std::norm(z);
+            peak = std::max(peak, std::norm(z));
+        }
+        const double n2 = sum * psi.grid().cell_volume();
+        out.energy = -std::log(n2) / (2.0 * dtau);
+        out.peak = peak / n2;
+        out.gain += 0.5 * std::log(n2);
+        for (std::complex<double>& z : a) {
+            z /= std::sqrt(n2);
+        }
+    }
+    return out;
+}
+
 // Imaginary-time relaxation through ses_vk::Engine, 50 steps on an 8x8x8
 // harmonic grid vs ImaginaryTimePropagator3D::relax (per-step renormalize:
-// reduce -> host -> scale).
+// reduce -> host -> scale), psi and the reported stats.
 bool check_engine_relax(ses_vk::DeviceContext& ctx) {
-    const ses::Grid1D axis{-4.0, 4.0, 8};
+    const ses::Grid1D axis{-3.2, 3.2, 8};  // dV != 1
     const ses::Grid3D g{axis, axis, axis};
     const std::vector<double> v = ses::harmonic_potential(g, 1.0, ses::Vec3d{});
     const double dtau = 0.05;
@@ -2646,7 +2364,7 @@ bool check_engine_relax(ses_vk::DeviceContext& ctx) {
         g, ses::Vec3d{1.0, 0.0, 0.0}, ses::Vec3d{1.5, 1.5, 1.5}, ses::Vec3d{});
 
     ses_vk::Engine engine;
-    if (!engine.initialize(ctx, g, engine_blobs_8(), v, 0.02, psi0.data())) {
+    if (!engine.initialize(ctx, g, ses_vk::engine_blobs(8), v, 0.02, psi0.data())) {
         std::printf("relax 50 steps (raw Vulkan): engine init FAIL\n");
         return false;
     }
@@ -2656,7 +2374,8 @@ bool check_engine_relax(ses_vk::DeviceContext& ctx) {
         std::printf("relax 50 steps (raw Vulkan): set_relax_tables FAIL\n");
         return false;
     }
-    const ses_vk::Engine::RelaxStats stats = engine.relax_step(50);
+    double gain = 0.0;
+    const ses_vk::Engine::RelaxStats stats = engine.relax_step(50, &gain);
     std::vector<float> gpu_out;
     if (!engine.readback(gpu_out)) {
         std::printf("relax 50 steps (raw Vulkan): readback FAIL\n");
@@ -2669,17 +2388,24 @@ bool check_engine_relax(ses_vk::DeviceContext& ctx) {
     const ErrStats cmp = compare_interleaved(gpu_out, cpu.data());
     const double max_err = cmp.max_err;
     const double tol = cmp.tol();
-    const bool pass = max_err < tol;
+    const CpuRelaxStats want = cpu_relax_stats(cpu_relaxer, psi0, dtau, 50);
+    const double e_err = std::abs(stats.energy - want.energy);
+    const double p_err = std::abs(stats.peak - want.peak);
+    const double g_err = std::abs(gain - want.gain);
+    const bool pass =
+        max_err < tol && e_err < 1e-5 && p_err < 1e-5 && g_err < 1e-5;
     std::printf(
         "relax 50 steps (raw Vulkan): max |gpu - cpu| = %.3e (tol %.3e), "
-        "E~%.3f  [%s]\n",
-        max_err, tol, stats.energy, pass ? "PASS" : "FAIL");
+        "E = %.5f (|dE| %.1e), |dpeak| %.1e, log gain %.5f (|d| %.1e)  [%s]\n",
+        max_err, tol, stats.energy, e_err, p_err, gain, g_err,
+        pass ? "PASS" : "FAIL");
     return pass;
 }
 
 // GPU D2h mirror-sector / single-axis parity projection, on-device state
 // capture + reuse, and batched relax_step(n, &gain) parity against 1-step calls.
 bool check_engine_mirror_project(ses_vk::DeviceContext& ctx) {
+    const char* name = "engine mirror project";
     const ses::Grid1D axis{-4.0, 4.0, 8};
     const ses::Grid3D g{axis, axis, axis};
     const std::vector<double> v = ses::harmonic_potential(g, 1.0, ses::Vec3d{});
@@ -2692,10 +2418,9 @@ bool check_engine_mirror_project(ses_vk::DeviceContext& ctx) {
     }
 
     ses_vk::Engine engine;
-    if (!engine.initialize(ctx, g, engine_blobs_8(), v, 0.02, psi0.data()) ||
+    if (!engine.initialize(ctx, g, ses_vk::engine_blobs(8), v, 0.02, psi0.data()) ||
         !engine.mirror_project_ready()) {
-        std::printf("engine mirror project: init FAIL\n");
-        return false;
+        return fail(name, "init");
     }
 
     double worst_proj = 0.0;
@@ -2704,10 +2429,10 @@ bool check_engine_mirror_project(ses_vk::DeviceContext& ctx) {
             for (int sz : {-1, 1}) {
                 if (!engine.upload_state(psi0.data()) ||
                     !engine.project_mirror(sx, sy, sz)) {
-                    return false;
+                    return fail(name, "project_mirror");
                 }
                 std::vector<float> gpu_out;
-                if (!engine.readback(gpu_out)) {
+                if (!read_or_fail(engine, gpu_out, name)) {
                     return false;
                 }
                 ses::Field3D cpu = psi0;
@@ -2726,10 +2451,10 @@ bool check_engine_mirror_project(ses_vk::DeviceContext& ctx) {
             const int sz = (ax == 2) ? sign : 0;
             if (!engine.upload_state(psi0.data()) ||
                 !engine.project_mirror(sx, sy, sz)) {
-                return false;
+                return fail(name, "project_mirror");
             }
             std::vector<float> gpu_out;
-            if (!engine.readback(gpu_out)) {
+            if (!read_or_fail(engine, gpu_out, name)) {
                 return false;
             }
             ses::Field3D cpu = psi0;
@@ -2741,21 +2466,26 @@ bool check_engine_mirror_project(ses_vk::DeviceContext& ctx) {
 
     // On-device state capture + in-place handle reuse.
     if (!engine.upload_state(psi0.data())) {
-        return false;
+        return fail(name, "upload psi0");
     }
     const int h1 = engine.capture_psi_to_state();
     if (h1 < 0) {
-        return false;
+        return fail(name, "capture_psi_to_state");
     }
     ses::Field3D psi_alt = psi0;
     ses::project_mirror_sector(psi_alt, ses::MirrorSector{1, -1, 1, 0.0});
     if (!engine.upload_state(psi_alt.data())) {
-        return false;
+        return fail(name, "upload psi_alt");
     }
     const int h2 = engine.capture_psi_to_state(h1);
-    engine.copy_into_psi(h2);
+    if (h2 != h1) {
+        return fail(name, "capture handle reuse");
+    }
+    if (!engine.copy_into_psi(h2)) {
+        return fail(name, "copy_into_psi");
+    }
     std::vector<float> cap_out;
-    if (h2 != h1 || !engine.readback(cap_out)) {
+    if (!read_or_fail(engine, cap_out, name)) {
         return false;
     }
     ses::normalize(psi_alt);
@@ -2768,10 +2498,10 @@ bool check_engine_mirror_project(ses_vk::DeviceContext& ctx) {
     if (!engine.set_relax_tables(cpu_relaxer.half_potential_weight(),
                                  cpu_relaxer.kinetic_weight(), dtau,
                                  g.cell_volume())) {
-        return false;
+        return fail(name, "set_relax_tables");
     }
     if (!engine.upload_state(psi0.data())) {
-        return false;
+        return fail(name, "upload psi0");
     }
     double single_gain = 0.0;
     ses_vk::Engine::RelaxStats single_st{};
@@ -2781,47 +2511,40 @@ bool check_engine_mirror_project(ses_vk::DeviceContext& ctx) {
         single_gain += g1;
     }
     std::vector<float> single_out;
-    if (!engine.readback(single_out)) {
+    if (!read_or_fail(engine, single_out, name)) {
         return false;
     }
     if (!engine.upload_state(psi0.data())) {
-        return false;
+        return fail(name, "upload psi0");
     }
     double batch_gain = 0.0;
     const ses_vk::Engine::RelaxStats batch_st =
         engine.relax_step(5, &batch_gain);
     std::vector<float> batch_out;
-    if (!engine.readback(batch_out)) {
+    if (!read_or_fail(engine, batch_out, name)) {
         return false;
     }
-    double batch_diff = 0.0;
-    for (std::size_t i = 0; i < single_out.size(); ++i) {
-        batch_diff = std::max(
-            batch_diff,
-            static_cast<double>(std::abs(single_out[i] - batch_out[i])));
-    }
+    double batch_diff =
+        max_abs_diff(single_out, batch_out, single_out.size());
     // 3-arg 1D-separable set_relax_tables(half_w, dtau, dV) parity against 4-arg.
     const std::vector<double> half_only =
         ses::half_potential_relax_weight(v, dtau);
     if (!engine.set_relax_tables(half_only, dtau, g.cell_volume()) ||
         !engine.upload_state(psi0.data())) {
-        return false;
+        return fail(name, "separable set_relax_tables");
     }
     double sep_gain = 0.0;
     const ses_vk::Engine::RelaxStats sep_st = engine.relax_step(5, &sep_gain);
     std::vector<float> sep_out;
-    if (!engine.readback(sep_out)) {
+    if (!read_or_fail(engine, sep_out, name)) {
         return false;
     }
-    for (std::size_t i = 0; i < single_out.size(); ++i) {
-        batch_diff = std::max(
-            batch_diff,
-            static_cast<double>(std::abs(single_out[i] - sep_out[i])));
-    }
-    const double gain_diff = std::max(std::abs(single_gain - batch_gain),
-                                      std::abs(single_gain - sep_gain));
-    const double e_diff = std::max(std::abs(single_st.energy - batch_st.energy),
-                                   std::abs(single_st.energy - sep_st.energy));
+    batch_diff = worst_of(
+        batch_diff, max_abs_diff(single_out, sep_out, single_out.size()));
+    const double gain_diff = worst_of(std::abs(single_gain - batch_gain),
+                                      single_gain - sep_gain);
+    const double e_diff = worst_of(std::abs(single_st.energy - batch_st.energy),
+                                   single_st.energy - sep_st.energy);
     const bool pass = worst_proj < 1e-6 && cap_err < 1e-6 &&
                       batch_diff == 0.0 && gain_diff < 1e-14 && e_diff < 1e-14;
     std::printf("engine mirror/capture/batch-relax (raw Vulkan): proj=%.3e "
@@ -2834,10 +2557,10 @@ bool check_engine_mirror_project(ses_vk::DeviceContext& ctx) {
 // The post-collapse flush sequence the director hook uses: collapse
 // (synthesize_into_psi of a sampled radial eigenstate) -> fixed ITP burst
 // (transient tables, 6 steps at the production dtau 0.05) -> table release ->
-// async real-time resume. Exercises the transient-table descriptor re-point
-// interleaved with synthesis and step_async against the CPU double doing the
-// identical sequence (tests/eigenstate_flush_test.cpp pins the physics; this
-// pins the GPU path).
+// async real-time resume -> a second burst, whose fresh tables re-point the
+// existing descriptor sets. Against the CPU double doing the identical
+// sequence (tests/eigenstate_flush_test.cpp pins the physics; this pins the
+// GPU path).
 bool check_engine_collapse_flush(ses_vk::DeviceContext& ctx) {
     const ses::Grid1D axis{-4.0, 4.0, 8};
     const ses::Grid3D g{axis, axis, axis};
@@ -2846,12 +2569,14 @@ bool check_engine_collapse_flush(ses_vk::DeviceContext& ctx) {
     const double dt = 0.02;
     const double dtau = 0.05;
     const ses::SplitOperator3D cpu_prop{g, v, dt};
+    const double dtau2 = 0.02;
     const ses::ImaginaryTimePropagator3D cpu_relaxer{g, v, dtau};
+    const ses::ImaginaryTimePropagator3D cpu_relaxer2{g, v, dtau2};
     ses::Field3D seed = ses::gaussian_wavepacket(
         g, ses::Vec3d{}, ses::Vec3d{1.5, 1.5, 1.5}, ses::Vec3d{});
 
     ses_vk::Engine engine;
-    if (!engine.initialize(ctx, g, engine_blobs_8(), v, dt, seed.data())) {
+    if (!engine.initialize(ctx, g, ses_vk::engine_blobs(8), v, dt, seed.data())) {
         std::printf("collapse flush (raw Vulkan): engine init FAIL\n");
         return false;
     }
@@ -2882,8 +2607,32 @@ bool check_engine_collapse_flush(ses_vk::DeviceContext& ctx) {
     }
     engine.relax_step(6);
     engine.release_relax_tables();
-    engine.step_async(3, {.bridge = true});
+    // Same-sized buffers claim the freed memory (half V, then kx, ky, kz), so a
+    // set left on the old tables cannot find the new ones there.
+    const VkDeviceSize axis_bytes =
+        static_cast<VkDeviceSize>(axis.n) * sizeof(float);
+    ses_vk::Buffer claimed[4]{};
+    bool claim_ok =
+        ctx.create_device_buffer(v.size() * sizeof(float), &claimed[0]);
+    for (int a = 1; a < 4; ++a) {
+        claim_ok = claim_ok && ctx.create_device_buffer(axis_bytes, &claimed[a]);
+    }
+    const bool stepped = engine.step_async(3, {.bridge = true});
     engine.wait_async();
+    const bool second_ok =
+        claim_ok && stepped &&
+        engine.set_relax_tables(cpu_relaxer2.half_potential_weight(),
+                                cpu_relaxer2.kinetic_weight(), dtau2,
+                                g.cell_volume());
+    for (ses_vk::Buffer& b : claimed) {
+        ctx.destroy_buffer(&b);
+    }
+    if (!second_ok) {
+        std::printf("collapse flush (raw Vulkan): second tables FAIL\n");
+        return false;
+    }
+    engine.relax_step(6);
+    engine.release_relax_tables();
     std::vector<float> gpu_out;
     if (!engine.readback(gpu_out)) {
         std::printf("collapse flush (raw Vulkan): readback FAIL\n");
@@ -2893,13 +2642,14 @@ bool check_engine_collapse_flush(ses_vk::DeviceContext& ctx) {
     ses::Field3D cpu = ses::synthesize_orbital(g, rg, st.u, 0, 0);
     cpu_relaxer.relax(cpu, 6);
     cpu_prop.step(cpu, 3);
+    cpu_relaxer2.relax(cpu, 6);
 
     const ErrStats cmp = compare_interleaved(gpu_out, cpu.data());
     const double max_err = cmp.max_err;
     const double tol = cmp.tol();
     const bool pass = max_err < tol;
     std::printf(
-        "collapse flush 2s + 6 ITP + 3 async steps (raw Vulkan): max "
+        "collapse flush 2s + 6 ITP + 3 async + 6 ITP steps (raw Vulkan): max "
         "|gpu - cpu| = %.3e (tol %.3e)  [%s]\n",
         max_err, tol, pass ? "PASS" : "FAIL");
     return pass;
@@ -2910,7 +2660,7 @@ bool check_engine_collapse_flush(ses_vk::DeviceContext& ctx) {
 // climbs to the first excited level. Exercises create_state_buffer, the
 // inner-product reduction, the axpy projection, and copy_into_psi.
 bool check_engine_deflation(ses_vk::DeviceContext& ctx) {
-    const ses::Grid1D axis{-4.0, 4.0, 8};
+    const ses::Grid1D axis{-3.2, 3.2, 8};  // dV != 1
     const ses::Grid3D g{axis, axis, axis};
     const std::vector<double> v = ses::harmonic_potential(g, 1.0, ses::Vec3d{});
     const double dtau = 0.05;
@@ -2924,7 +2674,7 @@ bool check_engine_deflation(ses_vk::DeviceContext& ctx) {
         g, ses::Vec3d{1.0, 0.5, 0.0}, ses::Vec3d{1.2, 1.2, 1.2}, ses::Vec3d{});
 
     ses_vk::Engine engine;
-    if (!engine.initialize(ctx, g, engine_blobs_8(), v, 0.02, guess.data())) {
+    if (!engine.initialize(ctx, g, ses_vk::engine_blobs(8), v, 0.02, guess.data())) {
         std::printf("deflation (raw Vulkan): engine init FAIL\n");
         return false;
     }
@@ -2943,8 +2693,8 @@ bool check_engine_deflation(ses_vk::DeviceContext& ctx) {
     // Inner-product kernel: <ground|guess> vs the CPU double reference.
     const std::complex<double> cpu_ip = ses::inner_product(ground, guess);
     const std::complex<double> gpu_ip = engine.inner_with_psi(ground_h);
-    const double ip_err = std::max(std::abs(gpu_ip.real() - cpu_ip.real()),
-                                   std::abs(gpu_ip.imag() - cpu_ip.imag()));
+    const double ip_err = worst_of(std::abs(gpu_ip.real() - cpu_ip.real()),
+                                   gpu_ip.imag() - cpu_ip.imag());
     const bool ip_ok = ip_err < 1e-6;
     std::printf("  inner-product <phi|psi> (raw Vulkan): max err %.3e  [%s]\n",
                 ip_err, ip_ok ? "PASS" : "FAIL");
@@ -2967,32 +2717,32 @@ bool check_engine_deflation(ses_vk::DeviceContext& ctx) {
         "(tol %.3e)  [%s]\n",
         max_err, tol, relax_ok ? "PASS" : "FAIL");
 
-    // Excited energy estimator (reported; 8^3 too coarse to assert 5w/2).
+    // Converged (e^{-2 w tau} ~ 3e-7): the norm loss of one more CPU step is
+    // the excited energy.
     const ses_vk::Engine::RelaxStats stats =
-        engine.relax_deflated_step({ground_h}, 550);
+        engine.relax_deflated_step({ground_h}, 100);
+    cpu_relaxer.relax_deflated(cpu, {&ground}, 100);
+    const double want_e = cpu_relax_stats(cpu_relaxer, cpu, dtau, 1).energy;
+    const double e_err = std::abs(stats.energy - want_e);
+    const bool energy_ok = e_err < 1e-5;
     std::printf(
-        "  deflated energy estimator (raw Vulkan): E = %.4f (5w/2 = 2.5, "
-        "coarse grid)\n",
-        stats.energy);
+        "  deflated energy estimator (raw Vulkan): E = %.5f (5w/2 = 2.5, "
+        "coarse grid), |dE| %.1e  [%s]\n",
+        stats.energy, e_err, energy_ok ? "PASS" : "FAIL");
 
     // copy_into_psi (quantum-jump collapse): bitwise copy of the state.
-    engine.copy_into_psi(ground_h);
     std::vector<float> copied;
-    if (!engine.readback(copied)) {
+    if (!engine.copy_into_psi(ground_h) || !engine.readback(copied)) {
         std::printf("deflation (raw Vulkan): copy readback FAIL\n");
         return false;
     }
     const std::vector<float> ground_staged = to_rg32f(ground.data());
-    double copy_err = 0.0;
-    for (std::size_t i = 0; i < copied.size(); ++i) {
-        copy_err = std::max(
-            copy_err, static_cast<double>(std::abs(copied[i] - ground_staged[i])));
-    }
+    const double copy_err = max_abs_diff(copied, ground_staged, copied.size());
     const bool copy_ok = copy_err == 0.0;
     std::printf("  copy_into_psi (raw Vulkan): max err %.3e  [%s]\n", copy_err,
                 copy_ok ? "PASS" : "FAIL");
 
-    const bool pass = ip_ok && relax_ok && copy_ok;
+    const bool pass = ip_ok && relax_ok && energy_ok && copy_ok;
     std::printf("deflation (raw Vulkan): [%s]\n", pass ? "PASS" : "FAIL");
     return pass;
 }
@@ -3015,13 +2765,12 @@ bool check_engine_driven(ses_vk::DeviceContext& ctx) {
                                                  ses::Vec3d{0.0, 0.5, 0.0});
 
     ses_vk::Engine engine;
-    if (!engine.initialize(ctx, g, engine_blobs_8(), v, dt, psi0.data())) {
+    if (!engine.initialize(ctx, g, ses_vk::engine_blobs(8), v, dt, psi0.data())) {
         std::printf("driven 20 steps (raw Vulkan): engine init FAIL\n");
         return false;
     }
-    engine.driven_step(drive, 1.3, dt, 20);
     std::vector<float> gpu_out;
-    if (!engine.readback(gpu_out)) {
+    if (!engine.driven_step(drive, 1.3, dt, 20) || !engine.readback(gpu_out)) {
         std::printf("driven 20 steps (raw Vulkan): readback FAIL\n");
         return false;
     }
@@ -3055,12 +2804,14 @@ bool check_engine_magnetic(ses_vk::DeviceContext& ctx) {
         ses::Vec3d{0.0, 0.4, 0.0});
 
     ses_vk::Engine engine;
-    if (!engine.initialize(ctx, g, engine_blobs_8(), v, dt, psi0.data())) {
+    if (!engine.initialize(ctx, g, ses_vk::engine_blobs(8), v, dt, psi0.data())) {
         std::printf("magnetic (raw Vulkan): engine init FAIL\n");
         return false;
     }
 
-    engine.rotate_z_shear(0.6);
+    if (!engine.rotate_z_shear(0.6)) {
+        return fail("magnetic (raw Vulkan)", "rotate");
+    }
     std::vector<float> gpu_out;
     if (!engine.readback(gpu_out)) {
         std::printf("magnetic (raw Vulkan): rotate readback FAIL\n");
@@ -3070,7 +2821,7 @@ bool check_engine_magnetic(ses_vk::DeviceContext& ctx) {
     ses::rotate_z(cpu, 0.6);
     const ErrStats rot = compare_interleaved(gpu_out, cpu.data());
     const double rot_err = rot.max_err;
-    const double rot_tol = rot.tol(1e-3, 1e-4);
+    const double rot_tol = rot.tol();
     const bool rot_ok = rot_err < rot_tol;
     std::printf(
         "  rotate_z (three-shear, raw Vulkan): max |gpu - cpu| = %.3e "
@@ -3080,10 +2831,12 @@ bool check_engine_magnetic(ses_vk::DeviceContext& ctx) {
     bool step_ok = true;
     for (int fa : {2, 0}) {  // axis z then x
         const ses::MagneticPropagator3D mprop{g, v, dt, b, fa};
-        engine.set_potential(mprop.effective_potential());
-        engine.upload_state(psi0.data());
-        engine.magnetic_step(fa, 0.5 * b * (0.5 * dt), 20);
-        if (!engine.readback(gpu_out)) {
+        if (!engine.set_potential(mprop.effective_potential()) ||
+            !engine.upload_state(psi0.data())) {
+            return fail("magnetic (raw Vulkan)", "upload");
+        }
+        if (!engine.magnetic_step(fa, 0.5 * b * (0.5 * dt), 20) ||
+            !engine.readback(gpu_out)) {
             std::printf("magnetic (raw Vulkan): step readback FAIL\n");
             return false;
         }
@@ -3091,7 +2844,7 @@ bool check_engine_magnetic(ses_vk::DeviceContext& ctx) {
         mprop.step(cpu2, 20);
         const ErrStats cmp = compare_interleaved(gpu_out, cpu2.data());
         const double err = cmp.max_err;
-        const double tol = cmp.tol(2e-3, 1e-4);
+        const double tol = cmp.tol();
         const bool ok = err < tol;
         std::printf(
             "  magnetic step %c (raw Vulkan): max |gpu - cpu| = %.3e "
@@ -3105,17 +2858,77 @@ bool check_engine_magnetic(ses_vk::DeviceContext& ctx) {
     return pass;
 }
 
-// Orbital synthesis: psi = (u(|r|)/|r|) Y_lm built on the GPU from a radial
-// table, vs core synthesize_orbital, across l = 0..5 and several m.
-bool check_engine_synth(ses_vk::DeviceContext& ctx) {
+// magnetic_step with the mask, as recorded: R(a) (S M R(2a))^(n-1) S R(a) M.
+// At a = 0.05 a missing, doubled or misplaced mask is >= 1.2e-3 off.
+bool check_engine_magnetic_absorb(ses_vk::DeviceContext& ctx) {
+    const char* name = "engine magnetic absorb";
     const ses::Grid1D axis{-4.0, 4.0, 8};
+    const ses::Grid3D g{axis, axis, axis};
+    const std::vector<double> v =
+        ses::soft_coulomb_potential(g, 1.0, 1.0, ses::Vec3d{});
+    const double dt = 0.02;
+    const double half_angle = 0.05;
+    const int steps = 20;
+    const std::vector<double> mask = ses::absorbing_mask(g, 2.0);
+    const ses::SplitOperator3D strang{g, v, dt};
+    const ses::Field3D psi0 = ses::gaussian_wavepacket(
+        g, ses::Vec3d{1.0, 0.0, 0.5}, ses::Vec3d{1.4, 1.4, 1.4},
+        ses::Vec3d{0.0, 0.4, 0.0});
+    const auto damp = [&mask](ses::Field3D& f) {
+        for (std::size_t i = 0; i < mask.size(); ++i) {
+            f.data()[i] *= mask[i];
+        }
+    };
+
+    ses_vk::Engine engine;
+    if (!engine.initialize(ctx, g, ses_vk::engine_blobs(8), v, dt, psi0.data()) ||
+        !engine.set_absorber(mask)) {
+        return fail(name, "setup");
+    }
+    bool all_pass = true;
+    for (const int fa : {2, 0}) {  // field along z then x
+        std::vector<float> gpu_out;
+        if (!engine.upload_state(psi0.data()) ||
+            !engine.magnetic_step(fa, half_angle, steps, {.absorb = true}) ||
+            !engine.readback(gpu_out)) {
+            return fail(name, "batch");
+        }
+        ses::Field3D cpu = psi0;
+        ses::rotate_axis(cpu, fa, half_angle);
+        for (int s = 0; s < steps; ++s) {
+            strang.step(cpu, 1);
+            if (s + 1 < steps) {
+                damp(cpu);
+                ses::rotate_axis(cpu, fa, 2.0 * half_angle);
+            } else {
+                ses::rotate_axis(cpu, fa, half_angle);
+                damp(cpu);
+            }
+        }
+        const ErrStats cmp = compare_interleaved(gpu_out, cpu.data());
+        const bool pass = cmp.max_err < cmp.tol();
+        std::printf("%s %c (raw Vulkan): max |gpu - cpu| = %.3e (tol %.3e)  "
+                    "[%s]\n",
+                    name, fa == 2 ? 'z' : 'x', cmp.max_err, cmp.tol(),
+                    pass ? "PASS" : "FAIL");
+        all_pass = all_pass && pass;
+    }
+    return all_pass;
+}
+
+// Orbital synthesis: psi = (u(|r|)/|r|) Y_lm built on the GPU from a radial
+// table, vs core synthesize_orbital, for every (l, m) of the ylm.slang table
+// (each entry is its own hand-copied polynomial). Both sides normalize: a
+// constant factor is check_engine_project's to see.
+bool check_engine_synth(ses_vk::DeviceContext& ctx) {
+    const ses::Grid1D axis{-3.2, 3.2, 8};  // dV != 1
     const ses::Grid3D g{axis, axis, axis};
     const std::vector<double> v =
         ses::soft_coulomb_potential(g, 1.0, 1.0, ses::Vec3d{});
     ses::Field3D seed = ses::gaussian_wavepacket(
         g, ses::Vec3d{}, ses::Vec3d{1.5, 1.5, 1.5}, ses::Vec3d{});
     ses_vk::Engine engine;
-    if (!engine.initialize(ctx, g, engine_blobs_8(), v, 0.02, seed.data())) {
+    if (!engine.initialize(ctx, g, ses_vk::engine_blobs(8), v, 0.02, seed.data())) {
         std::printf("orbital synthesis (raw Vulkan): engine init FAIL\n");
         return false;
     }
@@ -3125,26 +2938,24 @@ bool check_engine_synth(ses_vk::DeviceContext& ctx) {
     for (int i = 0; i < rg.n; ++i) {
         vr[static_cast<std::size_t>(i)] = 0.5 * rg.r(i) * rg.r(i);
     }
-    struct SynCase {
-        int l, k, m;
-    };
-    const SynCase cases[] = {{0, 0, 0}, {1, 0, -1}, {2, 0, 1}, {3, 0, -2},
-                             {4, 0, 3}, {5, 0, 5},  {5, 0, 0}};
     double worst = 0.0;
-    for (const SynCase& c : cases) {
+    for (int l = 0; l <= 5; ++l) {
         const ses::RadialState st =
-            ses::radial_eigenstate(rg, ses::radial_hamiltonian(rg, vr, c.l), c.k);
-        const ses::Field3D cpu = ses::synthesize_orbital(g, rg, st.u, c.l, c.m);
-        if (!engine.synthesize_into_psi(st.u, c.l, c.m, rg.h(), rg.rmax, rg.n)) {
-            std::printf("orbital synthesis (raw Vulkan): synthesize FAIL\n");
-            return false;
+            ses::radial_eigenstate(rg, ses::radial_hamiltonian(rg, vr, l), 0);
+        for (int m = -l; m <= l; ++m) {
+            const ses::Field3D cpu = ses::synthesize_orbital(g, rg, st.u, l, m);
+            if (!engine.synthesize_into_psi(st.u, l, m, rg.h(), rg.rmax,
+                                            rg.n)) {
+                std::printf("orbital synthesis (raw Vulkan): synthesize FAIL\n");
+                return false;
+            }
+            std::vector<float> gpu;
+            if (!engine.readback(gpu)) {
+                std::printf("orbital synthesis (raw Vulkan): readback FAIL\n");
+                return false;
+            }
+            worst = worst_of(worst, compare_interleaved(gpu, cpu.data()).max_err);
         }
-        std::vector<float> gpu;
-        if (!engine.readback(gpu)) {
-            std::printf("orbital synthesis (raw Vulkan): readback FAIL\n");
-            return false;
-        }
-        worst = std::max(worst, compare_interleaved(gpu, cpu.data()).max_err);
     }
     const bool ok = worst < 1e-4;
     std::printf(
@@ -3155,19 +2966,20 @@ bool check_engine_synth(ses_vk::DeviceContext& ctx) {
 }
 
 // Engine-level mean force: enable_mean_force (in-shader periodic central
-// differences of the engine's own V) + the <grad V> reduction, vs the same
-// construction in CPU double on the fp64 field. Rel tolerance covers the
-// fp32 psi/V narrowing.
+// differences of the engine's own V) + the <grad V> reduction, vs
+// ses::mean_potential_gradient on the fp64 field. Rel tolerance covers the
+// fp32 psi/V narrowing. Per component, off-center on all three axes and with
+// three spacings: each inv_2h[] entry has its own nonzero witness.
 bool check_engine_force(ses_vk::DeviceContext& ctx) {
-    const ses::Grid1D axis{-4.0, 4.0, 8};
-    const ses::Grid3D g{axis, axis, axis};
+    const ses::Grid3D g{ses::Grid1D{-4.0, 4.0, 8}, ses::Grid1D{-4.8, 4.8, 8},
+                        ses::Grid1D{-3.2, 3.2, 8}};
     const std::vector<double> v =
         ses::soft_coulomb_potential(g, 1.0, 1.0, ses::Vec3d{});
-    ses::Field3D psi0 = ses::gaussian_wavepacket(g, ses::Vec3d{1.0, 0.3, 0.0},
+    ses::Field3D psi0 = ses::gaussian_wavepacket(g, ses::Vec3d{1.0, 0.3, -0.6},
                                                  ses::Vec3d{1.2, 1.2, 1.2},
                                                  ses::Vec3d{});
     ses_vk::Engine engine;
-    if (!engine.initialize(ctx, g, engine_blobs_8(), v, 0.02, psi0.data())) {
+    if (!engine.initialize(ctx, g, ses_vk::engine_blobs(8), v, 0.02, psi0.data())) {
         std::printf("mean force (raw Vulkan): engine init FAIL\n");
         return false;
     }
@@ -3176,134 +2988,128 @@ bool check_engine_force(ses_vk::DeviceContext& ctx) {
         return false;
     }
     const ses::Vec3d gpu = engine.mean_force();
-
-    const int n = g.x.n;
-    double cpu[3] = {0.0, 0.0, 0.0};
-    const double i2h[3] = {1.0 / (2.0 * g.x.spacing()),
-                           1.0 / (2.0 * g.y.spacing()),
-                           1.0 / (2.0 * g.z.spacing())};
-    for (int k = 0; k < n; ++k) {
-        for (int j = 0; j < n; ++j) {
-            for (int i = 0; i < n; ++i) {
-                const std::size_t idx = static_cast<std::size_t>(g.flat(i, j, k));
-                const double d = psi0.data()[idx].real() * psi0.data()[idx].real() +
-                                 psi0.data()[idx].imag() * psi0.data()[idx].imag();
-                const double gx =
-                    (v[static_cast<std::size_t>(g.flat((i + 1) % n, j, k))] -
-                     v[static_cast<std::size_t>(g.flat((i - 1 + n) % n, j, k))]) *
-                    i2h[0];
-                const double gy =
-                    (v[static_cast<std::size_t>(g.flat(i, (j + 1) % n, k))] -
-                     v[static_cast<std::size_t>(g.flat(i, (j - 1 + n) % n, k))]) *
-                    i2h[1];
-                const double gz =
-                    (v[static_cast<std::size_t>(g.flat(i, j, (k + 1) % n))] -
-                     v[static_cast<std::size_t>(g.flat(i, j, (k - 1 + n) % n))]) *
-                    i2h[2];
-                cpu[0] += d * gx;
-                cpu[1] += d * gy;
-                cpu[2] += d * gz;
-            }
-        }
-    }
-    const double dv = g.cell_volume();
-    cpu[0] *= dv;
-    cpu[1] *= dv;
-    cpu[2] *= dv;
-    const double mag =
-        std::sqrt(cpu[0] * cpu[0] + cpu[1] * cpu[1] + cpu[2] * cpu[2]);
-    const double err = std::sqrt((gpu.x - cpu[0]) * (gpu.x - cpu[0]) +
-                                 (gpu.y - cpu[1]) * (gpu.y - cpu[1]) +
-                                 (gpu.z - cpu[2]) * (gpu.z - cpu[2]));
-    const double rel = (mag > 0.0) ? err / mag : err;
+    const ses::Vec3d cpu = ses::mean_potential_gradient(psi0, v, g);
+    double rel = worst_of(0.0, gpu.x / cpu.x - 1.0);
+    rel = worst_of(rel, gpu.y / cpu.y - 1.0);
+    rel = worst_of(rel, gpu.z / cpu.z - 1.0);
     const bool pass = rel < 1e-4;
-    std::printf("engine mean force (raw Vulkan): rel err = %.3e  [%s]\n", rel,
-                pass ? "PASS" : "FAIL");
+    std::printf("engine mean force (raw Vulkan): <grad V> = (%.4f, %.4f, %.4f),"
+                " worst component rel err = %.3e  [%s]\n",
+                cpu.x, cpu.y, cpu.z, rel, pass ? "PASS" : "FAIL");
     return pass;
 }
 
+// Cell (1,0,0) sits within fp32 rounding of rmax: r = nextafter(8.0f, 0), where
+// i0 = int(r / h - 1) is 59 in fp64 but 60 == n_radial in fp32. Its radial
+// weight is ~0, never 1/r. Cell (0,0,0) is an ordinary bin at r ~ 7.
+// Why 60: fl(h) is 5.6e-8 short of h, nearly r's own 6.0e-8 from rmax, so an
+// inexact GPU division still rounds r / h up to 61 (72 never did on the P5000).
+struct StraddlerRig {
+    static constexpr int kCell = 1;
+    ses::RadialGrid rg{8.0, 60};
+    ses::Grid3D g;
+
+    StraddlerRig() {
+        const double x = static_cast<double>(std::nextafter(8.0f, 0.0f));
+        const ses::Grid1D ax{0.0, 7.0, 8};
+        g = ses::Grid3D{ses::Grid1D{x - 1.0, x + 7.0, 8}, ax, ax};
+    }
+    bool straddles() const {
+        const double r = g.x.coord(kCell);
+        const float rf = static_cast<float>(r);
+        const float hf = static_cast<float>(rg.h());
+        return r < rg.rmax && static_cast<int>(r / rg.h() - 1.0) == rg.n - 1 &&
+               static_cast<int>(rf / hf - 1.0f) == rg.n;
+    }
+};
+
 // Orbital-free angular projection: GPU deposit (sorted-gather per radial
-// bin) + CPU-double radial dot vs project_radial_angular, plus determinism
-// (a second deposit must reproduce the amplitude bit-for-bit).
+// bin) + CPU-double radial dot vs project_radial_angular for every (l, m) of
+// the ylm.slang table, plus determinism (a second deposit must reproduce the
+// amplitude bit-for-bit).
 bool check_engine_project(ses_vk::DeviceContext& ctx) {
-    const ses::Grid1D axis{-4.0, 4.0, 8};
+    const ses::Grid1D axis{-3.2, 3.2, 8};  // dV != 1
     const ses::Grid3D g{axis, axis, axis};
     const std::vector<double> v =
         ses::soft_coulomb_potential(g, 1.0, 1.0, ses::Vec3d{});
     ses::Field3D seed = ses::gaussian_wavepacket(
         g, ses::Vec3d{}, ses::Vec3d{1.5, 1.5, 1.5}, ses::Vec3d{});
     ses_vk::Engine engine;
-    if (!engine.initialize(ctx, g, engine_blobs_8(), v, 0.02, seed.data())) {
+    if (!engine.initialize(ctx, g, ses_vk::engine_blobs(8), v, 0.02, seed.data())) {
         std::printf("orbital-free projection (raw Vulkan): engine init FAIL\n");
         return false;
     }
-    const ses::RadialGrid rg{8.0, 200};
-    std::vector<std::vector<double>> u_by_level(2);
+    const int l_max = 5;
+    std::vector<ses::ProjectorState> states;
     for (int lev = 0; lev < 2; ++lev) {
-        u_by_level[static_cast<std::size_t>(lev)].resize(
-            static_cast<std::size_t>(rg.n));
-        for (int i = 0; i < rg.n; ++i) {
-            const double r = rg.r(i);
-            u_by_level[static_cast<std::size_t>(lev)][static_cast<std::size_t>(i)] =
-                (lev == 0) ? r * std::exp(-r) : r * r * std::exp(-0.5 * r);
+        for (int l = 0; l <= l_max; ++l) {
+            for (int m = -l; m <= l; ++m) {
+                states.push_back({lev, l, m});
+            }
         }
     }
-    const int l_max = 5;
-    const ses::RadialBinIndex idx = ses::build_radial_bin_index(g, rg);
-    if (!engine.set_projection_index(idx.sorted_cell, idx.bin_off, rg.n, rg.h(),
-                                     l_max)) {
-        std::printf(
-            "orbital-free projection (raw Vulkan): set_projection_index "
-            "FAIL\n");
-        return false;
-    }
-
-    ses::Field3D psi = ses::gaussian_wavepacket(g, ses::Vec3d{1.0, 0.5, -0.4},
-                                                ses::Vec3d{1.7, 1.7, 1.7},
-                                                ses::Vec3d{0.3, -0.2, 0.1});
-    engine.upload_state(psi.data());
-    const bool deposited = engine.project_psi();
-
-    const std::vector<ses::ProjectorState> states = {
-        {0, 0, 0}, {1, 1, 0}, {1, 1, 1}, {0, 2, -1}, {1, 4, 2}, {0, 5, 3}};
-    const ses::RadialAngularProjection cpu =
-        ses::project_radial_angular(psi, rg, u_by_level, states, l_max);
+    const ses::Field3D psi = ses::gaussian_wavepacket(
+        g, ses::Vec3d{1.0, 0.5, -0.4}, ses::Vec3d{1.7, 1.7, 1.7},
+        ses::Vec3d{0.3, -0.2, 0.1});
+    bool deposited = engine.upload_state(psi.data());
+    bool deterministic = true;
+    int fullest = 0;
+    // Relative to the amplitude itself: no component may hide behind a big one.
     double worst = 0.0;
-    bool finite = true;  // std::max below would drop a NaN error
-    for (std::size_t s = 0; s < states.size(); ++s) {
-        const ses::ProjectorState& st = states[s];
-        const std::complex<double> gpu = engine.project_amplitude(
-            u_by_level[static_cast<std::size_t>(st.level)], st.l, st.m);
-        const std::complex<double> ref =
-            cpu.amp[s] * std::sqrt(cpu.norm2[static_cast<std::size_t>(s)]);
-        finite = finite && std::isfinite(gpu.real()) &&
-                 std::isfinite(gpu.imag());
-        const double e = std::max(std::abs(gpu.real() - ref.real()),
-                                  std::abs(gpu.imag() - ref.imag())) /
-                         (1.0 + std::abs(ref));
-        worst = std::max(worst, e);
+    double smallest = std::numeric_limits<double>::infinity();
+    // 200 shells hold fewer cells each than the kernel has lanes; 8 hold more.
+    for (const int shells : {200, 8}) {
+        const ses::RadialGrid rg{8.0, shells};
+        std::vector<std::vector<double>> u_by_level(2);
+        for (int i = 0; i < rg.n; ++i) {
+            const double r = rg.r(i);
+            u_by_level[0].push_back(r * std::exp(-r));
+            u_by_level[1].push_back(r * r * std::exp(-0.5 * r));
+        }
+        const ses::RadialBinIndex idx = ses::build_radial_bin_index(g, rg);
+        for (std::size_t b = 1; b < idx.bin_off.size(); ++b) {
+            fullest = std::max(fullest, static_cast<int>(idx.bin_off[b] -
+                                                         idx.bin_off[b - 1]));
+        }
+        if (!engine.set_projection_index(idx.sorted_cell, idx.bin_off, rg.n,
+                                         rg.h(), l_max)) {
+            std::printf(
+                "orbital-free projection (raw Vulkan): set_projection_index "
+                "FAIL\n");
+            return false;
+        }
+        deposited = deposited && engine.project_psi();
+        const ses::RadialAngularProjection cpu =
+            ses::project_radial_angular(psi, rg, u_by_level, states, l_max);
+        for (std::size_t s = 0; s < states.size(); ++s) {
+            const ses::ProjectorState& st = states[s];
+            const std::complex<double> gpu = engine.project_amplitude(
+                u_by_level[static_cast<std::size_t>(st.level)], st.l, st.m);
+            const std::complex<double> ref =
+                cpu.amp[s] * std::sqrt(cpu.norm2[s]);
+            worst = worst_of(worst, std::abs(gpu - ref) / std::abs(ref));
+            smallest = std::min(smallest, std::abs(ref));
+        }
+        const std::complex<double> a1 =
+            engine.project_amplitude(u_by_level[1], 1, 0);
+        const bool redeposited = engine.project_psi();
+        const std::complex<double> a2 =
+            engine.project_amplitude(u_by_level[1], 1, 0);
+        deterministic = deterministic && redeposited && a1 == a2;
     }
-    const std::complex<double> a1 = engine.project_amplitude(u_by_level[1], 1, 0);
-    const bool redeposited = engine.project_psi();
-    const std::complex<double> a2 = engine.project_amplitude(u_by_level[1], 1, 0);
-    const bool deterministic = redeposited && a1 == a2;
 
-    // Near-rmax fp32 straddler: cell (7,0,0) rounds to i0=71 on CPU g.x.coord(7)
-    // and to i0=72==nr (frac=0) on GPU cell_pos; weight must vanish, not jump to 1/r.
-    const ses::RadialGrid rg_s{8.0, 72};
-    const ses::Grid1D ax_sx{1.0 - std::ldexp(1.0, -18),
-                            8.0 - 1.51 * std::ldexp(1.0, -21), 8};
-    const ses::Grid1D ax_s0{0.0, 7.0, 8};
-    const ses::Grid3D g_s{ax_sx, ax_s0, ax_s0};
+    const StraddlerRig rig_s;
+    const ses::RadialGrid& rg_s = rig_s.rg;
+    const ses::Grid3D& g_s = rig_s.g;
     ses::Field3D psi_s{g_s};
-    psi_s(7, 0, 0) = {1.0, 0.0};
+    psi_s(StraddlerRig::kCell, 0, 0) = {1.0, 0.0};
     const std::vector<double> v_s(static_cast<std::size_t>(g_s.size()), 0.0);
     std::vector<std::vector<double>> u_s(
         1, std::vector<double>(static_cast<std::size_t>(rg_s.n), 1.0));
     ses_vk::Engine eng_s;
     bool straddler_ok = false;
     double straddler_err = 1.0;
-    if (eng_s.initialize(ctx, g_s, engine_blobs_8(), v_s, 0.02, psi_s.data())) {
+    if (eng_s.initialize(ctx, g_s, ses_vk::engine_blobs(8), v_s, 0.02, psi_s.data())) {
         const ses::RadialBinIndex idx_s = ses::build_radial_bin_index(g_s, rg_s);
         if (eng_s.set_projection_index(idx_s.sorted_cell, idx_s.bin_off, rg_s.n,
                                        rg_s.h(), 0) &&
@@ -3321,28 +3127,31 @@ bool check_engine_project(ses_vk::DeviceContext& ctx) {
         eng_s.destroy();
     }
 
-    const bool ok = deposited && finite && worst < 1e-3 && deterministic &&
-                    straddler_ok;
+    const bool straddles = rig_s.straddles();
+    const bool ok = deposited && worst < 1e-3 && deterministic && straddles &&
+                    straddler_ok && fullest > 2 * 64;  // three gather rounds
     std::printf(
-        "orbital-free projection <n|psi> (raw Vulkan): deposited %d, finite "
-        "%d, max rel = %.3e, straddler = %.3e, deterministic = %d  [%s]\n",
-        deposited ? 1 : 0, finite ? 1 : 0, worst, straddler_err,
-        deterministic ? 1 : 0, ok ? "PASS" : "FAIL");
+        "orbital-free projection <n|psi> (raw Vulkan): deposited %d, max rel = "
+        "%.3e over %zu (smallest |amp| %.1e, fullest shell %d cells), "
+        "straddler = %.3e (straddles %d), deterministic = %d  [%s]\n",
+        deposited ? 1 : 0, worst, 2 * states.size(), smallest, fullest,
+        straddler_err, straddles ? 1 : 0, deterministic ? 1 : 0,
+        ok ? "PASS" : "FAIL");
     return ok;
 }
 
 // dipole_between from two resident states (synthesized on the GPU via
-// synthesize_state -- also exercising the psi-untouched atlas path) vs the
-// CPU double reduction over the same synthesized orbitals.
+// synthesize_state -- also exercising the psi-untouched atlas path) vs
+// ses::dipole_matrix_element over the same synthesized orbitals.
 bool check_engine_dipole_between(ses_vk::DeviceContext& ctx) {
-    const ses::Grid1D axis{-4.0, 4.0, 8};
+    const ses::Grid1D axis{-3.2, 3.2, 8};  // dV != 1
     const ses::Grid3D g{axis, axis, axis};
     const std::vector<double> v =
         ses::soft_coulomb_potential(g, 1.0, 1.0, ses::Vec3d{});
     ses::Field3D seed = ses::gaussian_wavepacket(
         g, ses::Vec3d{}, ses::Vec3d{1.5, 1.5, 1.5}, ses::Vec3d{});
     ses_vk::Engine engine;
-    if (!engine.initialize(ctx, g, engine_blobs_8(), v, 0.02, seed.data())) {
+    if (!engine.initialize(ctx, g, ses_vk::engine_blobs(8), v, 0.02, seed.data())) {
         std::printf("dipole_between (raw Vulkan): engine init FAIL\n");
         return false;
     }
@@ -3367,45 +3176,10 @@ bool check_engine_dipole_between(ses_vk::DeviceContext& ctx) {
     }
     const ses::DipoleMatrixElement gpu = engine.dipole_between(to_h, from_h);
 
-    ses::Field3D to_f = ses::synthesize_orbital(g, rg, s0.u, 0, 0);
-    ses::Field3D from_f = ses::synthesize_orbital(g, rg, p0.u, 1, 0);
-    const double dv = g.cell_volume();
-    double d6[6] = {0, 0, 0, 0, 0, 0};
-    const int n = g.x.n;
-    for (int k = 0; k < n; ++k) {
-        for (int j = 0; j < n; ++j) {
-            for (int i = 0; i < n; ++i) {
-                const std::size_t id = static_cast<std::size_t>(g.flat(i, j, k));
-                const double r[3] = {g.x.xmin + i * g.x.spacing(),
-                                     g.y.xmin + j * g.y.spacing(),
-                                     g.z.xmin + k * g.z.spacing()};
-                const double ar = to_f.data()[id].real();
-                const double ai = to_f.data()[id].imag();
-                const double br = from_f.data()[id].real();
-                const double bi = from_f.data()[id].imag();
-                const double c_re = ar * br + ai * bi;
-                const double c_im = ar * bi - ai * br;
-                for (int a = 0; a < 3; ++a) {
-                    d6[2 * a + 0] += c_re * r[a];
-                    d6[2 * a + 1] += c_im * r[a];
-                }
-            }
-        }
-    }
-    const std::complex<double> cpu[3] = {
-        std::complex<double>{d6[0] * dv, d6[1] * dv},
-        std::complex<double>{d6[2] * dv, d6[3] * dv},
-        std::complex<double>{d6[4] * dv, d6[5] * dv}};
-    const std::complex<double> gv[3] = {gpu.x, gpu.y, gpu.z};
-    double mag2 = 0.0;
-    double err2 = 0.0;
-    for (int c = 0; c < 3; ++c) {
-        mag2 += cpu[c].real() * cpu[c].real() + cpu[c].imag() * cpu[c].imag();
-        const double dr = gv[c].real() - cpu[c].real();
-        const double di = gv[c].imag() - cpu[c].imag();
-        err2 += dr * dr + di * di;
-    }
-    const double rel = (mag2 > 0.0) ? std::sqrt(err2 / mag2) : std::sqrt(err2);
+    const double rel = rel_err(
+        gpu, ses::dipole_matrix_element(
+                 ses::synthesize_orbital(g, rg, s0.u, 0, 0),
+                 ses::synthesize_orbital(g, rg, p0.u, 1, 0)));
     const bool pass = rel < 1e-4;
     std::printf("dipole_between resident states (raw Vulkan): rel err = %.3e  "
                 "[%s]\n",
@@ -3428,7 +3202,7 @@ bool check_engine_fp16_consumers(ses_vk::DeviceContext& ctx) {
                                                  ses::Vec3d{1.4, 1.4, 1.4},
                                                  ses::Vec3d{});
     ses_vk::Engine engine;
-    if (!engine.initialize(ctx, g, engine_blobs_8(), v, 0.02, psi0.data())) {
+    if (!engine.initialize(ctx, g, ses_vk::engine_blobs(8), v, 0.02, psi0.data())) {
         std::printf("fp16 consumers (raw Vulkan): engine init FAIL\n");
         return false;
     }
@@ -3455,8 +3229,8 @@ bool check_engine_fp16_consumers(ses_vk::DeviceContext& ctx) {
     // inner_with_psi: fp32 vs fp16 of the SAME state.
     const std::complex<double> i32 = engine.inner_with_psi(s_f32);
     const std::complex<double> i16 = engine.inner_with_psi(s_f16);
-    const double inner_err = std::max(std::abs(i32.real() - i16.real()),
-                                      std::abs(i32.imag() - i16.imag()));
+    const double inner_err = worst_of(std::abs(i32.real() - i16.real()),
+                                      i32.imag() - i16.imag());
 
     // dipole_between: (fp16 to | fp32 from) vs (fp32 to | fp32 from).
     const ses::DipoleMatrixElement d32 = engine.dipole_between(s_f32, p_f32);
@@ -3465,8 +3239,8 @@ bool check_engine_fp16_consumers(ses_vk::DeviceContext& ctx) {
     const std::complex<double> a[3] = {d32.x, d32.y, d32.z};
     const std::complex<double> b[3] = {d16.x, d16.y, d16.z};
     for (int c = 0; c < 3; ++c) {
-        dip_err = std::max(dip_err, std::abs(a[c].real() - b[c].real()));
-        dip_err = std::max(dip_err, std::abs(a[c].imag() - b[c].imag()));
+        dip_err = worst_of(dip_err, a[c].real() - b[c].real());
+        dip_err = worst_of(dip_err, a[c].imag() - b[c].imag());
     }
     const double worst = std::max(inner_err, dip_err);
     const bool pass = worst < 3e-3;  // fp16 storage precision
@@ -3566,8 +3340,8 @@ float f16_quantize_rtz(float x) {
 }
 
 // initialize -> destroy -> initialize on the SAME Engine object: the second
-// run must re-create every lazily-wired descriptor set (reset_lazy_state),
-// so a step matches the CPU oracle. Without the reset the stale handles bind
+// run must re-create every lazily-wired descriptor set (destroy() resets the
+// whole EngineSession), so a step matches the CPU oracle. Without the reset the stale handles bind
 // freed sets (validation error / garbage). SES_VK_VALIDATION=1 also asserts
 // zero layer errors across the re-init.
 bool check_engine_reinit(ses_vk::DeviceContext& ctx) {
@@ -3581,26 +3355,25 @@ bool check_engine_reinit(ses_vk::DeviceContext& ctx) {
                                                  ses::Vec3d{1.2, 1.2, 1.2},
                                                  ses::Vec3d{0.0, 0.5, 0.0});
 
-    // The op sequence exercises the LAZY descriptor sets reset_lazy_state
-    // guards: set_absorber (damp_/pd_full_/pd_half_ sets) + write_psi_to_volume
-    // (store_ ping-pong) + a fused absorb+bridge step. A step() with the
-    // default absorb=false/bridge=false would touch only EAGER sets and prove
-    // nothing about the reset.
+    // absorb + bridge touch the LAZY sets; a default step only EAGER ones.
     auto run = [&](ses_vk::Engine& e, int nsteps) -> bool {
         if (!e.set_absorber(mask)) {
-            return false;
+            return fail("engine reinit", "set_absorber");
         }
         if (!e.write_psi_to_volume()) {
-            return false;
+            return fail("engine reinit", "write_psi_to_volume");
         }
-        e.step(nsteps, {.absorb = true, .bridge = true});
-        return true;
+        const VkImageView shown = e.volume_view();
+        if (!e.step(nsteps, {.absorb = true, .bridge = true})) {
+            return fail("engine reinit", "step");
+        }
+        return e.volume_view() != shown || fail("engine reinit", "bridge flip");
     };
 
     // Reference: a FRESH engine that ran the sequence once -- the deterministic
     // fp32 result a correct re-init must reproduce bit-for-bit.
     ses_vk::Engine ref;
-    if (!ref.initialize(ctx, g, engine_blobs_8(), v, dt, psi0.data()) ||
+    if (!ref.initialize(ctx, g, ses_vk::engine_blobs(8), v, dt, psi0.data()) ||
         !run(ref, 20)) {
         std::printf("engine reinit (raw Vulkan): reference FAIL\n");
         return false;
@@ -3611,22 +3384,16 @@ bool check_engine_reinit(ses_vk::DeviceContext& ctx) {
         return false;
     }
 
-    // Subject: run the lazy sequence, tear down, re-init, RE-run it. This
-    // EXERCISES the lazy re-creation paths (a reset bug that makes cycle 2 fail
-    // to re-create, or crash, surfaces here) and, under SES_VK_VALIDATION=1,
-    // the layer flags a bind of a freed cycle-1 descriptor. LIMIT: with no
-    // validation layer the freed-set bind is UB that VMA masks by reusing
-    // cycle-1's memory for cycle-2's buffers, so the output can COINCIDE --
-    // output comparison alone cannot guarantee the reset is complete; the
-    // validation layer is what makes this strict.
+    // LIMIT: without the validation layer a stale bind can coincide (VMA hands
+    // cycle 2 the memory of cycle 1).
     ses_vk::Engine sub;
-    if (!sub.initialize(ctx, g, engine_blobs_8(), v, dt, psi0.data()) ||
+    if (!sub.initialize(ctx, g, ses_vk::engine_blobs(8), v, dt, psi0.data()) ||
         !run(sub, 3)) {
         std::printf("engine reinit (raw Vulkan): first cycle FAIL\n");
         return false;
     }
     sub.destroy();
-    if (!sub.initialize(ctx, g, engine_blobs_8(), v, dt, psi0.data()) ||
+    if (!sub.initialize(ctx, g, ses_vk::engine_blobs(8), v, dt, psi0.data()) ||
         !run(sub, 20)) {
         std::printf("engine reinit (raw Vulkan): second cycle FAIL\n");
         return false;
@@ -3636,19 +3403,13 @@ bool check_engine_reinit(ses_vk::DeviceContext& ctx) {
         std::printf("engine reinit (raw Vulkan): subject readback FAIL\n");
         return false;
     }
-    double max_err = 0.0;
-    for (std::size_t i = 0; i < sub_out.size(); ++i) {
-        max_err = std::max(max_err, static_cast<double>(
-                                        std::abs(sub_out[i] - ref_out[i])));
-    }
     // Deterministic ops on one device -> bitwise equal iff every lazy set was
-    // rebuilt; a stale-bind yields garbage (>> tol) or a device error.
-    const double tol = 1e-6;
-    const bool pass = max_err < tol && sub.volume_view() != VK_NULL_HANDLE;
+    // rebuilt; a stale-bind yields garbage or a device error.
+    const bool pass = same_bits(sub_out, ref_out);
     std::printf(
         "engine reinit (lazy sets: init->run->destroy->init->run vs fresh ref, "
-        "raw Vulkan): max |sub - ref| = %.3e (tol %.0e)  [%s]\n",
-        max_err, tol, pass ? "PASS" : "FAIL");
+        "raw Vulkan): max |sub - ref| = %.3e (bitwise)  [%s]\n",
+        max_abs_diff(sub_out, ref_out, sub_out.size()), pass ? "PASS" : "FAIL");
     return pass;
 }
 
@@ -3664,7 +3425,7 @@ bool check_engine_mcwf_axpy(ses_vk::DeviceContext& ctx) {
                                                  ses::Vec3d{1.2, 1.2, 1.2},
                                                  ses::Vec3d{});
     ses_vk::Engine engine;
-    if (!engine.initialize(ctx, g, engine_blobs_8(), v, 0.02, psi0.data())) {
+    if (!engine.initialize(ctx, g, ses_vk::engine_blobs(8), v, 0.02, psi0.data())) {
         std::printf("mcwf_axpy (raw Vulkan): engine init FAIL\n");
         return false;
     }
@@ -3677,8 +3438,7 @@ bool check_engine_mcwf_axpy(ses_vk::DeviceContext& ctx) {
         ses::radial_eigenstate(rg, ses::radial_hamiltonian(rg, vr, 0), 0);
     const ses::RadialState p0 =
         ses::radial_eigenstate(rg, ses::radial_hamiltonian(rg, vr, 1), 0);
-    // A high-l tesseral term too: the shared ylm.slang table is otherwise
-    // only exercised at l = 0..1 here.
+    // High l too; both paths share ylm.slang, so this is parity, not an oracle.
     const ses::RadialState h0 =
         ses::radial_eigenstate(rg, ses::radial_hamiltonian(rg, vr, 5), 0);
     const ses_vk::Engine::SynthResult rs =
@@ -3693,23 +3453,29 @@ bool check_engine_mcwf_axpy(ses_vk::DeviceContext& ctx) {
     const double n2s = rs.norm2;
     const double n2p = rp.norm2;
     const double n2h = rh.norm2;
-    if (hs < 0 || hp < 0 || hh < 0 || n2s <= 0.0 || n2p <= 0.0 ||
-        n2h <= 0.0) {
+    if (hs < 0 || hp < 0 || hh < 0 || !(n2s > 0.0) || !(n2p > 0.0) ||
+        !(n2h > 0.0)) {
         std::printf("mcwf_axpy (raw Vulkan): synthesize FAIL\n");
         return false;
     }
     // Chain path.
-    engine.upload_state(psi0.data());
-    engine.add_state_into_psi(hs, 0.03, -0.01);
-    engine.add_state_into_psi(hp, -0.02, 0.04);
-    engine.add_state_into_psi(hh, 0.015, 0.025);
+    if (!engine.upload_state(psi0.data())) {
+        return fail("mcwf_axpy (raw Vulkan)", "upload");
+    }
+    if (!engine.add_state_into_psi(hs, 0.03, -0.01) ||
+        !engine.add_state_into_psi(hp, -0.02, 0.04) ||
+        !engine.add_state_into_psi(hh, 0.015, 0.025)) {
+        return fail("mcwf_axpy (raw Vulkan)", "add_state_into_psi");
+    }
     std::vector<float> chain;
     if (!engine.readback(chain)) {
         std::printf("mcwf_axpy (raw Vulkan): readback FAIL\n");
         return false;
     }
     // Fused path (same coefficients, cached-norm normalizers).
-    engine.upload_state(psi0.data());
+    if (!engine.upload_state(psi0.data())) {
+        return fail("mcwf_axpy (raw Vulkan)", "upload");
+    }
     const std::vector<ses_vk::Engine::McwfTerm> terms{
         {&s0.u, 0, 0, 0.03, -0.01, 1.0 / std::sqrt(n2s)},
         {&p0.u, 1, 0, -0.02, 0.04, 1.0 / std::sqrt(n2p)},
@@ -3724,20 +3490,14 @@ bool check_engine_mcwf_axpy(ses_vk::DeviceContext& ctx) {
         std::printf("mcwf_axpy (raw Vulkan): fused readback FAIL\n");
         return false;
     }
-    double max_err = 0.0;
-    for (std::size_t i = 0; i < chain.size(); ++i) {
-        max_err = std::max(
-            max_err, static_cast<double>(std::abs(fused[i] - chain[i])));
-    }
+    const double max_err = max_abs_diff(fused, chain, chain.size());
     const double tol = 1e-5;  // fp32 reorder between the two evaluations
 
     // Near-rmax fp32 straddler: radial_u_over_r must not read slot 1 when
-    // r < rmax rounds i0 = int(r / h - 1) up to n_radial (72).
-    const ses::RadialGrid rg_s{8.0, 72};
-    const double x_s = static_cast<double>(std::nextafter(8.0f, 0.0f));
-    const ses::Grid1D ax_sx{x_s, x_s + 7.0, 8};
-    const ses::Grid1D ax_s0{0.0, 7.0, 8};
-    const ses::Grid3D g_s{ax_sx, ax_s0, ax_s0};
+    // r < rmax rounds i0 = int(r / h - 1) up to n_radial.
+    const StraddlerRig rig_s;
+    const ses::RadialGrid& rg_s = rig_s.rg;
+    const ses::Grid3D& g_s = rig_s.g;
     const ses::Field3D zero_s{g_s};
     const std::vector<double> v_s(static_cast<std::size_t>(g_s.size()), 0.0);
     const std::vector<double> u_zero(static_cast<std::size_t>(rg_s.n), 0.0);
@@ -3748,11 +3508,12 @@ bool check_engine_mcwf_axpy(ses_vk::DeviceContext& ctx) {
     };
     ses_vk::Engine eng_s;
     double strad_leak = 1.0;
-    if (eng_s.initialize(ctx, g_s, engine_blobs_8(), v_s, 0.02, zero_s.data()) &&
+    if (eng_s.initialize(ctx, g_s, ses_vk::engine_blobs(8), v_s, 0.02, zero_s.data()) &&
         eng_s.mcwf_axpy(strad_terms, rg_s.h(), rg_s.rmax, rg_s.n)) {
         std::vector<float> out_s;
-        if (eng_s.readback(out_s) && out_s.size() >= 2) {
-            strad_leak = std::hypot(out_s[0], out_s[1]);
+        constexpr std::size_t kAt = 2 * StraddlerRig::kCell;
+        if (eng_s.readback(out_s) && out_s.size() >= kAt + 2) {
+            strad_leak = std::hypot(out_s[kAt], out_s[kAt + 1]);
         }
         eng_s.destroy();
     }
@@ -3765,11 +3526,56 @@ bool check_engine_mcwf_axpy(ses_vk::DeviceContext& ctx) {
     return pass;
 }
 
-// SSBO -> 3D volume image bridge: copy psi into the RG16F volume via
-// imageStore, read it back through an SSBO (imageLoad). The store quantizes
-// to fp16 (display-only precision); Vulkan allows RTE or RTZ for narrowing
-// stores, so every texel must bitwise-match one of those two fp16 encodings.
-// The volume is a raw VkImage the render shell can import.
+// psi against its RG16F texels. Vulkan allows RTE or RTZ for narrowing stores:
+// a texel outside both is illegal; rtz_only tells which one the driver does.
+struct QuantStats {
+    std::size_t illegal = 0;
+    std::size_t rtz_only = 0;
+    double max_quant = 0.0;
+};
+
+QuantStats match_quantized(const std::vector<float>& psi,
+                           const std::vector<float>& texels) {
+    const auto bits = [](float x) { return std::bit_cast<std::uint32_t>(x); };
+    QuantStats q;
+    if (texels.size() != psi.size()) {
+        q.illegal = psi.size();
+        return q;
+    }
+    for (std::size_t i = 0; i < psi.size(); ++i) {
+        const float rte = f16_quantize(psi[i]);
+        const bool is_rte = bits(texels[i]) == bits(rte);
+        const bool is_rtz = bits(texels[i]) == bits(f16_quantize_rtz(psi[i]));
+        q.illegal += !is_rte && !is_rtz;
+        q.rtz_only += is_rtz && !is_rte;
+        q.max_quant = std::max(
+            q.max_quant, static_cast<double>(std::abs(rte - psi[i])));
+    }
+    return q;
+}
+
+// Texels of the DISPLAYED volume; empty when there is none.
+std::vector<float> read_display_volume(ses_vk::DeviceContext& ctx,
+                                       ses_vk::Engine& engine,
+                                       const ses::Grid3D& g) {
+    struct alignas(16) Params {
+        std::int32_t nx, ny, nz, pad0;
+    };
+    const std::size_t n = static_cast<std::size_t>(g.size());
+    const ses_vk::EngineKernels blobs = ses_vk::engine_blobs(g.x.n);
+    KernelFixture fx(ctx);
+    const int texels = fx.storage(2 * n * sizeof(float));
+    const int img =
+        fx.borrowed_image(engine.volume_image(), engine.volume_view());
+    const int ubo = fx.uniform(Params{g.x.n, g.y.n, g.z.n, 0});
+    fx.pass(blobs.bridge_load,
+            {{0, texels}, {1, img}, {2, ubo}}, ses_vk::group_count(n));
+    return fx.run(texels);
+}
+
+// psi -> RG16F display volume, both writers: write_psi_to_volume and the bridge
+// tail of a step batch, which must flip the display onto a volume holding the
+// psi AFTER the batch.
 bool check_engine_bridge(ses_vk::DeviceContext& ctx) {
     const ses::Grid1D axis{-4.0, 4.0, 8};
     const ses::Grid3D g{axis, axis, axis};
@@ -3779,58 +3585,44 @@ bool check_engine_bridge(ses_vk::DeviceContext& ctx) {
                                                  ses::Vec3d{1.2, 1.2, 1.2},
                                                  ses::Vec3d{0.0, 0.5, 0.0});
     ses_vk::Engine engine;
-    if (!engine.initialize(ctx, g, engine_blobs_8(), v, 0.02, psi0.data())) {
+    if (!engine.initialize(ctx, g, ses_vk::engine_blobs(8), v, 0.02, psi0.data())) {
         std::printf("bridge (raw Vulkan): engine init FAIL\n");
         return false;
     }
-    engine.step(20);  // a non-trivial psi to copy
-
     std::vector<float> psi_ref;
-    std::vector<float> roundtrip;
-    if (!engine.readback(psi_ref) || !engine.bridge_roundtrip(roundtrip) ||
-        roundtrip.size() != psi_ref.size()) {
-        std::printf("bridge (raw Vulkan): roundtrip FAIL\n");
+    if (!engine.step(20) ||  // a non-trivial psi to copy
+        !engine.readback(psi_ref) || !engine.write_psi_to_volume()) {
+        std::printf("bridge (raw Vulkan): write FAIL\n");
         return false;
     }
-    // Oracle: every texel must be bitwise one of the two SPEC-LEGAL fp16
-    // quantizations of psi (Vulkan allows RTE or RTZ for narrowing stores).
-    // Counts identify what this implementation actually does.
-    auto bits = [](float x) {
-        std::uint32_t b;
-        std::memcpy(&b, &x, sizeof(b));
-        return b;
-    };
-    std::size_t n_illegal = 0;
-    std::size_t n_rtz_only = 0;  // matched RTZ where RTE differed
-    double max_quant = 0.0;      // RNE quantization scale, for the record
-    for (std::size_t i = 0; i < psi_ref.size(); ++i) {
-        const float rte = f16_quantize(psi_ref[i]);
-        const float rtz = f16_quantize_rtz(psi_ref[i]);
-        const std::uint32_t got = bits(roundtrip[i]);
-        const bool is_rte = got == bits(rte);
-        const bool is_rtz = got == bits(rtz);
-        if (!is_rte && !is_rtz) {
-            ++n_illegal;
-        } else if (is_rtz && !is_rte) {
-            ++n_rtz_only;
-        }
-        max_quant = std::max(
-            max_quant, static_cast<double>(std::abs(rte - psi_ref[i])));
+    const QuantStats direct =
+        match_quantized(psi_ref, read_display_volume(ctx, engine, g));
+
+    const VkImageView before = engine.volume_view();
+    const bool stepped = engine.step(5, {.bridge = true});
+    const bool flipped = engine.volume_view() != before;
+    if (!stepped || !engine.readback(psi_ref)) {
+        std::printf("bridge (raw Vulkan): tail readback FAIL\n");
+        return false;
     }
-    const bool pass = n_illegal == 0;
+    const QuantStats tail =
+        match_quantized(psi_ref, read_display_volume(ctx, engine, g));
+
+    const bool pass = direct.illegal == 0 && flipped && tail.illegal == 0;
     std::printf(
         "bridge psi -> RG16F volume -> SSBO (raw Vulkan): %zu texel(s) "
-        "outside RTE/RTZ, rtz-only %zu, quantization %.3e  [%s]\n",
-        n_illegal, n_rtz_only, max_quant, pass ? "PASS" : "FAIL");
+        "outside RTE/RTZ, rtz-only %zu, quantization %.3e; step tail flipped "
+        "%d, %zu outside  [%s]\n",
+        direct.illegal, direct.rtz_only, direct.max_quant, flipped,
+        tail.illegal, pass ? "PASS" : "FAIL");
     return pass;
 }
 
-// Feature negotiation in create_device must ENABLE (not merely advertise) the
-// bits the app builds on. All are supported on the Pascal floor, so all must
-// read back enabled; a device that genuinely lacks one fails here loudly
-// rather than faulting later when a fast path or render shader uses it.
+// The feat_* flags are create_device's support query, and it asks for exactly
+// what they say: Vulkan cannot read the enabled set back. A device without one
+// fails here, not later inside a fast path or a render shader.
 // (shaderDemoteToHelperInvocation: SPIR-V 1.6 lowers `discard` to it.)
-bool check_device_features(const ses_vk::DeviceContext& ctx) {
+bool check_device_features(ses_vk::DeviceContext& ctx) {
     const bool pass = ctx.feat_timeline_semaphore && ctx.feat_synchronization2 &&
                       ctx.feat_dynamic_rendering && ctx.feat_host_query_reset &&
                       ctx.feat_storage16 && ctx.feat_demote_to_helper;
@@ -3845,9 +3637,13 @@ bool check_device_features(const ses_vk::DeviceContext& ctx) {
     return pass;
 }
 
+// Stamp deltas are mod 2^valid_bits: a swapped pair reads as hours, never < 0.
+bool stamps_in_order(double total_ms, std::initializer_list<double> stages_ms) {
+    return total_ms > 0.0 && total_ms < 1e4 && std::max(stages_ms) <= total_ms;
+}
+
 // GPU timestamp instrumentation. profile_step() must return a valid per-stage
-// breakdown of one 256^3 propagation step with strictly-ordered stamps (both
-// FFTs > 0, kick/kin >= 0, total > 0). Prints the empirical decomposition of
+// breakdown of one 256^3 propagation step with ordered stamps and both FFTs > 0. Prints the empirical decomposition of
 // the bandwidth-bound step (min-of-5, per the bench policy).
 bool check_timestamp_profile(ses_vk::DeviceContext& ctx) {
     const ses::Grid1D axis{-8.0, 8.0, 256};
@@ -3855,11 +3651,8 @@ bool check_timestamp_profile(ses_vk::DeviceContext& ctx) {
     const std::vector<double> v = ses::harmonic_potential(g, 1.0, ses::Vec3d{});
     ses::Field3D psi0 = ses::gaussian_wavepacket(
         g, ses::Vec3d{1.0, 0.0, 0.0}, ses::Vec3d{2.0, 2.0, 2.0}, ses::Vec3d{});
-    ses_vk::EngineKernels b = engine_blobs_8();
-    b.fft = k_fft_line256_spv;
-    b.fft_size = k_fft_line256_spv_size;
     ses_vk::Engine engine;
-    if (!engine.initialize(ctx, g, b, v, 0.02, psi0.data())) {
+    if (!engine.initialize(ctx, g, ses_vk::engine_blobs(g.x.n), v, 0.02, psi0.data())) {
         std::printf("timestamp profile 256^3: engine init FAIL\n");
         return false;
     }
@@ -3870,9 +3663,10 @@ bool check_timestamp_profile(ses_vk::DeviceContext& ctx) {
             best = p;
         }
     }
-    const bool step_pass = best.valid && best.fwd_fft_ms > 0.0 &&
-                           best.inv_fft_ms > 0.0 && best.kin_mul_ms >= 0.0 &&
-                           best.kick_ms >= 0.0 && best.total_ms > 0.0;
+    const bool step_pass =
+        best.valid && best.fwd_fft_ms > 0.0 && best.inv_fft_ms > 0.0 &&
+        stamps_in_order(best.total_ms, {best.kick_ms, best.fwd_fft_ms,
+                                        best.kin_mul_ms, best.inv_fft_ms});
     const double fft = best.fwd_fft_ms + best.inv_fft_ms;
     std::printf(
         "timestamp profile 256^3 step (raw Vulkan): kick %.3f + fwdFFT %.3f + "
@@ -3880,7 +3674,23 @@ bool check_timestamp_profile(ses_vk::DeviceContext& ctx) {
         best.kick_ms, best.fwd_fft_ms, best.kin_mul_ms, best.inv_fft_ms,
         best.total_ms,
         best.total_ms > 0.0 ? 100.0 * fft / best.total_ms : 0.0,
-        step_pass ? "PASS" : "FAIL");
+        !kBuiltWithVkFFT ? "SKIP" : step_pass ? "PASS" : "FAIL");
+
+    // 256 terms per lane, the production depth of the shared reduction loop.
+    double cpu_sum = 0.0;
+    double cpu_peak = 0.0;
+    for (const std::complex<double>& z : psi0.data()) {
+        cpu_sum += std::norm(z);
+        cpu_peak = std::max(cpu_peak, std::norm(z));
+    }
+    cpu_sum *= g.cell_volume();
+    const ses_vk::Engine::NormPeak np = engine.norm_and_peak();
+    const double sum_rel = std::abs(np.sum - cpu_sum) / cpu_sum;
+    const double peak_rel = std::abs(np.peak - cpu_peak) / cpu_peak;
+    const bool reduce_pass = np.ok && sum_rel < 1e-5 && peak_rel < 1e-6;
+    std::printf("norm/peak 256^3 (raw Vulkan): rel err sum %.3e, peak %.3e  "
+                "[%s]\n",
+                sum_rel, peak_rel, reduce_pass ? "PASS" : "FAIL");
 
     // Relax breakdown -- the imaginary step body vs the per-step norm+peak
     // reduction. Reuses this 256^3 engine with relax tables.
@@ -3898,7 +3708,9 @@ bool check_timestamp_profile(ses_vk::DeviceContext& ctx) {
             }
         }
         relax_pass = rbest.valid && rbest.step_body_ms > 0.0 &&
-                     rbest.norm_reduce_ms > 0.0 && rbest.total_ms > 0.0;
+                     rbest.norm_reduce_ms > 0.0 &&
+                     stamps_in_order(rbest.total_ms, {rbest.step_body_ms,
+                                                      rbest.norm_reduce_ms});
         std::printf(
             "timestamp profile 256^3 relax (raw Vulkan): stepBody %.3f + "
             "normReduce %.3f = %.3f ms (reduction %.0f%%)  [%s]\n",
@@ -3909,7 +3721,7 @@ bool check_timestamp_profile(ses_vk::DeviceContext& ctx) {
     } else {
         std::printf("timestamp profile 256^3 relax: set_relax_tables FAIL\n");
     }
-    return step_pass && relax_pass;
+    return (step_pass || !kBuiltWithVkFFT) && reduce_pass && relax_pass;
 }
 
 // ---- failure-path contracts (fault-injection seam: ctx.fault) -------------
@@ -3930,9 +3742,14 @@ struct FaultRig {
     ses::Field3D psi0 = ses::gaussian_wavepacket(
         g, ses::Vec3d{1.0, 0.0, 0.0}, ses::Vec3d{1.5, 1.5, 1.5}, ses::Vec3d{});
 
+    // fused_renorm = false leaves the engine its two-submit renorm.
     bool boot(ses_vk::DeviceContext& ctx, ses_vk::Engine& e, const char* name,
-              bool relax_tables) {
-        if (!e.initialize(ctx, g, engine_blobs_8(), v, dt, psi0.data())) {
+              bool relax_tables, bool fused_renorm = true) {
+        auto blobs = ses_vk::engine_blobs(8);
+        if (!fused_renorm) {
+            blobs.norm_finalize = {};
+        }
+        if (!e.initialize(ctx, g, blobs, v, dt, psi0.data())) {
             std::printf("%s: engine init FAIL\n", name);
             return false;
         }
@@ -3946,10 +3763,6 @@ struct FaultRig {
         return true;
     }
 };
-
-bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
-    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin());
-}
 
 double norm2_interleaved(const std::vector<float>& a, double dv) {
     double s = 0.0;
@@ -3966,46 +3779,42 @@ bool take_latch(ses_vk::DeviceContext& ctx) {
     return latched;
 }
 
-bool read_or_fail(ses_vk::Engine& e, std::vector<float>& out,
-                  const char* name) {
-    if (!e.readback(out)) {
-        std::printf("%s: readback FAIL\n", name);
-        return false;
-    }
-    return true;
-}
-
 // relax_step: a failed submit must yield NO stats (stale partials would fake
 // energy/peak) and leave psi untouched (the batch was never submitted).
 bool check_fault_relax_submit(ses_vk::DeviceContext& ctx) {
     const char* name = "fault relax submit";
     FaultRig rig;
-    ses_vk::Engine e;
-    if (!rig.boot(ctx, e, name, true)) {
-        return false;
-    }
-    std::vector<float> pre;
-    std::vector<float> post;
-    if (!read_or_fail(e, pre, name)) {
-        return false;
-    }
-    ctx.fault.submit_fail_after = 0;
-    const ses_vk::Engine::RelaxStats st = e.relax_step(3);
-    const bool consumed = ctx.fault.submit_fail_after < 0;
-    ctx.fault.submit_fail_after = -1;
-    const bool latched = take_latch(ctx);
-    if (!read_or_fail(e, post, name)) {
-        return false;
-    }
-    e.destroy();
-    const bool untouched = same_bits(pre, post);
-    const bool pass = consumed && latched && st.energy == 0.0 &&
-                      st.peak == 0.0 && untouched;
-    std::printf("%s (raw Vulkan): consumed %d, latched %d, stats %.3g/%.3g, "
-                "psi untouched %d  [%s]\n",
-                name, consumed, latched, st.energy, st.peak, untouched,
-                pass ? "PASS" : "FAIL");
-    return pass;
+    const auto refused = [&](const char* what, bool fused_renorm) {
+        ses_vk::Engine e;
+        std::vector<float> pre;
+        std::vector<float> post;
+        if (!rig.boot(ctx, e, name, true, fused_renorm) ||
+            !read_or_fail(e, pre, name)) {
+            return false;
+        }
+        e.relax_step(1);  // partials of a step that ran: the stale ones
+        if (!read_or_fail(e, pre, name)) {
+            return false;
+        }
+        ctx.fault.submit_fail_after = 0;
+        const ses_vk::Engine::RelaxStats st = e.relax_step(3);
+        const bool consumed = ctx.fault.submit_fail_after < 0;
+        ctx.fault.submit_fail_after = -1;
+        const bool latched = take_latch(ctx);
+        if (!read_or_fail(e, post, name)) {
+            return false;
+        }
+        const bool untouched = same_bits(pre, post);
+        const bool ok = consumed && latched && st.energy == 0.0 &&
+                        st.peak == 0.0 && untouched;
+        std::printf("%s, %s renorm (raw Vulkan): consumed %d, latched %d, "
+                    "stats %.3g/%.3g, psi untouched %d  [%s]\n",
+                    name, what, consumed, latched, st.energy, st.peak,
+                    untouched, ok ? "PASS" : "FAIL");
+        return ok;
+    };
+    const bool fused = refused("fused", true);
+    return refused("two-submit", false) && fused;
 }
 
 // record_vkfft: a failed VkFFTAppend must drop the whole batch unsubmitted
@@ -4024,25 +3833,30 @@ bool check_fault_vkfft_batch(ses_vk::DeviceContext& ctx) {
         return true;
     }
     std::vector<float> pre;
-    std::vector<float> post;
     if (!read_or_fail(e, pre, name)) {
         return false;
     }
-    ctx.fault.vkfft = true;
-    e.step(5);
-    const bool consumed = !ctx.fault.vkfft;
-    ctx.fault.vkfft = false;
-    const bool latched = take_latch(ctx);
-    if (!read_or_fail(e, post, name)) {
-        return false;
-    }
-    e.destroy();
-    const bool untouched = same_bits(pre, post);
-    const bool pass = consumed && latched && untouched;
-    std::printf("%s (raw Vulkan): consumed %d, latched %d, psi untouched %d  "
-                "[%s]\n",
-                name, consumed, latched, untouched, pass ? "PASS" : "FAIL");
-    return pass;
+    const auto dropped = [&](const char* what, auto&& batch) {
+        ctx.fault.vkfft = true;
+        const bool refused = !batch();
+        e.wait_async();
+        const bool consumed = !ctx.fault.vkfft;
+        ctx.fault.vkfft = false;
+        const bool latched = take_latch(ctx);
+        std::vector<float> post;
+        if (!read_or_fail(e, post, name)) {
+            return false;
+        }
+        const bool untouched = same_bits(pre, post);
+        const bool ok = consumed && refused && latched && untouched;
+        std::printf("%s, %s (raw Vulkan): consumed %d, refused %d, latched "
+                    "%d, psi untouched %d  [%s]\n",
+                    name, what, consumed, refused, latched, untouched,
+                    ok ? "PASS" : "FAIL");
+        return ok;
+    };
+    const bool blocking = dropped("step", [&] { return e.step(5); });
+    return dropped("step_async", [&] { return e.step_async(5); }) && blocking;
 }
 
 // step_async: a failed begin must fall back to the blocking step -- the batch
@@ -4056,12 +3870,12 @@ bool check_fault_async_begin(ses_vk::DeviceContext& ctx) {
         return false;
     }
     ctx.fault.async_begin = true;
-    e.step_async(5);
+    const bool ran = e.step_async(5);
     e.wait_async();
     const bool consumed = !ctx.fault.async_begin;
     ctx.fault.async_begin = false;
     const bool lost = take_latch(ctx);
-    ref.step(5);
+    const bool ref_ran = ref.step(5);
     std::vector<float> a;
     std::vector<float> b;
     if (!read_or_fail(e, a, name) || !read_or_fail(ref, b, name)) {
@@ -4069,7 +3883,7 @@ bool check_fault_async_begin(ses_vk::DeviceContext& ctx) {
     }
     e.destroy();
     ref.destroy();
-    const bool equal = same_bits(a, b);
+    const bool equal = ran && ref_ran && same_bits(a, b);
     const bool pass = consumed && !lost && equal;
     std::printf("%s (raw Vulkan): consumed %d, device_lost %d, blocking "
                 "fallback bitwise %d  [%s]\n",
@@ -4092,7 +3906,7 @@ bool check_fault_async_end(ses_vk::DeviceContext& ctx) {
         return false;
     }
     ctx.fault.async_end = true;
-    e.step_async(5);
+    const bool refused = !e.step_async(5);
     e.wait_async();
     const bool consumed = !ctx.fault.async_end;
     ctx.fault.async_end = false;
@@ -4102,10 +3916,11 @@ bool check_fault_async_end(ses_vk::DeviceContext& ctx) {
     }
     e.destroy();
     const bool untouched = same_bits(pre, post);
-    const bool pass = consumed && latched && untouched;
-    std::printf("%s (raw Vulkan): consumed %d, latched %d, psi untouched %d  "
-                "[%s]\n",
-                name, consumed, latched, untouched, pass ? "PASS" : "FAIL");
+    const bool pass = consumed && refused && latched && untouched;
+    std::printf("%s (raw Vulkan): consumed %d, refused %d, latched %d, psi "
+                "untouched %d  [%s]\n",
+                name, consumed, refused, latched, untouched,
+                pass ? "PASS" : "FAIL");
     return pass;
 }
 
@@ -4127,31 +3942,37 @@ bool check_fault_deflation_inner(ses_vk::DeviceContext& ctx) {
         std::printf("%s: create_state_buffer FAIL\n", name);
         return false;
     }
-    std::vector<float> pre;
-    std::vector<float> post;
-    if (!read_or_fail(e, pre, name)) {
-        return false;
-    }
-    ctx.fault.submit_fail_after = 1;  // body submit passes; <phi|psi> fails
-    const ses_vk::Engine::RelaxStats st = e.relax_deflated_step({h}, 1);
-    const bool consumed = ctx.fault.submit_fail_after < 0;
-    ctx.fault.submit_fail_after = -1;
-    const bool latched = take_latch(ctx);
-    if (!read_or_fail(e, post, name)) {
-        return false;
-    }
-    e.destroy();
-    const double n2 = norm2_interleaved(post, rig.g.cell_volume());
-    const bool body_ran = !same_bits(pre, post);
-    const bool not_renormed = n2 < 0.999;
-    const bool pass = consumed && latched && st.energy == 0.0 && body_ran &&
-                      not_renormed;
-    std::printf("%s (raw Vulkan): consumed %d, latched %d, stats %.3g, body "
-                "ran %d, norm^2 after = %.4f (must stay < 1: no renorm)  "
-                "[%s]\n",
-                name, consumed, latched, st.energy, body_ran, n2,
-                pass ? "PASS" : "FAIL");
-    return pass;
+    // The body's one passes; <phi|psi>'s fails. A refused begin latches nothing,
+    // so only the returned false keeps the renormalization out.
+    using Injector = ses_vk::DeviceContext::FaultInjector;
+    const auto refused = [&](const char* what, int Injector::* fail_after,
+                             bool latches) {
+        std::vector<float> pre;
+        std::vector<float> post;
+        if (!read_or_fail(e, pre, name)) {
+            return false;
+        }
+        ctx.fault.*fail_after = 1;
+        const ses_vk::Engine::RelaxStats st = e.relax_deflated_step({h}, 1);
+        const bool consumed = ctx.fault.*fail_after < 0;
+        ctx.fault.*fail_after = -1;
+        const bool latched = take_latch(ctx);
+        if (!read_or_fail(e, post, name)) {
+            return false;
+        }
+        const double n2 = norm2_interleaved(post, rig.g.cell_volume());
+        const bool body_ran = !same_bits(pre, post);
+        const bool ok = consumed && latched == latches && st.energy == 0.0 &&
+                        body_ran && n2 < 0.999;
+        std::printf("%s, %s (raw Vulkan): consumed %d, latched %d, stats "
+                    "%.3g, body ran %d, norm^2 after = %.4f (must stay < 1: "
+                    "no renorm)  [%s]\n",
+                    name, what, consumed, latched, st.energy, body_ran, n2,
+                    ok ? "PASS" : "FAIL");
+        return ok;
+    };
+    const bool submit = refused("submit", &Injector::submit_fail_after, true);
+    return refused("begin", &Injector::begin_fail_after, false) && submit;
 }
 
 // synthesize_state / synthesize_state_half: a failed submit anywhere in the
@@ -4222,7 +4043,7 @@ bool check_fault_bridge_submit(ses_vk::DeviceContext& ctx) {
     ses_vk::StepFlags bridge;
     bridge.bridge = true;
     ctx.fault.submit_fail_after = 0;
-    e.step(1, bridge);
+    const bool step_refused = !e.step(1, bridge);
     const bool step_consumed = ctx.fault.submit_fail_after < 0;
     ctx.fault.submit_fail_after = -1;
     const bool step_latched = take_latch(ctx);
@@ -4234,13 +4055,13 @@ bool check_fault_bridge_submit(ses_vk::DeviceContext& ctx) {
     const bool write_latched = take_latch(ctx);
     const bool write_kept = e.volume_view() == shown;
     e.destroy();
-    const bool pass = step_consumed && step_latched && step_kept &&
-                      write_refused && write_consumed && write_latched &&
+    const bool pass = step_refused && step_consumed && step_latched &&
+                      step_kept && write_refused && write_consumed && write_latched &&
                       write_kept;
-    std::printf("%s (raw Vulkan): step consumed %d latched %d kept %d; "
-                "write refused %d consumed %d latched %d kept %d  [%s]\n",
-                name, step_consumed, step_latched, step_kept, write_refused,
-                write_consumed, write_latched, write_kept,
+    std::printf("%s (raw Vulkan): step refused %d consumed %d latched %d kept "
+                "%d; write refused %d consumed %d latched %d kept %d  [%s]\n",
+                name, step_refused, step_consumed, step_latched, step_kept,
+                write_refused, write_consumed, write_latched, write_kept,
                 pass ? "PASS" : "FAIL");
     return pass;
 }
@@ -4266,7 +4087,9 @@ bool check_fault_spin_measure(ses_vk::DeviceContext& ctx) {
         return false;
     }
     eng.set_params(0.2, -0.1, 0.3, 0.4, 0.05);
-    eng.upload(st.c);
+    if (!eng.upload(st.c)) {
+        return fail(name, "upload");
+    }
 
     // Transient begin failure on the sample/collapse OneShot (after n->z
     // rotation ran): must report nullopt, stay live (!device_lost), and roll
@@ -4277,8 +4100,9 @@ bool check_fault_spin_measure(ses_vk::DeviceContext& ctx) {
     const bool begin_consumed = ctx.fault.begin_fail_after < 0;
     ctx.fault.begin_fail_after = -1;
     const bool begin_live = !ctx.device_lost;
-    eng.download_state();
-    const double rollback_err = compare_interleaved(eng.state(), st.c).max_err;
+    const double rollback_err =
+        eng.download_state() ? compare_interleaved(eng.state(), st.c).max_err
+                             : 1e9;
     const bool rollback_ok =
         begin_consumed && begin_live && !m_begin.has_value() &&
         rollback_err < 1e-5;
@@ -4375,7 +4199,8 @@ bool check_fault_spin_batch(ses_vk::DeviceContext& ctx) {
     mf.set_params(0.1, -0.05, 0.2, 0.5, 0.05, 0.002);
     const std::vector<std::complex<double>> up(ses::kExactSites, 0.6);
     const std::vector<std::complex<double>> dn(ses::kExactSites, 0.8);
-    const std::vector<float> u(ses::kExactSites, 0.5f);
+    std::array<float, ses_vk::SpinMeanFieldEngine::kSites> u{};
+    u.fill(0.5f);
     bool pass = reports_faults(ctx, "spin upload",
                                [&] { return ex.upload(st.c); });
     pass = reports_faults(ctx, "spin step", [&] { return ex.step(1); }) && pass;
@@ -4391,7 +4216,7 @@ bool check_fault_spin_batch(ses_vk::DeviceContext& ctx) {
     pass = reports_faults(ctx, "spin mf step", [&] { return mf.step(2); }) &&
            pass;
     pass = reports_faults(ctx, "spin mf measure",
-                          [&] { return mf.measure(0.0, 0.0, 1.0, u.data()); }) &&
+                          [&] { return mf.measure(0.0, 0.0, 1.0, u); }) &&
            pass;
     const std::vector<std::complex<double>> short_state(3);
     const bool sized = !ex.upload(short_state) && !mf.upload(short_state, dn);
@@ -4562,13 +4387,11 @@ bool check_lattice2d_size_guard(ses_vk::DeviceContext& ctx) {
     const std::vector<double> wrong(v.size() * 2, 0.0);  // size mismatch
     const bool refused = !a.set_lattice(g, wrong, dt);  // must be refused
     const bool still_ready = refused && a.ready();
-    a.step(5);
-    b.step(5);
-    const bool got_a = a.download();
-    const bool got_b = b.download();
+    const bool got_a = a.step(5) && a.download();
+    const bool got_b = b.step(5) && b.download();
     const std::size_t n = static_cast<std::size_t>(g.size()) * 2;
     const bool equal = sent && got_a && got_b &&
-                       std::equal(a.state(), a.state() + n, b.state());
+                       same_bits({a.state(), n}, {b.state(), n});
     a.destroy();
     b.destroy();
     const bool pass = still_ready && equal;
@@ -4578,18 +4401,23 @@ bool check_lattice2d_size_guard(ses_vk::DeviceContext& ctx) {
 }
 
 
-// ---- H2+ Ehrenfest rotor kernels (CPU oracle: ses.rotor / ses.emission) ---
+// ---- H2+ Ehrenfest rotor kernels (CPU oracle: ses.potential / ses.rotor) ---
+
+// Nuclei off the grid points (no lattice-symmetric shortcuts), and both ON a
+// cell at R = 2, as the scene boots: the kernels' r = 0 branches.
+constexpr ses::Vec3d kTilted{0.61, 0.13, 0.78};
+constexpr ses::Vec3d kOnGrid{0.0, 0.0, 1.0};
 
 struct RotorRig {
     ses::Grid3D g{ses::Grid1D{-8.0, 8.0, 64}, ses::Grid1D{-8.0, 8.0, 64},
                   ses::Grid1D{-8.0, 8.0, 64}};
     double R = 2.0;
-    // Generic tilt: nuclei off the grid points (no lattice-symmetric shortcuts).
-    ses::Vec3d n = ses::normalized(ses::Vec3d{0.61, 0.13, 0.78});
+    ses::Vec3d n;
     double dt = 0.01;
     ses::Field3D psi0 = ses::gaussian_wavepacket(
         g, ses::Vec3d{0.3, -0.2, 0.2}, ses::Vec3d{1.0, 1.0, 1.0}, ses::Vec3d{});
 
+    explicit RotorRig(ses::Vec3d axis = kTilted) : n(ses::normalized(axis)) {}
     std::vector<ses::Vec3d> centers() const {
         return {(0.5 * R) * n, (-0.5 * R) * n};
     }
@@ -4605,12 +4433,6 @@ struct RotorRig {
     }
 };
 
-double rel_err(ses::Vec3d got, ses::Vec3d want) {
-    const double m = ses::length(want);
-    const double e = ses::length(got - want);
-    return m > 0.0 ? e / m : e;
-}
-
 // set_two_center_potential: the engine boots on a FLAT potential; after the
 // GPU rebuild, 20 real-time steps must match the CPU split-operator built
 // from ses::regularized_coulomb_potential at the same tilted axis.
@@ -4625,9 +4447,8 @@ bool check_engine_two_center_potential(ses_vk::DeviceContext& ctx) {
         std::printf("%s (raw Vulkan): set_two_center_potential FAIL\n", name);
         return false;
     }
-    engine.step(20);
     std::vector<float> gpu;
-    if (!engine.readback(gpu)) {
+    if (!engine.step(20) || !engine.readback(gpu)) {
         std::printf("%s (raw Vulkan): readback FAIL\n", name);
         return false;
     }
@@ -4649,9 +4470,9 @@ bool check_engine_two_center_potential(ses_vk::DeviceContext& ctx) {
 // two_center_forces: per-nucleus <psi| grad V_k |psi> vs the CPU analytic
 // ses::coulomb_mean_force (the exact -dE/dc of the lattice energy), and the
 // derived torque vs ses::rotor_torque (the -dE/dtheta-validated core).
-bool check_engine_two_center_forces(ses_vk::DeviceContext& ctx) {
-    const char* name = "engine two-center forces";
-    RotorRig rig;
+bool two_center_forces_match(ses_vk::DeviceContext& ctx, const char* name,
+                             ses::Vec3d axis) {
+    RotorRig rig{axis};
     ses_vk::Engine engine;
     if (!rig.boot(ctx, engine, name)) {
         return false;
@@ -4678,12 +4499,20 @@ bool check_engine_two_center_forces(ses_vk::DeviceContext& ctx) {
     return pass;
 }
 
+bool check_engine_two_center_forces(ses_vk::DeviceContext& ctx) {
+    const bool tilted =
+        two_center_forces_match(ctx, "engine two-center forces", kTilted);
+    const bool on_grid = two_center_forces_match(
+        ctx, "engine two-center forces, nuclei on cells", kOnGrid);
+    return tilted && on_grid;
+}
+
 // Direct V parity: the GPU-built two-center potential read back cell by cell
 // against the CPU builder (float32 Si: ~1e-6 Ha; the step contract above
 // would only notice ~1e-3).
-bool check_engine_two_center_potential_values(ses_vk::DeviceContext& ctx) {
-    const char* name = "engine two-center potential values";
-    RotorRig rig;
+bool two_center_potential_matches(ses_vk::DeviceContext& ctx, const char* name,
+                                  ses::Vec3d axis) {
+    RotorRig rig{axis};
     ses_vk::Engine engine;
     if (!rig.boot(ctx, engine, name)) {
         return false;
@@ -4702,18 +4531,25 @@ bool check_engine_two_center_potential_values(ses_vk::DeviceContext& ctx) {
                     name, gpu.size(), cpu.size());
         return false;
     }
-    double max_err = 0.0;
+    const double max_err = max_abs_diff(gpu, cpu, cpu.size());
     double max_mag = 0.0;
-    for (std::size_t i = 0; i < cpu.size(); ++i) {
-        max_err = std::max(max_err, std::abs(static_cast<double>(gpu[i]) - cpu[i]));
-        max_mag = std::max(max_mag, std::abs(cpu[i]));
+    for (double vc : cpu) {
+        max_mag = std::max(max_mag, std::abs(vc));
     }
-    const double tol = 2e-5;  // abs, Ha; |V| <= 2/h = 8 here, float32 Si ~1e-6
+    const double tol = 2e-5;  // abs, Ha; |V| <= 2/h + 1/R, float32 Si ~1e-6
     const bool pass = max_err < tol;
     std::printf("%s (raw Vulkan): max |V_gpu - V_cpu| = %.3e Ha (|V| <= %.2f, "
                 "tol %.1e)  [%s]\n",
                 name, max_err, max_mag, tol, pass ? "PASS" : "FAIL");
     return pass;
+}
+
+bool check_engine_two_center_potential_values(ses_vk::DeviceContext& ctx) {
+    const bool tilted = two_center_potential_matches(
+        ctx, "engine two-center potential values", kTilted);
+    const bool on_grid = two_center_potential_matches(
+        ctx, "engine two-center potential values, nuclei on cells", kOnGrid);
+    return tilted && on_grid;
 }
 
 // Rotating batch: with a two-center SCHEDULE armed, the batch rebuilds V at
@@ -4729,22 +4565,31 @@ bool check_engine_two_center_rotating_batch(ses_vk::DeviceContext& ctx) {
         return false;
     }
     const int n = 8;
-    const double dth = 0.02;  // rad per step about x-hat
+    const double dth = 0.02;  // rad per step
+    const ses::Vec3d L =
+        ses::normalized(ses::cross(rig.n, ses::Vec3d{1.0, 0.0, 0.0}));
     std::vector<ses::Vec3d> axes;
-    ses::RigidRotor rot{rig.n, ses::Vec3d{1.0, 0.0, 0.0}, 1.0 / dth};
+    ses::RigidRotor rot{rig.n, L, rig.dt / dth};  // |omega| dt = dth
     for (int k = 0; k < n; ++k) {
-        ses::rotor_step(rot, ses::Vec3d{}, rig.dt);  // |omega| dt = dth
+        ses::rotor_step(rot, ses::Vec3d{}, rig.dt);
         axes.push_back(rot.n);
+    }
+    const double swept =
+        std::atan2(ses::length(ses::cross(rig.n, axes.back())),
+                   ses::dot(rig.n, axes.back()));
+    if (std::abs(swept - n * dth) > 1e-9) {
+        std::printf("%s: the rig sweeps %.4f rad, not %.4f  [FAIL]\n", name,
+                    swept, n * dth);
+        return false;
     }
     if (!engine.set_two_center_potential(rig.R, rig.n) ||
         !engine.set_two_center_schedule(rig.R, axes)) {
         std::printf("%s (raw Vulkan): schedule FAIL\n", name);
         return false;
     }
-    engine.step(n);
-    engine.step(2);  // frozen at n_N
     std::vector<float> gpu;
-    if (!engine.readback(gpu)) {
+    if (!engine.step(n) || !engine.step(2) ||  // frozen at n_N
+        !engine.readback(gpu)) {
         std::printf("%s (raw Vulkan): readback FAIL\n", name);
         return false;
     }
@@ -4776,62 +4621,55 @@ bool check_engine_two_center_rotating_batch(ses_vk::DeviceContext& ctx) {
 // Batched Lattice2DEngine::step_and_tap_column must reproduce step-by-step
 // step(1) + download() bitwise on both the tapped column history and final psi.
 bool check_lattice2d_column_tap(ses_vk::DeviceContext& ctx) {
+    const char* name = "lattice2d column tap";
     const ses::Grid3D g{ses::Grid1D{-6.0, 6.0, 32},
                         ses::Grid1D{-6.0, 6.0, 32},
                         ses::Grid1D{-1.0, 1.0, 1}};
     std::vector<double> v(static_cast<std::size_t>(g.size()), 0.0);
-    for (int j = 0; j < 32; ++j) {
+    for (int j = 0; j < g.y.n; ++j) {
         for (int i = 14; i <= 16; ++i) {
             if (std::abs(j - 16) <= 2) {
-                v[static_cast<std::size_t>(j * 32 + i)] = 8.0;
+                v[static_cast<std::size_t>(g.flat(i, j, 0))] = 8.0;
             }
         }
     }
-    const std::vector<double> mask = ses::quadratic_cap_mask(g, 1.5, 2.0, 0.02);
+    constexpr double kDt = 0.02;
+    constexpr double kFlux = 0.7;
+    const std::vector<double> mask = ses::quadratic_cap_mask(g, 1.5, 2.0, kDt);
     const ses::Field3D psi0 = ses::gaussian_wavepacket(
         g, ses::Vec3d{-2.5, 0.2, 0.0}, ses::Vec3d{1.1, 1.4, 1.0},
         ses::Vec3d{1.5, 0.0, 0.0});
     constexpr int kSteps = 12;
     constexpr int kCol = 24;
 
+    const auto setup = [&](ses_vk::Lattice2DEngine& e) {
+        return e.initialize(ctx) && e.set_lattice(g, v, kDt) &&
+               e.set_solenoid(kFlux, 0.0, 0.0) && e.set_absorber(mask) &&
+               e.upload(psi0.data());
+    };
     ses_vk::Lattice2DEngine ref;
     ses_vk::Lattice2DEngine bat;
-    if (!ref.initialize(ctx) || !ref.set_lattice(g, v, 0.02) ||
-        !ref.set_solenoid(0.7, 0.0, 0.0) || !ref.set_absorber(mask) ||
-        !ref.upload(psi0.data()) ||
-        !bat.initialize(ctx) || !bat.set_lattice(g, v, 0.02) ||
-        !bat.set_solenoid(0.7, 0.0, 0.0) || !bat.set_absorber(mask) ||
-        !bat.upload(psi0.data())) {
-        std::printf("lattice2d column tap: setup FAIL\n");
-        return false;
+    if (!setup(ref) || !setup(bat)) {
+        return fail(name, "setup");
     }
 
-    std::vector<float> ref_taps(static_cast<std::size_t>(kSteps * 32 * 2));
+    std::vector<float> ref_taps;
     for (int s = 0; s < kSteps; ++s) {
-        ref.step(1);
-        if (!ref.download()) {
-            return false;
+        if (!ref.step(1) || !ref.download()) {
+            return fail(name, "reference step");
         }
-        const float* st = ref.state();
-        for (int j = 0; j < 32; ++j) {
-            ref_taps[static_cast<std::size_t>((s * 32 + j) * 2)] =
-                st[(j * 32 + kCol) * 2];
-            ref_taps[static_cast<std::size_t>((s * 32 + j) * 2 + 1)] =
-                st[(j * 32 + kCol) * 2 + 1];
+        for (int j = 0; j < g.y.n; ++j) {
+            const float* z = ref.state() + 2 * g.flat(kCol, j, 0);
+            ref_taps.insert(ref_taps.end(), z, z + 2);
         }
     }
     std::vector<float> bat_taps;
     if (!bat.step_and_tap_column(kSteps, kCol, bat_taps)) {
-        std::printf("lattice2d column tap: batch FAIL\n");
-        return false;
+        return fail(name, "step_and_tap_column");
     }
-    const bool taps_eq = (bat_taps.size() == ref_taps.size()) &&
-                         std::memcmp(bat_taps.data(), ref_taps.data(),
-                                     ref_taps.size() * sizeof(float)) == 0;
-    const bool state_eq =
-        std::memcmp(bat.state(), ref.state(),
-                    static_cast<std::size_t>(g.size()) * 2u * sizeof(float)) ==
-        0;
+    const std::size_t n = 2 * static_cast<std::size_t>(g.size());
+    const bool taps_eq = same_bits(bat_taps, ref_taps);
+    const bool state_eq = same_bits({bat.state(), n}, {ref.state(), n});
     const bool pass = taps_eq && state_eq;
     std::printf("lattice2d batched column tap (raw Vulkan): taps_bitwise=%d "
                 "state_bitwise=%d  [%s]\n",
@@ -4847,41 +4685,38 @@ bool check_engine_weighted_tally(ses_vk::DeviceContext& ctx) {
     constexpr double kDt = 0.03;
     constexpr double kWallHi = 0.5;
     std::vector<double> v(static_cast<std::size_t>(g.size()), 0.0);
-    for (int j = 0; j < 64; ++j) {
-        for (int i = 0; i < 64; ++i) {
-            const double x = g.x.coord(i);
-            const double y = g.y.coord(j);
-            if (x >= 0.0 && x <= kWallHi && std::abs(y) > 2.0) {
-                v[static_cast<std::size_t>(j * 64 + i)] = 12.0;
-            }
+    ses::for_each_cell(g, [&](int i, int j, int, int c) {
+        const double x = g.x.coord(i);
+        if (x >= 0.0 && x <= kWallHi && std::abs(g.y.coord(j)) > 2.0) {
+            v[static_cast<std::size_t>(c)] = 12.0;
         }
-    }
+    });
     const std::vector<double> cap = ses::quadratic_cap_mask(g, 2.5, 3.0, kDt);
     const double cell = g.cell_volume();
     std::vector<double> tally_w(cap.size(), 0.0);
-    for (int j = 0; j < 64; ++j) {
-        for (int i = 0; i < 64; ++i) {
-            const std::size_t c = static_cast<std::size_t>(j * 64 + i);
-            if (cap[c] < 1.0 && g.x.coord(i) > kWallHi) {
-                tally_w[c] = (1.0 - cap[c] * cap[c]) * cell;
-            }
+    ses::for_each_cell(g, [&](int i, int, int, int flat) {
+        const std::size_t c = static_cast<std::size_t>(flat);
+        if (cap[c] < 1.0 && g.x.coord(i) > kWallHi) {
+            tally_w[c] = (1.0 - cap[c] * cap[c]) * cell;
         }
-    }
+    });
     ses::Field3D cpu = ses::gaussian_wavepacket(
         g, ses::Vec3d{-2.5, 0.0, 0.0}, ses::Vec3d{1.1, 2.2, 1.0},
         ses::Vec3d{3.5, 0.0, 0.0});
+    const auto setup = [&](ses_vk::Engine& e) {
+        return e.initialize(ctx, g, ses_vk::engine_blobs(g.x.n), v, kDt,
+                            cpu.data()) &&
+               e.set_absorber(cap) && e.set_tally_weights(tally_w);
+    };
     ses_vk::Engine eng;
     ses_vk::Engine eng_split;
-    if (!eng.initialize(ctx, g, ses_vk::engine_blobs(64), v, kDt, cpu.data()) ||
-        !eng.set_absorber(cap) || !eng.set_tally_weights(tally_w) ||
-        !eng_split.initialize(ctx, g, ses_vk::engine_blobs(64), v, kDt,
-                              cpu.data()) ||
-        !eng_split.set_absorber(cap) || !eng_split.set_tally_weights(tally_w)) {
+    if (!setup(eng) || !setup(eng_split)) {
         std::printf("engine weighted tally: setup FAIL\n");
         return false;
     }
 
     constexpr int kSteps = 120;
+    constexpr int kSplit = 50;
     double gpu_tally = 0.0;
     std::vector<float> gpu_psi;
     double split_a = 0.0;
@@ -4889,14 +4724,14 @@ bool check_engine_weighted_tally(ses_vk::DeviceContext& ctx) {
     std::vector<float> split_psi;
     if (!eng.step_and_tally(kSteps, {.absorb = true}, &gpu_tally) ||
         !eng.readback(gpu_psi) ||
-        !eng_split.step_and_tally(50, {.absorb = true}, &split_a) ||
-        !eng_split.step_and_tally(kSteps - 50, {.absorb = true}, &split_b) ||
+        !eng_split.step_and_tally(kSplit, {.absorb = true}, &split_a) ||
+        !eng_split.step_and_tally(kSteps - kSplit, {.absorb = true}, &split_b) ||
         !eng_split.readback(split_psi)) {
         std::printf("engine weighted tally: step_and_tally FAIL\n");
         return false;
     }
     const double split_diff = std::abs(gpu_tally - (split_a + split_b));
-    const bool split_psi_eq = (gpu_psi == split_psi);
+    const bool split_psi_eq = same_bits(gpu_psi, split_psi);
 
     const ses::SplitOperator3D prop{g, v, kDt};
     double cpu_tally = 0.0;
@@ -4911,7 +4746,7 @@ bool check_engine_weighted_tally(ses_vk::DeviceContext& ctx) {
     }
     const ErrStats cmp = compare_interleaved(gpu_psi.data(), cpu.data());
     const double tally_err = std::abs(gpu_tally - cpu_tally);
-    const bool pass = cmp.max_err < cmp.tol(2e-4, 5e-5) && tally_err < 1e-4 &&
+    const bool pass = cmp.max_err < cmp.tol() && tally_err < 1e-4 &&
                       cpu_tally > 0.1 && split_diff <= 1e-12 && split_psi_eq;
     std::printf("engine batched weighted tally (raw Vulkan): tally=%.6f vs "
                 "cpu=%.6f (|diff|=%.2e), split_diff=%.2e, psi_eq=%d, "
@@ -4936,12 +4771,11 @@ bool check_engine_small_grid_readback(ses_vk::DeviceContext& ctx) {
             ses::Vec3d{0.0, 0.5, 0.0});
         ses_vk::Engine e;
         std::vector<float> gpu;
-        if (!e.initialize(ctx, g, engine_blobs_8(), v, dt, cpu.data()) ||
+        if (!e.initialize(ctx, g, ses_vk::engine_blobs(8), v, dt, cpu.data()) ||
             !reduce(e)) {
             return 1e9;
         }
-        e.step(20);
-        if (!e.readback(gpu)) {
+        if (!e.step(20) || !e.readback(gpu)) {
             return 1e9;
         }
         ses::SplitOperator3D{g, v, dt}.step(cpu, 20);
@@ -4982,7 +4816,6 @@ bool check_fault_staging_regrow(ses_vk::DeviceContext& ctx) {
     const bool refused =
         !e.mc_read_vertices(sink, std::numeric_limits<int>::max());
     std::printf("%s: regrow refused %d\n", name, refused);
-    std::fflush(stdout);
     const ses_vk::Engine::NormPeak np = e.norm_and_peak();
     const bool pass = refused && np.ok && np.sum == before;
     std::printf("%s (raw Vulkan): norm %.6f -> %.6f  [%s]\n", name, before,
@@ -5012,6 +4845,54 @@ bool check_engine_relax_cell_volume(ses_vk::DeviceContext& ctx) {
     const bool pass = after == before && std::abs(relaxed - 1.0) < 1e-5;
     std::printf("%s (raw Vulkan): norm %.6f -> %.6f, after relax %.6f  [%s]\n",
                 name, before, after, relaxed, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// Blocking step batches: a refused begin latches nothing, so false is the only
+// sign that psi did not move; the same call then runs.
+bool check_fault_step_begin(ses_vk::DeviceContext& ctx) {
+    const char* name = "fault step begin";
+    FaultRig rig;
+    ses_vk::Engine e;
+    if (!rig.boot(ctx, e, name, false)) {
+        return false;
+    }
+    const auto survives = [&](const char* what, auto&& batch) {
+        std::vector<float> before;
+        std::vector<float> after;
+        std::vector<float> moved;
+        if (!read_or_fail(e, before, name)) {
+            return false;
+        }
+        ctx.fault.begin = true;
+        const bool refused = !batch();
+        const bool consumed = !ctx.fault.begin;
+        ctx.fault.begin = false;
+        const bool latched = take_latch(ctx);
+        if (!read_or_fail(e, after, name)) {
+            return false;
+        }
+        const bool kept = same_bits(before, after);
+        const bool ran = batch();
+        if (!read_or_fail(e, moved, name)) {
+            return false;
+        }
+        const bool pass = refused && consumed && !latched && kept && ran &&
+                          !same_bits(after, moved);
+        std::printf("%s %s (raw Vulkan): refused %d, consumed %d, latched %d, "
+                    "psi kept %d, then ran %d  [%s]\n",
+                    name, what, refused, consumed, latched, kept, ran,
+                    pass ? "PASS" : "FAIL");
+        return pass;
+    };
+    const ses::DipoleDrive drive{ses::Vec3d{0.3, -0.2, 1.0}, 0.5, 0.6};
+    bool pass = survives("step", [&] { return e.step(1); });
+    pass = survives("driven_step",
+                    [&] { return e.driven_step(drive, 0.0, rig.dt, 1); }) &&
+           pass;
+    pass = survives("magnetic_step",
+                    [&] { return e.magnetic_step(2, 0.05, 1); }) &&
+           pass;
     return pass;
 }
 
@@ -5077,7 +4958,7 @@ bool check_engine_flow_velocity_b(ses_vk::DeviceContext& ctx) {
     bool pass = true;
     for (const double mass : {1.0, 2.0}) {
         ses_vk::Engine e;
-        if (!e.initialize(ctx, g, engine_blobs_8(), v, 0.02, psi0.data(),
+        if (!e.initialize(ctx, g, ses_vk::engine_blobs(8), v, 0.02, psi0.data(),
                           mass)) {
             std::printf("%s: engine init FAIL\n", name);
             return false;
@@ -5116,7 +4997,7 @@ bool check_engine_flow_velocity_b(ses_vk::DeviceContext& ctx) {
                         for (std::size_t c = 0; c < 3; ++c) {
                             const double dv = f16_bits_to_f32(vb[o + c]) -
                                               f16_bits_to_f32(v0[o + c]);
-                            max_err = std::max(max_err, std::abs(dv - want[c]));
+                            max_err = worst_of(max_err, dv - want[c]);
                             max_a = std::max(max_a, std::abs(want[c]));
                         }
                     }
@@ -5164,16 +5045,18 @@ bool check_engine_driven_absorb(ses_vk::DeviceContext& ctx) {
     bool pass = true;
     for (const int batch : {kSteps, 1}) {
         ses_vk::Engine e;
-        if (!e.initialize(ctx, g, engine_blobs_8(), v, dt, psi0.data()) ||
+        if (!e.initialize(ctx, g, ses_vk::engine_blobs(8), v, dt, psi0.data()) ||
             !e.set_absorber(mask)) {
             std::printf("%s: setup FAIL\n", name);
             return false;
         }
+        bool ran = true;
         for (int s = 0; s < kSteps; s += batch) {
-            e.driven_step(drive, t0 + s * dt, dt, batch, {.absorb = true});
+            ran = ran && e.driven_step(drive, t0 + s * dt, dt, batch,
+                                       {.absorb = true});
         }
         std::vector<float> gpu;
-        if (!e.readback(gpu)) {
+        if (!ran || !e.readback(gpu)) {
             std::printf("%s: readback FAIL\n", name);
             return false;
         }
@@ -5445,9 +5328,12 @@ bool check_fault_volume_begin(ses_vk::DeviceContext& ctx) {
                        : 0;
     }
     std::vector<float> texels;
-    const bool built = e.bridge_roundtrip(texels);
-    const double err =
-        built ? compare_interleaved(texels, rig.psi0.data()).max_err : 1e9;
+    if (e.write_psi_to_volume()) {
+        texels = read_display_volume(ctx, e, rig.g);
+    }
+    const double err = texels.empty()
+                           ? 1e9
+                           : compare_interleaved(texels, rig.psi0.data()).max_err;
     const bool pass = refused == 3 && err < 1e-3;
     std::printf("%s (raw Vulkan): refused %d of 3, then max |volume - psi| = "
                 "%.3e  [%s]\n",
@@ -5458,6 +5344,7 @@ bool check_fault_volume_begin(ses_vk::DeviceContext& ctx) {
 }  // namespace
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);  // a crash must not eat the log
     const char* env = std::getenv("SES_VK_VALIDATION");
     const bool want_validation = (env != nullptr && env[0] == '1');
 
@@ -5468,7 +5355,7 @@ int main() {
         return 77;
     }
     if (boot != ses_vk::Boot::ok) {
-        std::fprintf(stderr, "vkcheck: device bootstrap failed\n");
+        std::printf("vkcheck: device bootstrap failed\n");
         return 1;
     }
     std::printf("vkcheck: device '%s'%s\n", ctx.device_name,
@@ -5478,39 +5365,20 @@ int main() {
         const char* name;
         bool (*fn)(ses_vk::DeviceContext&);
     };
-    // Historical run order; a FAIL echoes the check's name so a truncated log
-    // still identifies the casualty.
+    // Historical run order; each name is printed before its check runs, so a
+    // truncated log ends with the casualty.
     static const Check kChecks[] = {
-        {"device_features",
-         [](ses_vk::DeviceContext& c) { return check_device_features(c); }},
+        {"device_features", check_device_features},
         {"phase_multiply", check_phase_multiply},
         {"scale", check_scale},
         {"norm_peak", check_norm_peak},
+        {"weighted_norm", check_weighted_norm},
         {"inner_product", check_inner_product},
         {"dipole_kick", check_dipole_kick},
         {"mean_force", check_mean_force},
         {"dipole", check_dipole},
         {"fp16_roundtrip", check_fp16_roundtrip},
-        {"line_fft_64",
-         [](ses_vk::DeviceContext& c) {
-             return check_line_fft(c, 64, k_fft_line64_spv,
-                                   k_fft_line64_spv_size);
-         }},
-        {"line_fft_128",
-         [](ses_vk::DeviceContext& c) {
-             return check_line_fft(c, 128, k_fft_line128_spv,
-                                   k_fft_line128_spv_size);
-         }},
-        {"line_fft_256",
-         [](ses_vk::DeviceContext& c) {
-             return check_line_fft(c, 256, k_fft_line256_spv,
-                                   k_fft_line256_spv_size);
-         }},
-        {"line_fft_512",
-         [](ses_vk::DeviceContext& c) {
-             return check_line_fft(c, 512, k_fft_line512_spv,
-                                   k_fft_line512_spv_size);
-         }},
+        {"line_fft", check_line_fft},
         {"fft3", check_fft3},
         {"spin_step", check_spin_step},
         {"spin_engine_step", check_spin_engine_step},
@@ -5541,6 +5409,7 @@ int main() {
         {"engine_driven", check_engine_driven},
         {"engine_driven_absorb", check_engine_driven_absorb},
         {"engine_magnetic", check_engine_magnetic},
+        {"engine_magnetic_absorb", check_engine_magnetic_absorb},
         {"engine_deflation", check_engine_deflation},
         {"engine_synth", check_engine_synth},
         {"engine_synth_guard", check_engine_synth_guard},
@@ -5577,6 +5446,7 @@ int main() {
         {"fault_async_begin", check_fault_async_begin},
         {"fault_async_end", check_fault_async_end},
         {"fault_deflation_inner", check_fault_deflation_inner},
+        {"fault_step_begin", check_fault_step_begin},
         {"fault_psi_ops_begin", check_fault_psi_ops_begin},
         {"fault_synth_submit", check_fault_synth_submit},
         {"fault_bridge_submit", check_fault_bridge_submit},
@@ -5593,21 +5463,30 @@ int main() {
 
     int failures = 0;
     for (const Check& c : kChecks) {
+        std::printf("-- %s\n", c.name);
         if (!c.fn(ctx)) {
-            std::fprintf(stderr, "vkcheck: %s FAILED\n", c.name);
+            std::printf("vkcheck: %s FAILED\n", c.name);
             ++failures;
         }
     }
 
+    if (want_validation &&
+        (!ctx.validation_active || ctx.messenger == VK_NULL_HANDLE)) {
+        std::printf("vkcheck: SES_VK_VALIDATION=1 but no layer or no messenger: "
+                    "validation errors go uncounted  [FAIL]\n");
+        ++failures;
+    }
+    // Leaked objects are reported by vkDestroyDevice: destroy before counting.
+    ctx.destroy();
     const int verrs = ctx.validation_errors.load();
     if (ctx.validation_active && verrs != 0) {
-        std::fprintf(stderr, "vkcheck: %d validation error(s)  [FAIL]\n", verrs);
+        std::printf("vkcheck: %d validation error(s)  [FAIL]\n", verrs);
         ++failures;
     }
     if (failures == 0) {
         std::printf("vkcheck: all checks PASS\n");
         return 0;
     }
-    std::fprintf(stderr, "vkcheck: %d check(s) FAILED\n", failures);
+    std::printf("vkcheck: %d check(s) FAILED\n", failures);
     return 1;
 }

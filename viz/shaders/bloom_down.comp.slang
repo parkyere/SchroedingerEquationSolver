@@ -1,4 +1,5 @@
-// Kawase dual-filter downsample: half-texel corner offsets make each bilinear tap average 4 texels; center weighted x4 + 4 unit corner taps, /8 normalizes.
+// 2x2 box downsample: at half size the center tap averages 4 src texels and the
+// corner taps (offset = half a SRC texel) land on those texels' centers.
 import viz_util;
 
 [[vk::binding(0, 0)]] Sampler2D<float4> src;

@@ -11,6 +11,7 @@ module;
 #include <cstring>
 #include <initializer_list>
 #include <source_location>
+#include <span>
 #include <vector>
 export module ses.vk.render;
 export import ses.vk.compute;
@@ -21,7 +22,7 @@ export import ses.sphere;
 export import ses.camera;
 export import ses.colormap;
 export import ses.volume;
-import ses.view_state;
+export import ses.view_state;
 
 
 // SceneRenderer draws the whole scene with raw Vulkan into an offscreen color
@@ -40,10 +41,7 @@ constexpr int kPhaseLutSize = 256;
 constexpr float kSceneClearColor[3] = {0.04f, 0.05f, 0.09f};
 
 // One offline-baked SPIR-V blob (caller owns the bytes).
-struct Blob {
-    const unsigned char* data = nullptr;
-    std::size_t size = 0;
-};
+using Blob = std::span<const unsigned char>;
 
 // SPIR-V blobs for the pipelines + post chain (offline-baked; caller owns).
 struct RenderKernels {
@@ -100,8 +98,8 @@ public:
         float b = 1.0f;
         float opacity = 1.0f;  // ball: uniform; shell: vertex attribute
     };
-    // Mirrors volume.frag's marker_cr/marker_col[64]; the 48-adatom corral fits.
-    static constexpr int kMaxMarkers = 64;
+    // viz_ubo.slang's array size; the 48-adatom corral fits.
+    static constexpr int kMaxMarkers = SES_MAX_MARKERS;
 
     // Per-frame inputs computed by the shell. Non-null mesh/volume_staging
     // pointers request a (re)upload before the pass records.
@@ -136,16 +134,7 @@ public:
         // layout as the host mesh.
         VkBuffer gpu_mesh_vbuf = VK_NULL_HANDLE;
         VkBuffer gpu_mesh_indirect = VK_NULL_HANDLE;
-        // Cross-section planes (Cloud view). clip cuts away a half-space;
-        // slice paints psi on a plane. axis 0/1/2, offset in Bohr.
-        bool clip_on = false;
-        int clip_axis = 2;
-        int clip_sign = 1;      // +1 hides the +normal half
-        float clip_offset = 0.0f;
-        bool slice_on = false;
-        int slice_axis = 2;
-        float slice_offset = 0.0f;
-        int slice_map = 0;      // 0 density, 1 Re, 2 phase
+        ses::CrossSection section;
         // Scene overlay polylines and triangle strips; count 0 = none.
         OverlayCurve overlay[kMaxOverlayCurves]{};
         int overlay_count = 0;
@@ -248,8 +237,8 @@ public:
     SceneRenderer& operator=(const SceneRenderer&) = delete;
     ~SceneRenderer() { destroy(); }
 
-    bool initialize(DeviceContext& ctx, const ses::Grid3D& grid,
-                    const RenderKernels& blobs) {
+    [[nodiscard]] bool initialize(DeviceContext& ctx, const ses::Grid3D& grid,
+                                  const RenderKernels& blobs) {
         ctx_ = &ctx;
         grid_ = grid;
         // Per-pool descriptor counts; the arena chains more pools on demand.
@@ -299,7 +288,7 @@ public:
     }
 
     // (Re)create the offscreen target at the given pixel size.
-    bool resize(std::uint32_t w, std::uint32_t h) {
+    [[nodiscard]] bool resize(std::uint32_t w, std::uint32_t h) {
         if (w == 0 || h == 0) {
             return false;
         }
@@ -334,6 +323,10 @@ public:
     // Record + submit the whole scene into the offscreen color image; on
     // return the image is in SHADER_READ_ONLY_OPTIMAL for the shell's blit.
     [[nodiscard]] bool render(const FrameInput& in) {
+        // Latched before anything can fail: a lost frame keeps the request.
+        if (in.volume_changed) {
+            aux_valid_ = false;
+        }
         if (!targets_ready_) {
             return false;
         }
@@ -386,8 +379,7 @@ public:
 
         // Rebuild occupancy + shadow volumes on field/absorbance change; the
         // fragment reads see them through the compute-to-fragment barrier below.
-        if (in.cloud && (in.volume_changed || !aux_valid_) &&
-            volume_bound_view_ != VK_NULL_HANDLE) {
+        if (in.cloud && !aux_valid_ && volume_bound_view_ != VK_NULL_HANDLE) {
             occ_k_.bind(cb, occ_set_);
             // One 8^3-thread workgroup reduces one occ cell.
             vkCmdDispatch(cb, kOccSize, kOccSize, kOccSize);
@@ -410,8 +402,8 @@ public:
 
         // Advect streaklines BEFORE the pass (their trail SSBO is vertex-pulled
         // by the line draw inside it). Dispatch only on the enable-edge (a reset
-        // that collapses every trail to a fresh seed) and on animated frames; a
-        // paused frame leaves the frozen trail as-is.
+        // to fresh seeds; paused, each trail is traced whole) and on animated
+        // frames; a paused frame leaves the frozen trail as-is.
         // A null velocity view leaves the occupancy seed in binding 3 (2D cloud
         // scenes, CPU fallback): no velocity volume, no flow.
         const bool flow_active = in.flow && in.cloud &&
@@ -436,15 +428,13 @@ public:
                 fp.dt = in.flow_dt;
                 fp.inv_peak =
                     static_cast<float>(in.peak > 0.0 ? 1.0 / in.peak : 0.0);
-                fp.lifetime = 600.0f;
+                fp.lifetime = kStreakLifetime;
                 fp.frame = static_cast<float>(flow_frame_);
                 fp.n_streaks = static_cast<std::int32_t>(kFlowStreaks);
                 fp.trail_len = static_cast<std::int32_t>(kFlowTrail);
-                fp.animate = advancing ? 1 : 0;
+                fp.animate = in.flow_animate ? 1 : 0;
                 fp.reset = enabling ? 1 : 0;
-                std::memcpy(flow_ubo_.mapped, &fp, sizeof(fp));
-                vmaFlushAllocation(ctx_->allocator, flow_ubo_.alloc, 0,
-                                   VK_WHOLE_SIZE);
+                write_ubo(*ctx_, flow_ubo_, fp);
                 point_flow_velocity_binding(in.flow_velocity);
                 particles_k_.bind(cb, particles_set_);
                 vkCmdDispatch(cb, group_count(kFlowStreaks), 1, 1);
@@ -460,8 +450,7 @@ public:
         // Dynamic rendering: transition attachments explicitly (no render pass).
         // loadOp=CLEAR discards the old color, so UNDEFINED old-layout is fine,
         // but last frame's post-chain readers (accum/compose imageLoads, bloom-
-        // down sample) must finish first. Depth uses its own barrier (the helper
-        // is color-only).
+        // down sample) must finish first.
         ses_vk::image_layout_barrier(
             cb, color_.img, VK_IMAGE_LAYOUT_UNDEFINED,
             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -470,37 +459,27 @@ public:
             VK_ACCESS_2_SHADER_READ_BIT,
             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-        {
-            VkImageMemoryBarrier2 dib{};
-            dib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-            dib.srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-                               VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-            dib.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-            dib.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-                               VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-            dib.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-            dib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            dib.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-            dib.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            dib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            dib.image = depth_.img;
-            dib.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
-            VkDependencyInfo ddep{};
-            ddep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-            ddep.imageMemoryBarrierCount = 1;
-            ddep.pImageMemoryBarriers = &dib;
-            vkCmdPipelineBarrier2(cb, &ddep);
-        }
+        ses_vk::image_layout_barrier(
+            cb, depth_.img, VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            VK_IMAGE_ASPECT_DEPTH_BIT);
         VkRenderingAttachmentInfo color_att{};
         color_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         color_att.imageView = color_.view;
         color_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         color_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        color_att.clearValue.color = {{kSceneClearColor[0] + 0.55f * w,
-                                       kSceneClearColor[1] + 0.42f * w,
-                                       kSceneClearColor[2] + 0.18f * w, 1.0f}};
+        color_att.clearValue.color = {{kSceneClearColor[0] + kFlashTint[0] * w,
+                                       kSceneClearColor[1] + kFlashTint[1] * w,
+                                       kSceneClearColor[2] + kFlashTint[2] * w,
+                                       1.0f}};
         VkRenderingAttachmentInfo depth_att{};
         depth_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         depth_att.imageView = depth_.view;
@@ -528,17 +507,17 @@ public:
                                         vol_pl_, 0, 1, &volume_set_, 0,
                                         nullptr);
                 vkCmdBindVertexBuffers(cb, 0, 1, &cube_vbuf_.buf, &zero_off);
-                vkCmdDraw(cb, 36, 1, 0, 0);
+                vkCmdDraw(cb, kCubeVerts, 1, 0, 0);
             }
-            // Cross-section sheet: reuses the volume descriptor set, 6
-            // procedural verts, drawn after the volume so it composites on top.
-            if (in.slice_on && volume_bound_view_ != VK_NULL_HANDLE) {
+            // Cross-section sheet: reuses the volume descriptor set, drawn
+            // after the volume so it composites on top.
+            if (in.section.slice_on && volume_bound_view_ != VK_NULL_HANDLE) {
                 vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                   slice_pipe_);
                 vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                         vol_pl_, 0, 1, &volume_set_, 0,
                                         nullptr);
-                vkCmdDraw(cb, 6, 1, 0, 0);
+                vkCmdDraw(cb, kSliceVerts, 1, 0, 0);
             }
             if (flow_active) {  // streaklines over the cloud (one strip per streak)
                 vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -613,7 +592,7 @@ public:
         }
 
         // Glassy marker balls: depth-test on, depth-write off, drawn after the
-        // overlays as instanced unit spheres (no per-frame VBO rebuild/idle).
+        // overlays as instanced unit spheres.
         if (marker_instance_count_ > 0 && marker_vertex_count_ > 0 &&
             marker_pipe_ != VK_NULL_HANDLE) {
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -665,27 +644,13 @@ public:
         // stale, so the first accumulating frame (window == 1) runs the pass in
         // reset mode.
         const bool use_accum = in.averaged() && !force_accum_reset_;
-        struct alignas(16) AccumParams {
-            std::int32_t accumulate;
-            std::int32_t p0, p1, p2;
-        };
-        static_assert(sizeof(AccumParams) == 16, "accum_ubo_ is 16 bytes");
-        const AccumParams ap{(use_accum && window > 1) ? 1 : 0, 0, 0, 0};
+        const AccumParams ap{.accumulate = (use_accum && window > 1) ? 1 : 0};
         force_accum_reset_ = false;
-        std::memcpy(accum_ubo_.mapped, &ap, sizeof(ap));
-        vmaFlushAllocation(ctx_->allocator, accum_ubo_.alloc, 0,
-                           VK_WHOLE_SIZE);
-        struct alignas(16) ComposeParams {
-            float bloom_strength;
-            float exposure;
-            float frame;
-            float p0;
-        };
-        static_assert(sizeof(ComposeParams) == 16, "compose_ubo_ is 16 bytes");
-        const ComposeParams cp{0.35f, 1.0f, in.frame_index, 0.0f};
-        std::memcpy(compose_ubo_.mapped, &cp, sizeof(cp));
-        vmaFlushAllocation(ctx_->allocator, compose_ubo_.alloc, 0,
-                           VK_WHOLE_SIZE);
+        write_ubo(*ctx_, accum_ubo_, ap);
+        const ComposeParams cp{.bloom_strength = kBloomStrength,
+                               .exposure = kExposure,
+                               .frame = in.frame_index};
+        write_ubo(*ctx_, compose_ubo_, cp);
         record_post(cb, use_accum);
 
         if (!shot.submit_and_wait(*ctx_)) {
@@ -808,6 +773,31 @@ private:
         float mvp[16];
         float eye[4];
     };
+    struct alignas(16) AccumParams {
+        std::int32_t accumulate = 0;
+        std::int32_t pad[3] = {};
+    };
+    struct alignas(16) DownParams {
+        std::int32_t bright = 0;
+        float threshold = 0.0f;
+        float pad[2] = {};
+    };
+    struct alignas(16) ComposeParams {
+        float bloom_strength = 0.0f;
+        float exposure = 0.0f;
+        float frame = 0.0f;
+        float pad = 0.0f;
+    };
+
+    // Display tuning.
+    static constexpr float kBloomStrength = 0.35f;
+    static constexpr float kBloomThreshold = 0.6f;
+    static constexpr float kExposure = 1.0f;
+    static constexpr float kStreakLifetime = 600.0f;  // frames
+    static constexpr float kFlashTint[3] = {0.55f, 0.42f, 0.18f};
+    // A perpendicular 2-Bohr slab crossing reads ~50% opaque (1 - e^{-2k}).
+    static constexpr float kBarrierFogDensity = 0.35f;
+
     struct VolumeUbo {
         float mvp[16];
         float eye[4];
@@ -841,6 +831,9 @@ private:
             }
         }
     };
+
+    static constexpr std::uint32_t kCubeVerts = 36;  // volume proxy, 12 triangles
+    static constexpr std::uint32_t kSliceVerts = 6;  // slice.vert's kST
 
     // GL clip conventions (the ses camera's output) -> Vulkan clip: y is
     // flipped and depth maps [-1,1] -> [0,1].
@@ -909,20 +902,23 @@ private:
         const auto simg = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         const auto cis = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         const auto ubo = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        if (!occ_k_.create(*ctx_, blobs.occupancy.data, blobs.occupancy.size,
+        if (!occ_k_.create(*ctx_, blobs.occupancy.data(), blobs.occupancy.size(),
                            {{0, simg}, {1, ubo}, {2, cis}}) ||
-            !dilate_k_.create(*ctx_, blobs.occ_dilate.data,
-                              blobs.occ_dilate.size,
+            !dilate_k_.create(*ctx_, blobs.occ_dilate.data(),
+                              blobs.occ_dilate.size(),
                               {{0, simg}, {1, simg}}) ||
-            !shadow_k_.create(*ctx_, blobs.shadow.data, blobs.shadow.size,
+            !shadow_k_.create(*ctx_, blobs.shadow.data(), blobs.shadow.size(),
                               {{0, simg}, {1, ubo}, {2, cis}})) {
             return false;
         }
-        const VkImageUsageFlags usage =
-            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        if (!create_aux_image(kOccSize, usage, &occ_a_) ||
-            !create_aux_image(kOccSize, usage, &occ_b_) ||
-            !create_aux_image(kShadowSize, usage, &shadow_vol_)) {
+        const auto create_aux = [this](std::uint32_t n,
+                                       DeviceContext::Image* out) {
+            return ctx_->create_storage_image_3d(n, n, n, VK_FORMAT_R32_SFLOAT,
+                                                 out);
+        };
+        if (!create_aux(kOccSize, &occ_a_) ||
+            !create_aux(kOccSize, &occ_b_) ||
+            !create_aux(kShadowSize, &shadow_vol_)) {
             return false;
         }
         if (!one_shot([this](VkCommandBuffer cb) {
@@ -951,39 +947,6 @@ private:
                              VK_IMAGE_LAYOUT_GENERAL);
         arena_.write_sampled(*ctx_, shadow_set_, 2, occ_b_.view, samp_3d_,
                              VK_IMAGE_LAYOUT_GENERAL);
-        return true;
-    }
-
-    bool create_aux_image(std::uint32_t n, VkImageUsageFlags usage,
-                          DeviceContext::Image* out) {
-        VkImageCreateInfo ici{};
-        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        ici.imageType = VK_IMAGE_TYPE_3D;
-        ici.format = VK_FORMAT_R32_SFLOAT;
-        ici.extent = {n, n, n};
-        ici.mipLevels = 1;
-        ici.arrayLayers = 1;
-        ici.samples = VK_SAMPLE_COUNT_1_BIT;
-        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ici.usage = usage;
-        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        VmaAllocationCreateInfo alc{};
-        alc.usage = VMA_MEMORY_USAGE_AUTO;
-        if (vmaCreateImage(ctx_->allocator, &ici, &alc, &out->img, &out->alloc,
-                           nullptr) != VK_SUCCESS) {
-            return false;
-        }
-        VkImageViewCreateInfo vci{};
-        vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        vci.image = out->img;
-        vci.viewType = VK_IMAGE_VIEW_TYPE_3D;
-        vci.format = VK_FORMAT_R32_SFLOAT;
-        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        if (vkCreateImageView(ctx_->device, &vci, nullptr, &out->view) !=
-            VK_SUCCESS) {
-            ctx_->destroy_image(out);
-            return false;
-        }
         return true;
     }
 
@@ -1040,16 +1003,19 @@ private:
     }
 
 
+    static constexpr VkFormat kSceneColorFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+    static constexpr VkFormat kSceneDepthFormat = VK_FORMAT_D32_SFLOAT;
+
     bool create_target() {
         // COLOR_ATTACHMENT (scene draw) + STORAGE (post chain) + SAMPLED
         // (the bloom-down samples it; the shell samples present_).
-        if (!create_attachment(VK_FORMAT_R16G16B16A16_SFLOAT,
+        if (!create_attachment(kSceneColorFormat,
                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                    VK_IMAGE_USAGE_STORAGE_BIT |
                                    VK_IMAGE_USAGE_SAMPLED_BIT,
                                VK_IMAGE_ASPECT_COLOR_BIT, &color_, width_,
                                height_) ||
-            !create_attachment(VK_FORMAT_D32_SFLOAT,
+            !create_attachment(kSceneDepthFormat,
                                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
                                VK_IMAGE_ASPECT_DEPTH_BIT, &depth_, width_,
                                height_)) {
@@ -1062,11 +1028,18 @@ private:
                            VkImageAspectFlags aspect,
                            DeviceContext::Image* out, std::uint32_t w,
                            std::uint32_t h) {
+        return create_image(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, fmt,
+                            {w, h, 1}, usage, aspect, out);
+    }
+
+    bool create_image(VkImageType type, VkImageViewType view_type, VkFormat fmt,
+                      VkExtent3D extent, VkImageUsageFlags usage,
+                      VkImageAspectFlags aspect, DeviceContext::Image* out) {
         VkImageCreateInfo ici{};
         ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.imageType = type;
         ici.format = fmt;
-        ici.extent = {w, h, 1};
+        ici.extent = extent;
         ici.mipLevels = 1;
         ici.arrayLayers = 1;
         ici.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -1082,7 +1055,7 @@ private:
         VkImageViewCreateInfo vci{};
         vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         vci.image = out->img;
-        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.viewType = view_type;
         vci.format = fmt;
         vci.subresourceRange = {aspect, 0, 1, 0, 1};
         if (vkCreateImageView(ctx_->device, &vci, nullptr, &out->view) !=
@@ -1183,7 +1156,8 @@ private:
         }
         arena_.write_image(*ctx_, accum_set_, 0, color_.view);
         arena_.write_image(*ctx_, accum_set_, 1, accum_.view);
-        arena_.write_buffer(*ctx_, accum_set_, 2, ubo, accum_ubo_.buf, 16);
+        arena_.write_buffer(*ctx_, accum_set_, 2, ubo, accum_ubo_.buf,
+                            sizeof(AccumParams));
         // Down pyramid: accum -> half (bright pass) -> quarter -> eighth;
         // sampled reads run in GENERAL.
         const VkImageView down_src[3] = {accum_.view, bloom_[0].view,
@@ -1193,7 +1167,7 @@ private:
                                  VK_IMAGE_LAYOUT_GENERAL);
             arena_.write_image(*ctx_, down_set_[i], 1, bloom_[i].view);
             arena_.write_buffer(*ctx_, down_set_[i], 2, ubo,
-                                down_ubo_[i].buf, 16);
+                                down_ubo_[i].buf, sizeof(DownParams));
         }
         // Upsample additive: eighth -> quarter, quarter -> half.
         arena_.write_sampled(*ctx_, up_set_[0], 0, bloom_[2].view, samp_3d_,
@@ -1207,44 +1181,35 @@ private:
         arena_.write_sampled(*ctx_, compose_set_, 1, bloom_[0].view, samp_3d_,
                              VK_IMAGE_LAYOUT_GENERAL);
         arena_.write_image(*ctx_, compose_set_, 2, present_.view);
-        arena_.write_buffer(*ctx_, compose_set_, 3, ubo, compose_ubo_.buf, 16);
+        arena_.write_buffer(*ctx_, compose_set_, 3, ubo, compose_ubo_.buf,
+                            sizeof(ComposeParams));
         arena_.write_sampled(*ctx_, down0_color_set_, 0, color_.view, samp_3d_,
                              VK_IMAGE_LAYOUT_GENERAL);
         arena_.write_image(*ctx_, down0_color_set_, 1, bloom_[0].view);
         arena_.write_buffer(*ctx_, down0_color_set_, 2, ubo, down_ubo_[0].buf,
-                            16);
+                            sizeof(DownParams));
         arena_.write_image(*ctx_, compose_color_set_, 0, color_.view);
         arena_.write_sampled(*ctx_, compose_color_set_, 1, bloom_[0].view,
                              samp_3d_, VK_IMAGE_LAYOUT_GENERAL);
         arena_.write_image(*ctx_, compose_color_set_, 2, present_.view);
         arena_.write_buffer(*ctx_, compose_color_set_, 3, ubo,
-                            compose_ubo_.buf, 16);
+                            compose_ubo_.buf, sizeof(ComposeParams));
 
         // Constant down-pass params (bright threshold on the first).
-        struct alignas(16) DownParams {
-            std::int32_t bright;
-            float threshold;
-            float p0, p1;
-        };
-        static_assert(sizeof(DownParams) == 16, "down_ubo_ is 16 bytes");
-        const DownParams d0{1, 0.6f, 0, 0};
-        const DownParams dn{0, 0.0f, 0, 0};
-        std::memcpy(down_ubo_[0].mapped, &d0, sizeof(d0));
-        std::memcpy(down_ubo_[1].mapped, &dn, sizeof(dn));
-        std::memcpy(down_ubo_[2].mapped, &dn, sizeof(dn));
-        for (int i = 0; i < 3; ++i) {
-            vmaFlushAllocation(ctx_->allocator, down_ubo_[i].alloc, 0,
-                               VK_WHOLE_SIZE);
-        }
+        const DownParams d0{.bright = 1, .threshold = kBloomThreshold};
+        const DownParams dn{};
+        write_ubo(*ctx_, down_ubo_[0], d0);
+        write_ubo(*ctx_, down_ubo_[1], dn);
+        write_ubo(*ctx_, down_ubo_[2], dn);
         targets_ready_ = true;
         return true;
     }
 
-    VkShaderModule make_module(const unsigned char* spv, std::size_t size) {
+    VkShaderModule make_module(Blob spv) {
         VkShaderModuleCreateInfo smci{};
         smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-        smci.codeSize = size;
-        smci.pCode = reinterpret_cast<const std::uint32_t*>(spv);
+        smci.codeSize = spv.size();
+        smci.pCode = reinterpret_cast<const std::uint32_t*>(spv.data());
         VkShaderModule mod = VK_NULL_HANDLE;
         vkCreateShaderModule(ctx_->device, &smci, nullptr, &mod);
         return mod;
@@ -1302,66 +1267,75 @@ private:
             return false;
         }
 
-        const VkVertexInputBindingDescription mesh_bind{
-            0, 9 * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX};
-        const VkVertexInputAttributeDescription mesh_attrs[3] = {
+        const VkVertexInputBindingDescription mesh_binds[] = {
+            {0, 9 * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX},
+        };
+        const VkVertexInputAttributeDescription mesh_attrs[] = {
             {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
             {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 3 * sizeof(float)},
             {2, 0, VK_FORMAT_R32G32B32_SFLOAT, 6 * sizeof(float)},
         };
-        const VkVertexInputBindingDescription cube_bind{
-            0, 3 * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX};
-        const VkVertexInputAttributeDescription cube_attr{
-            0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0};
-
-        mesh_pipe_ = build_pipeline(
-            blobs.mesh_vert, blobs.mesh_frag, mesh_pl_, &mesh_bind,
-            mesh_attrs, 3,
-            /*depth=*/true, VK_CULL_MODE_NONE, kBlendOff,
-            VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-        volume_pipe_ = build_pipeline(
-            blobs.volume_vert, blobs.volume_frag, vol_pl_, &cube_bind,
-            &cube_attr, 1,
-            /*depth=*/false, VK_CULL_MODE_FRONT_BIT, kBlendPremultiplied,
-            VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-        slice_pipe_ = build_pipeline(
-            blobs.slice_vert, blobs.slice_frag, vol_pl_, nullptr, nullptr, 0,
-            /*depth=*/false, VK_CULL_MODE_NONE, kBlendPremultiplied,
-            VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-        const VkVertexInputBindingDescription marker_binds[2] = {
+        const VkVertexInputBindingDescription cube_binds[] = {
+            {0, 3 * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX},
+        };
+        const VkVertexInputAttributeDescription cube_attrs[] = {
+            {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+        };
+        const VkVertexInputBindingDescription marker_binds[] = {
             {0, 6 * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX},
             {1, 8 * sizeof(float), VK_VERTEX_INPUT_RATE_INSTANCE},
         };
-        const VkVertexInputAttributeDescription marker_attrs[4] = {
+        const VkVertexInputAttributeDescription marker_attrs[] = {
             {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
             {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 3 * sizeof(float)},
             {2, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
             {3, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 4 * sizeof(float)},
         };
-        marker_pipe_ = build_pipeline(
-            blobs.marker_vert, blobs.marker_frag, mesh_pl_, marker_binds,
-            marker_attrs, 4,
-            /*depth=*/true, VK_CULL_MODE_NONE, kBlendPremultiplied,
-            VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, DepthWrite::Off, 2);
+        mesh_pipe_ = build_pipeline({.vs = blobs.mesh_vert,
+                                     .fs = blobs.mesh_frag,
+                                     .layout = mesh_pl_,
+                                     .binds = mesh_binds,
+                                     .attrs = mesh_attrs,
+                                     .depth = Depth::TestAndWrite,
+                                     .blend = Blend::Off});
+        volume_pipe_ = build_pipeline({.vs = blobs.volume_vert,
+                                       .fs = blobs.volume_frag,
+                                       .layout = vol_pl_,
+                                       .binds = cube_binds,
+                                       .attrs = cube_attrs,
+                                       .cull = VK_CULL_MODE_FRONT_BIT});
+        slice_pipe_ = build_pipeline({.vs = blobs.slice_vert,
+                                      .fs = blobs.slice_frag,
+                                      .layout = vol_pl_});
+        marker_pipe_ = build_pipeline({.vs = blobs.marker_vert,
+                                       .fs = blobs.marker_frag,
+                                       .layout = mesh_pl_,
+                                       .binds = marker_binds,
+                                       .attrs = marker_attrs,
+                                       .depth = Depth::Test});
         return mesh_pipe_ != VK_NULL_HANDLE && volume_pipe_ != VK_NULL_HANDLE &&
                slice_pipe_ != VK_NULL_HANDLE &&
                marker_pipe_ != VK_NULL_HANDLE;
     }
 
-    enum BlendMode { kBlendOff, kBlendPremultiplied };
-    enum class DepthWrite { Follow, Off };  // Follow: write iff depth test
+    enum class Depth { Off, Test, TestAndWrite };
+    enum class Blend { Off, Premultiplied };
 
-    VkPipeline build_pipeline(const Blob& vs_blob, const Blob& fs_blob,
-                              VkPipelineLayout layout,
-                              const VkVertexInputBindingDescription* bind,
-                              const VkVertexInputAttributeDescription* attrs,
-                              std::uint32_t attr_count, bool depth,
-                              VkCullModeFlags cull, BlendMode blend,
-                              VkPrimitiveTopology topo,
-                              DepthWrite depth_write = DepthWrite::Follow,
-                              std::uint32_t bind_count = 0) {
-        VkShaderModule vs = make_module(vs_blob.data, vs_blob.size);
-        VkShaderModule fs = make_module(fs_blob.data, fs_blob.size);
+    struct PipelineDesc {
+        Blob vs;
+        Blob fs;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        std::span<const VkVertexInputBindingDescription> binds{};
+        std::span<const VkVertexInputAttributeDescription> attrs{};
+        VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkCullModeFlags cull = VK_CULL_MODE_NONE;
+        Depth depth = Depth::Off;
+        Blend blend = Blend::Premultiplied;
+    };
+
+    VkPipeline build_pipeline(const PipelineDesc& desc) {
+        VkShaderModule vs = make_module(desc.vs);
+        VkShaderModule fs = make_module(desc.fs);
         if (vs == VK_NULL_HANDLE || fs == VK_NULL_HANDLE) {
             if (vs != VK_NULL_HANDLE) {
                 vkDestroyShaderModule(ctx_->device, vs, nullptr);
@@ -1386,15 +1360,16 @@ private:
         vin.sType =
             VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
         vin.vertexBindingDescriptionCount =
-            (bind == nullptr) ? 0 : (bind_count > 0 ? bind_count : 1);
-        vin.pVertexBindingDescriptions = bind;
-        vin.vertexAttributeDescriptionCount = attr_count;
-        vin.pVertexAttributeDescriptions = attrs;
+            static_cast<std::uint32_t>(desc.binds.size());
+        vin.pVertexBindingDescriptions = desc.binds.data();
+        vin.vertexAttributeDescriptionCount =
+            static_cast<std::uint32_t>(desc.attrs.size());
+        vin.pVertexAttributeDescriptions = desc.attrs.data();
 
         VkPipelineInputAssemblyStateCreateInfo ia{};
         ia.sType =
             VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-        ia.topology = topo;
+        ia.topology = desc.topology;
 
         VkPipelineViewportStateCreateInfo vpst{};
         vpst.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
@@ -1405,7 +1380,7 @@ private:
         rs.sType =
             VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
         rs.polygonMode = VK_POLYGON_MODE_FILL;
-        rs.cullMode = cull;
+        rs.cullMode = desc.cull;
         rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
         rs.lineWidth = 1.0f;
 
@@ -1416,22 +1391,16 @@ private:
         VkPipelineDepthStencilStateCreateInfo ds{};
         ds.sType =
             VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-        ds.depthTestEnable = depth ? VK_TRUE : VK_FALSE;
-        switch (depth_write) {
-            case DepthWrite::Follow:
-                ds.depthWriteEnable = depth ? VK_TRUE : VK_FALSE;
-                break;
-            case DepthWrite::Off:
-                ds.depthWriteEnable = VK_FALSE;
-                break;
-        }
+        ds.depthTestEnable = desc.depth != Depth::Off ? VK_TRUE : VK_FALSE;
+        ds.depthWriteEnable =
+            desc.depth == Depth::TestAndWrite ? VK_TRUE : VK_FALSE;
         ds.depthCompareOp = VK_COMPARE_OP_LESS;
 
         VkPipelineColorBlendAttachmentState ba{};
         ba.colorWriteMask =
             VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
             VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-        if (blend == kBlendPremultiplied) {
+        if (desc.blend == Blend::Premultiplied) {
             ba.blendEnable = VK_TRUE;
             ba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
             ba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
@@ -1453,13 +1422,12 @@ private:
         dynst.pDynamicStates = dyn;
 
         // Dynamic rendering: pipeline declares attachment formats (no render
-        // pass). Must match create_target's images.
-        const VkFormat color_fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+        // pass).
         VkPipelineRenderingCreateInfo prci{};
         prci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
         prci.colorAttachmentCount = 1;
-        prci.pColorAttachmentFormats = &color_fmt;
-        prci.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+        prci.pColorAttachmentFormats = &kSceneColorFormat;
+        prci.depthAttachmentFormat = kSceneDepthFormat;
         VkGraphicsPipelineCreateInfo gpci{};
         gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
         gpci.pNext = &prci;
@@ -1473,7 +1441,7 @@ private:
         gpci.pDepthStencilState = &ds;
         gpci.pColorBlendState = &cbst;
         gpci.pDynamicState = &dynst;
-        gpci.layout = layout;
+        gpci.layout = desc.layout;
         gpci.renderPass = VK_NULL_HANDLE;
         VkPipeline pipe = VK_NULL_HANDLE;
         if (vkCreateGraphicsPipelines(ctx_->device, VK_NULL_HANDLE, 1, &gpci,
@@ -1490,31 +1458,30 @@ private:
         const auto simg = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         const auto cis = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         const auto ubo = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        if (!accum_k_.create(*ctx_, blobs.accum.data, blobs.accum.size,
+        if (!accum_k_.create(*ctx_, blobs.accum.data(), blobs.accum.size(),
                              {{0, simg}, {1, simg}, {2, ubo}}) ||
-            !down_k_.create(*ctx_, blobs.bloom_down.data,
-                            blobs.bloom_down.size,
+            !down_k_.create(*ctx_, blobs.bloom_down.data(),
+                            blobs.bloom_down.size(),
                             {{0, cis}, {1, simg}, {2, ubo}}) ||
-            !up_k_.create(*ctx_, blobs.bloom_up.data, blobs.bloom_up.size,
+            !up_k_.create(*ctx_, blobs.bloom_up.data(), blobs.bloom_up.size(),
                           {{0, cis}, {1, simg}}) ||
-            !compose_k_.create(*ctx_, blobs.compose.data, blobs.compose.size,
+            !compose_k_.create(*ctx_, blobs.compose.data(), blobs.compose.size(),
                                {{0, simg}, {1, cis}, {2, simg}, {3, ubo}})) {
             return false;
         }
-        const std::uint32_t zero16[4] = {0, 0, 0, 0};
-        if (!write_host(&accum_ubo_, zero16, 16,
-                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) ||
-            !write_host(&down_ubo_[0], zero16, 16,
-                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) ||
-            !write_host(&down_ubo_[1], zero16, 16,
-                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) ||
-            !write_host(&down_ubo_[2], zero16, 16,
-                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) ||
-            !write_host(&compose_ubo_, zero16, 16,
-                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) {
-            return false;
-        }
-        return true;
+        const AccumParams accum0{};
+        const DownParams down0{};
+        const ComposeParams compose0{};
+        return write_host(&accum_ubo_, &accum0, sizeof(accum0),
+                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) &&
+               write_host(&down_ubo_[0], &down0, sizeof(down0),
+                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) &&
+               write_host(&down_ubo_[1], &down0, sizeof(down0),
+                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) &&
+               write_host(&down_ubo_[2], &down0, sizeof(down0),
+                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) &&
+               write_host(&compose_ubo_, &compose0, sizeof(compose0),
+                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
     }
 
     // Probability-flow streaklines: the trail SSBO, its advection kernel, and
@@ -1523,8 +1490,8 @@ private:
         const auto sbuf = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         const auto cis = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         const auto ubo = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        if (!particles_k_.create(*ctx_, blobs.particles.data,
-                                 blobs.particles.size,
+        if (!particles_k_.create(*ctx_, blobs.particles.data(),
+                                 blobs.particles.size(),
                                  {{0, sbuf}, {1, ubo}, {2, cis}, {3, cis}})) {
             return false;
         }
@@ -1559,10 +1526,11 @@ private:
             VK_SUCCESS) {
             return false;
         }
-        flow_pipe_ = build_pipeline(
-            blobs.flow_vert, blobs.flow_frag, flow_pl_, nullptr, nullptr, 0,
-            /*depth=*/false, VK_CULL_MODE_NONE, kBlendPremultiplied,
-            VK_PRIMITIVE_TOPOLOGY_LINE_STRIP);
+        flow_pipe_ =
+            build_pipeline({.vs = blobs.flow_vert,
+                            .fs = blobs.flow_frag,
+                            .layout = flow_pl_,
+                            .topology = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP});
         if (flow_pipe_ == VK_NULL_HANDLE) {
             return false;
         }
@@ -1596,33 +1564,12 @@ private:
                 seed[o + 3] = 1e9f;  // born dead
             }
         }
-        const VkDeviceSize bytes = seed.size() * sizeof(float);
-        VkBufferCreateInfo bci{};
-        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        bci.size = bytes;
-        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                    VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        VmaAllocationCreateInfo alc{};
-        alc.usage = VMA_MEMORY_USAGE_AUTO;
-        if (vmaCreateBuffer(ctx_->allocator, &bci, &alc, &flow_buf_.buf,
-                            &flow_buf_.alloc, nullptr) != VK_SUCCESS) {
-            return false;
-        }
-        if (!ensure_staging(bytes)) {
-            return false;
-        }
-        std::memcpy(staging_.mapped, seed.data(), bytes);
-        vmaFlushAllocation(ctx_->allocator, staging_.alloc, 0, VK_WHOLE_SIZE);
-        if (!one_shot([&](VkCommandBuffer cb) {
-                const VkBufferCopy up{0, 0, bytes};
-                vkCmdCopyBuffer(cb, staging_.buf, flow_buf_.buf, 1, &up);
-                memory_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                               VK_ACCESS_TRANSFER_WRITE_BIT,
-                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                               VK_ACCESS_SHADER_READ_BIT |
-                                   VK_ACCESS_SHADER_WRITE_BIT);
-            })) {
+        if (!upload_device_buffer(&flow_buf_, seed.data(),
+                                  seed.size() * sizeof(float),
+                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                  VK_ACCESS_SHADER_READ_BIT |
+                                      VK_ACCESS_SHADER_WRITE_BIT)) {
             return false;
         }
 
@@ -1650,10 +1597,8 @@ private:
         return true;
     }
 
-    // 1D-scene overlay polylines: LINE_STRIP pipeline vertex-pulling one packed
-    // SSBO laid out [positions 3f...][colors 4f...]. Color is per-draw constant
-    // via push constant, or per-vertex from the color region at a pushed float
-    // offset. mvp comes from the shared scene MeshUbo (layout-compatible prefix).
+    // Scene overlays: LINE_STRIP + TRIANGLE_STRIP pipelines vertex-pulling one
+    // packed SSBO [positions 3f...][colors 4f...]; mvp = scene MeshUbo.
     bool create_overlay(const RenderKernels& blobs) {
         const auto sbuf = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         const auto ubo = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
@@ -1684,19 +1629,19 @@ private:
                                    &overlay_pl_) != VK_SUCCESS) {
             return false;
         }
-        overlay_pipe_ = build_pipeline(
-            blobs.overlay_vert, blobs.overlay_frag, overlay_pl_, nullptr,
-            nullptr, 0,
-            /*depth=*/false, VK_CULL_MODE_NONE, kBlendPremultiplied,
-            VK_PRIMITIVE_TOPOLOGY_LINE_STRIP);
+        overlay_pipe_ =
+            build_pipeline({.vs = blobs.overlay_vert,
+                            .fs = blobs.overlay_frag,
+                            .layout = overlay_pl_,
+                            .topology = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP});
         if (overlay_pipe_ == VK_NULL_HANDLE) {
             return false;
         }
-        overlay_fill_pipe_ = build_pipeline(
-            blobs.overlay_vert, blobs.overlay_frag, overlay_pl_, nullptr,
-            nullptr, 0,
-            /*depth=*/false, VK_CULL_MODE_NONE, kBlendPremultiplied,
-            VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
+        overlay_fill_pipe_ =
+            build_pipeline({.vs = blobs.overlay_vert,
+                            .fs = blobs.overlay_frag,
+                            .layout = overlay_pl_,
+                            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP});
         if (overlay_fill_pipe_ == VK_NULL_HANDLE) {
             return false;
         }
@@ -1758,7 +1703,6 @@ private:
         std::size_t col = total * 3;  // color region starts after positions
         for (int c = 0; c < nc; ++c) {
             overlay_first_[c] = first;
-            overlay_col_off_[c] = -1;
             const OverlayCurve& cv = in.overlay[c];
             if (cv.xyz == nullptr || cv.count <= 0) {
                 continue;
@@ -1863,11 +1807,21 @@ private:
 
     bool upload_device_vbuf(Buffer* dst, const void* data,
                             VkDeviceSize bytes) {
+        return upload_device_buffer(dst, data, bytes,
+                                    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                    VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+                                    VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT);
+    }
+
+    // Fresh device-local buffer filled through staging; dst_* = first reader.
+    bool upload_device_buffer(Buffer* dst, const void* data, VkDeviceSize bytes,
+                              VkBufferUsageFlags usage,
+                              VkPipelineStageFlags2 dst_stage,
+                              VkAccessFlags2 dst_access) {
         VkBufferCreateInfo bci{};
         bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bci.size = bytes;
-        bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-                    VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bci.usage = usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         VmaAllocationCreateInfo alc{};
         alc.usage = VMA_MEMORY_USAGE_AUTO;
@@ -1885,8 +1839,7 @@ private:
             vkCmdCopyBuffer(cb, staging_.buf, dst->buf, 1, &up);
             memory_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
                            VK_ACCESS_TRANSFER_WRITE_BIT,
-                           VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
-                           VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT);
+                           dst_stage, dst_access);
         });
     }
 
@@ -1906,9 +1859,8 @@ private:
         return true;
     }
 
-    // Glass-shell marker balls (both views): drawn as instanced unit spheres
-    // from one static unit-sphere VBO + a persistent 2 KB host-mapped instance
-    // VBO (zero vkDeviceWaitIdle or CPU sphere tessellation per frame).
+    // Glass-shell marker balls (both views): fill the persistent host-mapped
+    // instance VBO of the static unit sphere.
     bool ensure_marker_vbuf(const FrameInput& in) {
         marker_instance_count_ = 0;
         if (marker_vbuf_.buf == VK_NULL_HANDLE ||
@@ -2024,6 +1976,7 @@ private:
                 lo[0],lo[1],hi[2], hi[0],lo[1],hi[2], hi[0],hi[1],hi[2],
                 lo[0],lo[1],hi[2], hi[0],hi[1],hi[2], lo[0],hi[1],hi[2],
             };
+            static_assert(sizeof(v) == kCubeVerts * 3 * sizeof(float));
             if (!upload_device_vbuf(&cube_vbuf_, v, sizeof(v))) {
                 return false;
             }
@@ -2047,33 +2000,11 @@ private:
             texels[4 * i + 2] = quantize(lut[i].b);
             texels[4 * i + 3] = 255;
         }
-        VkImageCreateInfo ici{};
-        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        ici.imageType = VK_IMAGE_TYPE_1D;
-        ici.format = VK_FORMAT_R8G8B8A8_UNORM;
-        ici.extent = {kPhaseLutSize, 1, 1};
-        ici.mipLevels = 1;
-        ici.arrayLayers = 1;
-        ici.samples = VK_SAMPLE_COUNT_1_BIT;
-        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ici.usage =
-            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        VmaAllocationCreateInfo alc{};
-        alc.usage = VMA_MEMORY_USAGE_AUTO;
-        if (vmaCreateImage(ctx_->allocator, &ici, &alc, &phase_tex_.img,
-                           &phase_tex_.alloc, nullptr) != VK_SUCCESS) {
-            return false;
-        }
-        VkImageViewCreateInfo vci{};
-        vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        vci.image = phase_tex_.img;
-        vci.viewType = VK_IMAGE_VIEW_TYPE_1D;
-        vci.format = VK_FORMAT_R8G8B8A8_UNORM;
-        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        if (vkCreateImageView(ctx_->device, &vci, nullptr, &phase_tex_.view) !=
-            VK_SUCCESS) {
-            ctx_->destroy_image(&phase_tex_);
+        if (!create_image(VK_IMAGE_TYPE_1D, VK_IMAGE_VIEW_TYPE_1D,
+                          VK_FORMAT_R8G8B8A8_UNORM, {kPhaseLutSize, 1, 1},
+                          VK_IMAGE_USAGE_SAMPLED_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                          VK_IMAGE_ASPECT_COLOR_BIT, &phase_tex_)) {
             return false;
         }
         return upload_image(phase_tex_.img, texels.data(), texels.size(),
@@ -2147,9 +2078,8 @@ private:
                           psi_staging.size() * sizeof(float), {nx, ny, nz},
                           first)) {
             if (first) {
-                // Never written, still UNDEFINED: drop it, so nothing samples
-                // it and the next call starts the layout chain from UNDEFINED
-                // again (it was re-transitioned as SHADER_READ_ONLY).
+                // Never written: drop it, so nothing samples it and the next
+                // call restarts the layout chain from UNDEFINED.
                 ctx_->destroy_image(&fallback_tex_);
             }
             return false;
@@ -2240,7 +2170,7 @@ private:
         scene_u.eye[0] = static_cast<float>(eye.x);
         scene_u.eye[1] = static_cast<float>(eye.y);
         scene_u.eye[2] = static_cast<float>(eye.z);
-        std::memcpy(scene_ubuf_.mapped, &scene_u, sizeof(scene_u));
+        write_ubo(*ctx_, scene_ubuf_, scene_u);
 
         const GizmoCamera gizmo = gizmo_camera(in.azimuth, in.elevation);
         MeshUbo gizmo_u{};
@@ -2248,10 +2178,12 @@ private:
         gizmo_u.eye[0] = static_cast<float>(gizmo.eye.x);
         gizmo_u.eye[1] = static_cast<float>(gizmo.eye.y);
         gizmo_u.eye[2] = static_cast<float>(gizmo.eye.z);
-        std::memcpy(gizmo_ubuf_.mapped, &gizmo_u, sizeof(gizmo_u));
+        write_ubo(*ctx_, gizmo_ubuf_, gizmo_u);
 
         const ZLabelVerts zdata = build_z_label_verts(gizmo.view, gizmo.eye);
         std::memcpy(zlabel_vbuf_.mapped, zdata.data(), sizeof(zdata));
+        vmaFlushAllocation(ctx_->allocator, zlabel_vbuf_.alloc, 0,
+                           VK_WHOLE_SIZE);
 
         VolumeUbo vol_u{};
         store_corrected_mvp(mvp, vol_u.mvp);
@@ -2285,30 +2217,19 @@ private:
         // averages the pattern into many samples; a moving scene keeps a static
         // dither (no shimmer).
         vol_u.jitter_frame = in.averaged() ? in.frame_index : 0.0f;
-        vol_u.clip[0] = in.clip_on ? 1.0f : 0.0f;
-        vol_u.clip[1] = static_cast<float>(in.clip_axis);
-        vol_u.clip[2] = static_cast<float>(in.clip_sign);
-        vol_u.clip[3] = in.clip_offset;
-        vol_u.slice[0] = in.slice_on ? 1.0f : 0.0f;
-        vol_u.slice[1] = static_cast<float>(in.slice_axis);
-        vol_u.slice[2] = in.slice_offset;
-        vol_u.slice[3] = static_cast<float>(in.slice_map);
+        vol_u.clip[0] = in.section.clip_on ? 1.0f : 0.0f;
+        vol_u.clip[1] = static_cast<float>(in.section.clip_axis);
+        vol_u.clip[2] = static_cast<float>(in.section.clip_sign);
+        vol_u.clip[3] = in.section.clip_offset;
+        vol_u.slice[0] = in.section.slice_on ? 1.0f : 0.0f;
+        vol_u.slice[1] = static_cast<float>(in.section.slice_axis);
+        vol_u.slice[2] = in.section.slice_offset;
+        vol_u.slice[3] = static_cast<float>(in.section.slice_map);
         vol_u.barrier[0] = in.barrier_on ? 1.0f : 0.0f;
         vol_u.barrier[1] = in.barrier_lo;
         vol_u.barrier[2] = in.barrier_hi;
-        // Fog density 0.35: a perpendicular 2-Bohr crossing reads ~50% opaque
-        // (1 - e^{-0.35*2}); grazing rays thicken naturally.
-        vol_u.barrier[3] = 0.35f;
-        std::memcpy(volume_ubuf_.mapped, &vol_u, sizeof(vol_u));
-
-        vmaFlushAllocation(ctx_->allocator, scene_ubuf_.alloc, 0,
-                           VK_WHOLE_SIZE);
-        vmaFlushAllocation(ctx_->allocator, gizmo_ubuf_.alloc, 0,
-                           VK_WHOLE_SIZE);
-        vmaFlushAllocation(ctx_->allocator, zlabel_vbuf_.alloc, 0,
-                           VK_WHOLE_SIZE);
-        vmaFlushAllocation(ctx_->allocator, volume_ubuf_.alloc, 0,
-                           VK_WHOLE_SIZE);
+        vol_u.barrier[3] = kBarrierFogDensity;
+        write_ubo(*ctx_, volume_ubuf_, vol_u);
     }
 
     DeviceContext* ctx_ = nullptr;
@@ -2361,9 +2282,6 @@ private:
     bool flow_was_on_ = false;       // enable-edge detect -> one reset dispatch
     // Occupancy skipping + self-shadow.
     // Aux volume sides + workgroup sides; mirror the *.comp.slang numthreads.
-    // kOccSize is also spelled 32.0 in volume.frag.slang's skip_len: the skip
-    // is conservative only while it is at most one occupancy cell (the
-    // occ_dilate halo), so change both together.
     static constexpr std::uint32_t kOccSize = 32;     // occupancy cells/axis
     static constexpr std::uint32_t kShadowSize = 64;  // shadow texels/axis
     static constexpr std::uint32_t kDilateGroup = 4;  // occ_dilate.comp
@@ -2382,7 +2300,7 @@ private:
     bool aux_valid_ = false;
     bool targets_ready_ = false;
     // Converged-frame counter (mirrors accum.comp's sample cap).
-    static constexpr int kAccumCap = 512;
+    static constexpr int kAccumCap = SES_ACCUM_CAP;
     int accum_frames_ = 0;
 
     Kernel particles_k_;
@@ -2403,7 +2321,7 @@ private:
     VkDeviceSize overlay_buf_bytes_ = 0;
     VkDescriptorSet overlay_set_ = VK_NULL_HANDLE;
     int overlay_first_[kMaxOverlayCurves] = {};
-    int overlay_col_off_[kMaxOverlayCurves] = {};  // -1: constant color
+    int overlay_col_off_[kMaxOverlayCurves] = {};  // rgba curves only
 
     DslHolder mesh_dsl_holder_;
     DslHolder vol_dsl_holder_;

@@ -29,7 +29,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
     if (idx >= params.n) {
         return;
     }
-    int3 ijk = unflatten_moddiv(idx, params.nx, params.ny);
+    int3 ijk = unflatten_pow2(idx, params.nx, params.ny);
     float3 r3 = cell_pos(ijk, params.box_min.xyz, params.cell_h.xyz);
     float r = length(r3);
     RadialBin rb = radial_bin(r, params.h_radial);

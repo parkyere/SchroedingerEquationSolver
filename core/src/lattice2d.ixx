@@ -47,6 +47,21 @@ inline int bracket_cell(const Grid1D& ax, double v) noexcept {
 
 }  // namespace lattice2d_detail
 
+// Rotation of one bond's pair: c on each cell, mix (times the link) across.
+struct Bond {
+    double c = 1.0;
+    std::complex<double> mix;
+};
+
+// One palindrome: half-step on-site factors, half-step x and y-even bonds, and
+// the y-odd centre over the full dt. The GPU twin uploads the same tables.
+struct PalindromeFactors {
+    std::vector<std::complex<double>> half_v;
+    Bond x;
+    Bond y;
+    Bond y_mid;
+};
+
 class PeierlsLattice2D {
 public:
     PeierlsLattice2D(const Grid3D& g, const std::vector<double>& potential,
@@ -56,33 +71,34 @@ public:
         assert(static_cast<int>(potential.size()) == g.size());
         tx_ = 0.5 / (g.x.spacing() * g.x.spacing());
         ty_ = 0.5 / (g.y.spacing() * g.y.spacing());
-        // half-dt for the palindrome; y-odd (cy2) is the full-dt center.
-        cx_ = std::cos(tx_ * 0.5 * dt);
-        sx_ = std::sin(tx_ * 0.5 * dt);
-        cy_ = std::cos(ty_ * 0.5 * dt);
-        sy_ = std::sin(ty_ * 0.5 * dt);
-        cy2_ = std::cos(ty_ * dt);
-        sy2_ = std::sin(ty_ * dt);
-        // imaginary-time twins: cosh/sinh mixing.
-        rcx_ = std::cosh(tx_ * 0.5 * dt);
-        rsx_ = std::sinh(tx_ * 0.5 * dt);
-        rcy_ = std::cosh(ty_ * 0.5 * dt);
-        rsy_ = std::sinh(ty_ * 0.5 * dt);
-        rcy2_ = std::cosh(ty_ * dt);
-        rsy2_ = std::sinh(ty_ * dt);
-        half_v_.resize(potential.size());
-        relax_half_v_.resize(potential.size());
+        const auto real_bond = [](double angle) {
+            return Bond{std::cos(angle), {0.0, std::sin(angle)}};
+        };
+        const auto imaginary_bond = [](double angle) {
+            return Bond{std::cosh(angle), {std::sinh(angle), 0.0}};
+        };
+        real_ = {{}, real_bond(tx_ * 0.5 * dt), real_bond(ty_ * 0.5 * dt),
+                 real_bond(ty_ * dt)};
+        imaginary_ = {{}, imaginary_bond(tx_ * 0.5 * dt),
+                      imaginary_bond(ty_ * 0.5 * dt),
+                      imaginary_bond(ty_ * dt)};
+        real_.half_v.resize(potential.size());
+        imaginary_.half_v.resize(potential.size());
         for (std::size_t i = 0; i < potential.size(); ++i) {
             const double e0 = potential[i] + 2.0 * tx_ + 2.0 * ty_;
             const double th = -0.5 * e0 * dt;
-            half_v_[i] = std::complex<double>{std::cos(th), std::sin(th)};
-            relax_half_v_[i] = std::exp(-0.5 * e0 * dt);
+            real_.half_v[i] = std::complex<double>{std::cos(th), std::sin(th)};
+            imaginary_.half_v[i] = std::exp(th);
         }
         link_x_.assign(static_cast<std::size_t>(nx_ * ny_), 1.0);
         link_y_.assign(static_cast<std::size_t>(nx_ * ny_), 1.0);
     }
 
     double dt() const noexcept { return dt_; }
+    const PalindromeFactors& real_time() const noexcept { return real_; }
+    const PalindromeFactors& imaginary_time() const noexcept {
+        return imaginary_;
+    }
 
     // String gauge: cut_up puts e^{-i phi} on the x-links above the solenoid,
     // cut_down e^{+i phi} below -- gauge-equivalent (tested as such).
@@ -144,21 +160,17 @@ private:
                const std::vector<std::complex<double>>& table) const;
 
     // One x-bond parity group, all rows (rows independent, bonds disjoint by
-    // parity -> parallel-safe). mix = i*sin (real time) or sinh (imaginary).
-    void sweep_x(std::vector<std::complex<double>>& a, int parity, double c,
-                 std::complex<double> mix) const;
+    // parity -> parallel-safe).
+    void sweep_x(std::vector<std::complex<double>>& a, int parity,
+                 Bond b) const;
 
     // One y-bond parity group (bond-rows disjoint by parity -> parallel-safe).
-    void sweep_y(std::vector<std::complex<double>>& a, int parity, double c,
-                 std::complex<double> mix) const;
+    void sweep_y(std::vector<std::complex<double>>& a, int parity,
+                 Bond b) const;
 
-    // The Strang palindrome shared by step (cos/i*sin) and relax (cosh/sinh):
-    // ONE owner of the sweep order.
+    // The Strang palindrome of step and relax: ONE owner of the sweep order.
     void palindrome(std::vector<std::complex<double>>& a,
-                    const std::vector<std::complex<double>>& half, double cx,
-                    std::complex<double> mx, double cy,
-                    std::complex<double> my, double cy2,
-                    std::complex<double> my2) const;
+                    const PalindromeFactors& f) const;
 
     Grid3D g_;  // by value: a caller's temporary grid must not dangle
     int nx_;
@@ -166,15 +178,9 @@ private:
     double dt_;
     double tx_ = 0.0;
     double ty_ = 0.0;
-    double cx_, sx_;    // x bonds, dt/2
-    double cy_, sy_;    // y-even bonds, dt/2
-    double cy2_, sy2_;  // y-odd bonds, full dt (palindrome center)
-    double rcx_, rsx_;  // imaginary-time twins (cosh/sinh)
-    double rcy_, rsy_;
-    double rcy2_, rsy2_;
     std::vector<double> v_;
-    std::vector<std::complex<double>> half_v_;
-    std::vector<std::complex<double>> relax_half_v_;
+    PalindromeFactors real_;
+    PalindromeFactors imaginary_;
     std::vector<std::complex<double>> link_x_;
     std::vector<std::complex<double>> link_y_;
 };
@@ -188,8 +194,8 @@ void PeierlsLattice2D::phase(
 }
 
 void PeierlsLattice2D::sweep_x(std::vector<std::complex<double>>& a,
-                               int parity, double c,
-                               std::complex<double> mix) const {
+                               int parity, Bond b) const {
+    const auto [c, mix] = b;
     parallel_for(ny_, [&](int j) {
         const std::size_t row = static_cast<std::size_t>(j * nx_);
         for (int i = parity; i + 1 < nx_; i += 2) {
@@ -207,8 +213,8 @@ void PeierlsLattice2D::sweep_x(std::vector<std::complex<double>>& a,
 }
 
 void PeierlsLattice2D::sweep_y(std::vector<std::complex<double>>& a,
-                               int parity, double c,
-                               std::complex<double> mix) const {
+                               int parity, Bond b) const {
+    const auto [c, mix] = b;
     const int rows = (ny_ - 1 - parity + 1) / 2;  // j = parity, +2, ...
     parallel_for(rows, [&](int r) {
         const int j = parity + 2 * r;
@@ -232,36 +238,29 @@ void PeierlsLattice2D::sweep_y(std::vector<std::complex<double>>& a,
 }
 
 void PeierlsLattice2D::palindrome(std::vector<std::complex<double>>& a,
-                                  const std::vector<std::complex<double>>& half,
-                                  double cx, std::complex<double> mx,
-                                  double cy, std::complex<double> my,
-                                  double cy2, std::complex<double> my2) const {
-    phase(a, half);
-    sweep_x(a, 0, cx, mx);
-    sweep_x(a, 1, cx, mx);
-    sweep_y(a, 0, cy, my);
-    sweep_y(a, 1, cy2, my2);
-    sweep_y(a, 0, cy, my);
-    sweep_x(a, 1, cx, mx);
-    sweep_x(a, 0, cx, mx);
-    phase(a, half);
+                                  const PalindromeFactors& f) const {
+    phase(a, f.half_v);
+    sweep_x(a, 0, f.x);
+    sweep_x(a, 1, f.x);
+    sweep_y(a, 0, f.y);
+    sweep_y(a, 1, f.y_mid);
+    sweep_y(a, 0, f.y);
+    sweep_x(a, 1, f.x);
+    sweep_x(a, 0, f.x);
+    phase(a, f.half_v);
 }
 
 void PeierlsLattice2D::step(Field3D& psi, int nsteps) const {
-    assert(psi.data().size() == half_v_.size());
-    std::vector<std::complex<double>>& a = psi.data();
+    assert(psi.data().size() == real_.half_v.size());
     for (int s = 0; s < nsteps; ++s) {
-        palindrome(a, half_v_, cx_, {0.0, sx_}, cy_, {0.0, sy_}, cy2_,
-                   {0.0, sy2_});
+        palindrome(psi.data(), real_);
     }
 }
 
 void PeierlsLattice2D::relax(Field3D& psi, int nsteps) const {
-    assert(psi.data().size() == half_v_.size());
-    std::vector<std::complex<double>>& a = psi.data();
+    assert(psi.data().size() == imaginary_.half_v.size());
     for (int s = 0; s < nsteps; ++s) {
-        palindrome(a, relax_half_v_, rcx_, {rsx_, 0.0}, rcy_, {rsy_, 0.0},
-                   rcy2_, {rsy2_, 0.0});
+        palindrome(psi.data(), imaginary_);
         normalize(psi);
     }
 }

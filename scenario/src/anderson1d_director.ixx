@@ -74,7 +74,8 @@ public:
         : Line1DDirector(wire_grid(),
                          anderson_potential(wire_grid(), kAn1dW, kAn1dSeed0),
                          kAn1dDt, kAn1dRScale, kAn1dEScale, kNoYClamp) {
-        build_cap();
+        set_mask(ses::box_cap_mask(grid1d_, kAn1dCapWidth, kAn1dCapW0,
+                                   kAn1dDt));
         fire();
     }
 
@@ -82,6 +83,9 @@ public:
 
     // ---- AndersonApi ----
     void set_disorder(double w) override {
+        if (!std::isfinite(w)) {
+            return;
+        }
         w_ = std::clamp(w, 0.0, kAn1dWMax);
         set_potential(anderson_potential(grid1d_, w_, seed_));
         fire();
@@ -122,14 +126,14 @@ protected:
             100.0 * transmitted_, 100.0 * survived_);
     }
 
-    // Right-cap transmission tally = the test's exact metric; no renorm
-    // (norm IS the on-stage electron).
+    // transmitted = what the RIGHT cap eats; no renorm: the norm IS the
+    // on-stage electron.
     void step_batch(int n) override {
         const double h = grid1d_.spacing();
         for (int s = 0; s < n; ++s) {
             prop_->step(psi_, 1);
             for (int i = 0; i < grid1d_.n; ++i) {
-                const double c = cap_[static_cast<std::size_t>(i)];
+                const double c = mask_[static_cast<std::size_t>(i)];
                 if (c < 1.0 && grid1d_.coord(i) > 0.0) {
                     transmitted_ += std::norm(psi_[i]) * (1.0 - c * c) * h;
                 }
@@ -146,31 +150,13 @@ private:
         return ses::Grid1D{-kAn1dHalf, kAn1dHalf, kAn1dPoints};
     }
 
-    void build_cap() {
-        cap_.assign(static_cast<std::size_t>(grid1d_.n), 1.0);
-        for (int i = 0; i < grid1d_.n; ++i) {
-            const double d = std::min(grid1d_.coord(i) - grid1d_.xmin,
-                                      grid1d_.xmax - grid1d_.coord(i));
-            if (d < kAn1dCapWidth) {
-                const double t = 1.0 - d / kAn1dCapWidth;
-                cap_[static_cast<std::size_t>(i)] =
-                    std::exp(-kAn1dCapW0 * t * t * kAn1dDt);
-            }
-        }
-    }
-
     void fire() {
         transmitted_ = 0.0;
         survived_ = 1.0;
-        sim_time_ = 0.0;
-        pending_steps_ = 0;
-        set_state(ses::gaussian_wavepacket(grid1d_, kAn1dLaunchX,
-                                           kAn1dSigma0, kAn1dK0));
-        display_changed_ = true;
-        title_dirty_ = true;
+        restart(ses::gaussian_wavepacket(grid1d_, kAn1dLaunchX, kAn1dSigma0,
+                                         kAn1dK0));
     }
 
-    std::vector<double> cap_;
     double w_ = kAn1dW;
     unsigned seed_ = kAn1dSeed0;
     double transmitted_ = 0.0;

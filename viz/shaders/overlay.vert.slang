@@ -2,15 +2,11 @@
 // [positions 3f...][colors 4f...]. gl_VertexIndex includes firstVertex, so
 // each curve's base rides there. Color offset may be negative (int math).
 import glsl;
+import mesh_ubo;
 
 [[vk::binding(0, 0)]] StructuredBuffer<float, Std430DataLayout> pts;
 
-// Layout-compatible prefix of shared MeshUbo.
-struct Ubo {
-    float4x4 mvp;
-    float4 eye;
-};
-[[vk::binding(1, 0)]] ConstantBuffer<Ubo, Std140DataLayout> ubo;
+[[vk::binding(1, 0)]] ConstantBuffer<MeshUbo, Std140DataLayout> ubo;
 
 struct Push {
     float4 color;   // premultiplied; a = coverage

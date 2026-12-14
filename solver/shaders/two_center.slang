@@ -19,10 +19,6 @@ public struct TwoCenterParams {
     public float4 misc;     // unused (layout kept)
 };
 
-public float3 tc_point(TwoCenterParams p, uint ix, uint iy, uint iz) {
-    return p.box_min.xyz + float3(ix, iy, iz) * p.cell_h.xyz;
-}
-
 // Si(x): term-recursive series below 4, Abramowitz-Stegun 5.2.38/39 above
 // (ses::sine_integral verbatim).
 float tc_sine_integral(float x) {

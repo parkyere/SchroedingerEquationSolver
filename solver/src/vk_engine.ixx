@@ -8,6 +8,7 @@ module;
 #include <cstring>
 #include <initializer_list>
 #include <source_location>
+#include <span>
 #include <vector>
 #ifdef SES_HAVE_VKFFT
 #if defined(_MSC_VER)
@@ -30,6 +31,7 @@ import ses.mc.tables;
 export import ses.grid;
 import ses.spectral;
 import ses.potential;
+import ses.harmonics;
 export import ses.vec;
 export import ses.drive;
 export import ses.decay;
@@ -52,84 +54,59 @@ export namespace ses_vk {
 
 // SPIR-V blobs; caller owns the storage (the baked headers, via engine_blobs).
 struct EngineKernels {
-    const unsigned char* mul = nullptr;    // phase_multiply.comp
-    const unsigned char* half_mul = nullptr;  // half_mul.comp
-    std::size_t half_mul_size = 0;
-    const unsigned char* kin_mul = nullptr;   // kin_mul.comp
-    std::size_t kin_mul_size = 0;
-    const unsigned char* relax_kin_mul = nullptr;  // relax_kin_mul.comp
-    std::size_t relax_kin_mul_size = 0;
-    const unsigned char* damp = nullptr;      // damp_mul.comp
-    std::size_t damp_size = 0;
-    const unsigned char* pd = nullptr;  // phase_damp_mul.comp; fused V+mask,
-    std::size_t pd_size = 0;            // optional (else separate passes)
-    const unsigned char* mcwf = nullptr;  // mcwf_axpy.comp; multi-state axpy,
-    std::size_t mcwf_size = 0;            // optional (else per-state chain)
-    const unsigned char* mc_density = nullptr;  // GPU marching cubes: all four
-    std::size_t mc_density_size = 0;            // present or the path is off
-    const unsigned char* mc_classify = nullptr;
-    std::size_t mc_classify_size = 0;
-    const unsigned char* mc_scan = nullptr;
-    std::size_t mc_scan_size = 0;
-    const unsigned char* mc_emit = nullptr;
-    std::size_t mc_emit_size = 0;
-    std::size_t mul_size = 0;
-    const unsigned char* conj = nullptr;   // conj_scale.comp
-    std::size_t conj_size = 0;
-    const unsigned char* fft = nullptr;    // fft_line<n>.comp
-    std::size_t fft_size = 0;
-    const unsigned char* norm = nullptr;   // norm_peak.comp
-    std::size_t norm_size = 0;
-    const unsigned char* scale = nullptr;  // scale.comp
-    std::size_t scale_size = 0;
-    const unsigned char* norm_finalize = nullptr;  // norm_finalize.comp
-    std::size_t norm_finalize_size = 0;             // optional (else 2-submit relax)
-    const unsigned char* scale_buf = nullptr;       // scale_buf.comp
-    std::size_t scale_buf_size = 0;
-    const unsigned char* kick = nullptr;   // dipole_kick.comp
-    std::size_t kick_size = 0;
-    const unsigned char* shear = nullptr;  // shear.comp
-    std::size_t shear_size = 0;
-    const unsigned char* inner = nullptr;  // inner_product.comp
-    std::size_t inner_size = 0;
-    const unsigned char* axpy = nullptr;   // axpy.comp
-    std::size_t axpy_size = 0;
-    const unsigned char* copy = nullptr;   // copy_state.comp
-    std::size_t copy_size = 0;
-    const unsigned char* synth = nullptr;  // synth.comp
-    std::size_t synth_size = 0;
-    const unsigned char* force = nullptr;  // mean_force.comp
-    std::size_t force_size = 0;
-    const unsigned char* two_center = nullptr;  // two_center_potential.comp
-    std::size_t two_center_size = 0;
-    const unsigned char* two_center_force = nullptr;  // two_center_force.comp
-    std::size_t two_center_force_size = 0;
-    const unsigned char* dipole = nullptr;   // dipole.comp
-    std::size_t dipole_size = 0;
-    const unsigned char* project = nullptr;  // project_deposit.comp
-    std::size_t project_size = 0;
-    const unsigned char* bridge_store = nullptr;  // bridge_store.comp
-    std::size_t bridge_store_size = 0;
-    const unsigned char* bridge_load = nullptr;   // bridge_load.comp
-    std::size_t bridge_load_size = 0;
-    const unsigned char* flow_velocity = nullptr;  // flow_velocity.comp; fp32
-    std::size_t flow_velocity_size = 0;            // Bohmian v, optional
-    const unsigned char* pack = nullptr;    // pack_half.comp
-    std::size_t pack_size = 0;
-    const unsigned char* unpack = nullptr;  // unpack_half.comp
-    std::size_t unpack_size = 0;
-    const unsigned char* mirror_project = nullptr;  // mirror_project.comp
-    std::size_t mirror_project_size = 0;
-    const unsigned char* weighted_norm = nullptr;   // weighted_norm.comp
-    std::size_t weighted_norm_size = 0;
+    using Spirv = std::span<const unsigned char>;
+    Spirv half_mul;
+    Spirv kin_mul;
+    Spirv relax_kin_mul;
+    Spirv damp;
+    Spirv pd;    // fused V+mask, optional (else separate passes)
+    Spirv mcwf;  // multi-state axpy, optional (else per-state chain)
+    // GPU marching cubes: all four present or the path is off
+    Spirv mc_density;
+    Spirv mc_classify;
+    Spirv mc_scan;
+    Spirv mc_emit;
+    Spirv conj;
+    Spirv fft;   // fft_line<n>
+    Spirv norm;
+    Spirv scale;
+    // both or neither (else 2-submit relax)
+    Spirv norm_finalize;
+    Spirv scale_buf;
+    Spirv kick;
+    Spirv shear;
+    Spirv inner;
+    Spirv axpy;
+    Spirv copy;
+    Spirv synth;
+    Spirv force;
+    Spirv two_center;
+    Spirv two_center_force;
+    Spirv dipole;
+    Spirv project;
+    Spirv bridge_store;
+    Spirv bridge_load;    // vkcheck's volume readback; unused here
+    Spirv flow_velocity;  // fp32 Bohmian v, optional
+    Spirv pack;
+    Spirv unpack;
+    Spirv mirror_project;  // optional
+    Spirv weighted_norm;   // optional
 };
 
 struct HalfMulParams {
     std::uint32_t n;
-    float coef;  // -dt/2
+    float coef;  // -dt/2 (half kick) or -dt (merged pair)
     float pad0;
     float pad1;
 };
+static_assert(sizeof(HalfMulParams) == 16);
+
+// Grid origin and spacing as every kernel's std140 vec4 pair.
+struct GridBox {
+    float box_min[4];
+    float cell_h[4];
+};
+
 // Fused-MCWF state slots; mcwf_axpy.comp mirrors this count in its arrays.
 inline constexpr int kMcwfSlots = 8;
 
@@ -139,8 +116,7 @@ struct alignas(16) McwfParams {
     std::int32_t nx;
     std::int32_t ny;
     std::int32_t n_states;
-    float box_min[4];
-    float cell_h[4];
+    GridBox box;
     std::int32_t n_radial;
     float h_radial;
     float rmax;
@@ -148,12 +124,15 @@ struct alignas(16) McwfParams {
     std::int32_t lm[kMcwfSlots][4];  // [s] = {l, m, 0, 0}
     float coef[kMcwfSlots][4];       // [s] = {cre, cim, inv_norm, 0}
 };
+static_assert(offsetof(McwfParams, lm) == 64 &&
+              offsetof(McwfParams, coef) == 192 && sizeof(McwfParams) == 320);
 struct KinMulParams {
     std::uint32_t n;
     std::int32_t nx;
     std::int32_t ny;
     float coef;  // -dt/2
 };
+static_assert(sizeof(KinMulParams) == 16);
 
 // Batch step options (Engine::StepFlags): absorb damps psi by the absorbing
 // mask after EVERY step; bridge records the psi -> display-volume store into
@@ -166,7 +145,101 @@ struct StepFlags {
     bool bridge = false;
 };
 
-class Engine {
+// What a second initialize() must find at its default: every descriptor set
+// (they die with the arena) and every memo about them or about the buffers.
+// destroy() resets the whole struct, so a member added here cannot be missed.
+struct EngineSession {
+    static constexpr int kShearSlots = 4;
+
+    // Descriptor sets.
+    VkDescriptorSet halfv_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet fullv_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet kin3_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet damp_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet pd_full_set_ = VK_NULL_HANDLE;  // fused V+mask, coef -dt
+    VkDescriptorSet pd_half_set_ = VK_NULL_HANDLE;  // fused V+mask, coef -dt/2
+    VkDescriptorSet mcwf_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet mc_den_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet mc_classify_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet mc_scan_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet mc_emit_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet conj1_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet conjN_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet fft_set_[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                   VK_NULL_HANDLE};
+    VkDescriptorSet norm_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet scale_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet finalize_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet scale_buf_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet conjA_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet shear_set_[kShearSlots] = {};
+    VkDescriptorSet kick_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet relax_half_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet relax_kin_1d_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet mirror_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet tally_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet force_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet tc_pot_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet tc_sched_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet tc_force_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet dipole_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet proj_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet store_set_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkDescriptorSet flow_vel_set_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkDescriptorSet pack_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet unpack_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet inner_any_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet synth_any_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet norm_any_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet scale_any_set_ = VK_NULL_HANDLE;
+
+    // Kernel capabilities and ready flags.
+    bool pd_kernel_ok_ = false;
+    bool fused_relax_ok_ = false;  // finalize_ + scale_buf_ wired
+    bool flow_vel_ok_ = false;     // flow_velocity kernel wired
+    bool mcwf_kernel_ok_ = false;
+    bool mc_kernel_ok_ = false;
+    bool mirror_kernel_ok_ = false;
+    bool weighted_norm_ok_ = false;
+    bool relax_ready_ = false;     // relax tables + both sets (see set_relax_tables)
+    bool proj_ok_ = false;  // the last set_projection_index fully succeeded
+    bool proj_valid_ = false;  // the last project_psi succeeded on this index
+    bool tally_ready_ = false;
+    bool mc_buffers_ok_ = false;
+    bool mc_overflow_warned_ = false;
+    bool volume_ready_ = false;  // ensure_volume fully succeeded
+    bool async_pending_ = false;
+    bool async_bridged_ = false;
+    bool use_vkfft_ = true;
+    bool vkfft_failed_ = false;
+
+    // Sizes and indices of what is allocated.
+    int tc_slots_ = 0;
+    int tc_sched_count_ = 0;  // armed for the next batch; consumed there
+    int kick_slots_ = 0;
+    VkDeviceSize mcwf_radial_bytes_ = 0;
+    VkDeviceSize radial_bytes_ = 0;
+    VkDeviceSize staging_bytes_ = 0;
+    int mc_max_tris_ = 0;
+    std::uint32_t mc_nblocks_ = 0;
+    int vol_write_ = 0;
+    int vol_display_ = -1;  // -1: nothing written yet (renderer falls back)
+    VkImageLayout volume_layout_[2] = {VK_IMAGE_LAYOUT_UNDEFINED,
+                                       VK_IMAGE_LAYOUT_UNDEFINED};
+    VkImageLayout flow_vel_layout_[2] = {VK_IMAGE_LAYOUT_UNDEFINED,
+                                         VK_IMAGE_LAYOUT_UNDEFINED};
+    int flow_vel_m_ = 0;  // velocity-volume side (0 = not created)
+    int proj_nr_ = 0;
+    int proj_ncomp_ = 0;
+
+    // Values the scene set.
+    ses::Vec3d flow_b_{};
+    double dtau_ = 0.0;
+    double proj_h_radial_ = 0.0;
+    std::vector<std::vector<std::complex<double>>> glm_host_;
+};
+
+class Engine : private EngineSession {
 public:
     // Free-energy estimate + normalized peak, from the per-step renorm.
     struct RelaxStats {
@@ -217,17 +290,17 @@ public:
         n_ = side;
         cells_ = static_cast<std::size_t>(grid.size());
         cell_volume_ = grid.cell_volume();
-        mul_groups_ = group_count(cells_);
         field_bytes_ = 2 * cells_ * sizeof(float);
 
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(ctx.phys_dev, &props);
         // 256^3 needs 65536 groups; Vulkan guarantees 65535.
-        if (mul_groups_ > props.limits.maxComputeWorkGroupCount[0]) {
+        const std::uint32_t cell_groups = group_count(cells_);
+        if (cell_groups > props.limits.maxComputeWorkGroupCount[0]) {
             std::fprintf(stderr,
                          "ses_vk::Engine: %u workgroups exceed this device's "
                          "limit of %u: results are undefined\n",
-                         mul_groups_, props.limits.maxComputeWorkGroupCount[0]);
+                         cell_groups, props.limits.maxComputeWorkGroupCount[0]);
         }
         // Dynamic-UBO slot stride (kick AND two-center schedules share it):
         // device min offset alignment, grown to hold the larger record. A
@@ -244,98 +317,94 @@ public:
             ubo_slot_stride_ *= 2;
         }
 
-        if (!mul_.create(ctx, blobs.mul, blobs.mul_size,
-                         {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
-                          {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
-                          {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}}) ||
-            !half_mul_.create(ctx, blobs.half_mul, blobs.half_mul_size,
+        if (!half_mul_.create(ctx, blobs.half_mul,
                               {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                                {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                                {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}}) ||
-            !kin_mul_.create(ctx, blobs.kin_mul, blobs.kin_mul_size,
+            !kin_mul_.create(ctx, blobs.kin_mul,
                              {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                               {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                               {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                               {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                               {4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}}) ||
-            !damp_.create(ctx, blobs.damp, blobs.damp_size,
+            !relax_kin_mul_.create(ctx, blobs.relax_kin_mul,
+                                   {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                                    {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                                    {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                                    {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                                    {4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}}) ||
+            !damp_.create(ctx, blobs.damp,
                           {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                            {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}}) ||
-            !conj_.create(ctx, blobs.conj, blobs.conj_size,
+            !conj_.create(ctx, blobs.conj,
                           {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                            {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}}) ||
-            !fft_.create(ctx, blobs.fft, blobs.fft_size,
+            !fft_.create(ctx, blobs.fft,
                          {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                           {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}}) ||
-            !norm_.create(ctx, blobs.norm, blobs.norm_size,
+            !norm_.create(ctx, blobs.norm,
                           {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                            {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
                            {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}}) ||
-            !scale_.create(ctx, blobs.scale, blobs.scale_size,
+            !scale_.create(ctx, blobs.scale,
                            {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                             {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}}) ||
-            !kick_.create(ctx, blobs.kick, blobs.kick_size,
+            !kick_.create(ctx, blobs.kick,
                           {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                            {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC}}) ||
-            !shear_.create(ctx, blobs.shear, blobs.shear_size,
+            !shear_.create(ctx, blobs.shear,
                            {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                             {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}}) ||
-            !inner_.create(ctx, blobs.inner, blobs.inner_size,
+            !inner_.create(ctx, blobs.inner,
                            {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                             {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
                             {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                             {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}}) ||
-            !axpy_.create(ctx, blobs.axpy, blobs.axpy_size,
+            !axpy_.create(ctx, blobs.axpy,
                           {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                            {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
                            {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}}) ||
-            !copy_.create(ctx, blobs.copy, blobs.copy_size,
+            !copy_.create(ctx, blobs.copy,
                           {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                            {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
                            {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}}) ||
-            !synth_.create(ctx, blobs.synth, blobs.synth_size,
+            !synth_.create(ctx, blobs.synth,
                            {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                             {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
                             {5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}}) ||
-            !force_.create(ctx, blobs.force, blobs.force_size,
+            !force_.create(ctx, blobs.force,
                            {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                             {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
                             {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                             {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}}) ||
-            !two_center_k_.create(ctx, blobs.two_center, blobs.two_center_size,
+            !two_center_k_.create(ctx, blobs.two_center,
                                   {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                                    {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC}}) ||
             !tc_force_k_.create(ctx, blobs.two_center_force,
-                                blobs.two_center_force_size,
                                 {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                                  {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
                                  {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}}) ||
-            !dipole_.create(ctx, blobs.dipole, blobs.dipole_size,
+            !dipole_.create(ctx, blobs.dipole,
                             {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                              {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
                              {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                              {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}}) ||
-            !project_.create(ctx, blobs.project, blobs.project_size,
+            !project_.create(ctx, blobs.project,
                              {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                               {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
                               {6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                               {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                               {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}}) ||
             !bridge_store_.create(ctx, blobs.bridge_store,
-                                  blobs.bridge_store_size,
                                   {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                                    {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
                                    {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}}) ||
-            !bridge_load_.create(ctx, blobs.bridge_load, blobs.bridge_load_size,
-                                 {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
-                                  {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
-                                  {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}}) ||
-            !pack_.create(ctx, blobs.pack, blobs.pack_size,
+            !pack_.create(ctx, blobs.pack,
                           {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                            {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
                            {6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}}) ||
-            !unpack_.create(ctx, blobs.unpack, blobs.unpack_size,
+            !unpack_.create(ctx, blobs.unpack,
                             {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                              {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
                              {6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}})) {
@@ -366,8 +435,8 @@ public:
         staging_bytes_ = staging_floor;
 
         // Optional fused V+mask: absent blob => step() uses separate half-kick + damp.
-        if (blobs.pd != nullptr) {
-            if (!phase_damp_.create(ctx, blobs.pd, blobs.pd_size,
+        if (!blobs.pd.empty()) {
+            if (!phase_damp_.create(ctx, blobs.pd,
                                     {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                                      {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                                      {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
@@ -377,8 +446,8 @@ public:
             pd_kernel_ok_ = true;
         }
         // Optional fused multi-state axpy (the MCWF damping fast path).
-        if (blobs.mcwf != nullptr) {
-            if (!mcwf_.create(ctx, blobs.mcwf, blobs.mcwf_size,
+        if (!blobs.mcwf.empty()) {
+            if (!mcwf_.create(ctx, blobs.mcwf,
                               {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                                {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
                                {5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}})) {
@@ -388,13 +457,12 @@ public:
         }
         // Optional fused relax renorm: both blobs => GPU finishes norm
         // (partials -> inv) and rescales in one submit; absent => 2-submit.
-        if (blobs.norm_finalize != nullptr && blobs.scale_buf != nullptr) {
+        if (!blobs.norm_finalize.empty() && !blobs.scale_buf.empty()) {
             if (!finalize_.create(ctx, blobs.norm_finalize,
-                                  blobs.norm_finalize_size,
                                   {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                                    {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
                                    {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}}) ||
-                !scale_buf_.create(ctx, blobs.scale_buf, blobs.scale_buf_size,
+                !scale_buf_.create(ctx, blobs.scale_buf,
                                    {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                                     {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
                                     {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}})) {
@@ -404,9 +472,8 @@ public:
         }
         // Optional fp32 Bohmian-velocity kernel (streakline flow). Planar grids
         // skip it: the z-gradient needs depth.
-        if (blobs.flow_velocity != nullptr && grid.z.n > 1) {
+        if (!blobs.flow_velocity.empty() && grid.z.n > 1) {
             if (!flow_vel_k_.create(ctx, blobs.flow_velocity,
-                                    blobs.flow_velocity_size,
                                     {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                                      {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
                                      {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}})) {
@@ -416,20 +483,19 @@ public:
         }
         // Optional GPU marching cubes (Surface-mode isosurface extraction);
         // buffers are transient (mc_prepare/release_mc), kernels bake here.
-        if (blobs.mc_density != nullptr && blobs.mc_classify != nullptr &&
-            blobs.mc_scan != nullptr && blobs.mc_emit != nullptr) {
+        if (!blobs.mc_density.empty() && !blobs.mc_classify.empty() &&
+            !blobs.mc_scan.empty() && !blobs.mc_emit.empty()) {
             const auto storage = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             const auto uniform = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
             if (!mc_density_.create(ctx, blobs.mc_density,
-                                    blobs.mc_density_size,
                                     {{0, storage}, {1, storage}, {2, uniform}}) ||
                 !mc_classify_.create(
-                    ctx, blobs.mc_classify, blobs.mc_classify_size,
+                    ctx, blobs.mc_classify,
                     {{0, storage}, {1, storage}, {2, storage}, {3, uniform}}) ||
                 !mc_scan_.create(
-                    ctx, blobs.mc_scan, blobs.mc_scan_size,
+                    ctx, blobs.mc_scan,
                     {{0, storage}, {1, storage}, {2, storage}, {3, uniform}}) ||
-                !mc_emit_.create(ctx, blobs.mc_emit, blobs.mc_emit_size,
+                !mc_emit_.create(ctx, blobs.mc_emit,
                                  {{0, storage},
                                   {1, storage},
                                   {2, storage},
@@ -442,34 +508,20 @@ public:
             mc_kernel_ok_ = true;
         }
         // Optional D2h mirror-sector / axis-parity projector.
-        if (blobs.mirror_project != nullptr) {
+        if (!blobs.mirror_project.empty()) {
             if (!mirror_project_.create(
-                    ctx, blobs.mirror_project, blobs.mirror_project_size,
+                    ctx, blobs.mirror_project,
                     {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                      {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}})) {
                 return false;
             }
             mirror_kernel_ok_ = true;
         }
-        // Optional 1D separable imaginary-time kinetic weight kernel.
-        if (blobs.relax_kin_mul != nullptr) {
-            const auto storage = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            if (!relax_kin_mul_.create(
-                    ctx, blobs.relax_kin_mul, blobs.relax_kin_mul_size,
-                    {{0, storage},
-                     {1, storage},
-                     {2, storage},
-                     {3, storage},
-                     {4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}})) {
-                return false;
-            }
-            relax_kin_ok_ = true;
-        }
         // Optional weighted-norm reduction kernel (batched CAP tally).
-        if (blobs.weighted_norm != nullptr) {
+        if (!blobs.weighted_norm.empty()) {
             const auto storage = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             if (!weighted_norm_.create(
-                    ctx, blobs.weighted_norm, blobs.weighted_norm_size,
+                    ctx, blobs.weighted_norm,
                     {{0, storage},
                      {1, storage},
                      {2, storage},
@@ -479,10 +531,8 @@ public:
             weighted_norm_ok_ = true;
         }
 
-        // std140 parameter blocks in host-mapped UBOs. The ones rewritten after
-        // creation (scale, shear, kick, synth, axpy, mcwf, mc, dipole, proj,
-        // two-center) change only after the previous submission's fence
-        // (wait_async drains an in-flight batch first): no in-flight aliasing.
+        // Host-mapped std140 UBOs are rewritten only between fenced submissions
+        // (wait_async() first): no in-flight aliasing.
         const MulParams muln{static_cast<std::uint32_t>(cells_), 0, 0, 0};
         const HalfMulParams halfp{static_cast<std::uint32_t>(cells_),
                                   static_cast<float>(-0.5 * dt), 0.0f, 0.0f};
@@ -495,17 +545,17 @@ public:
                                0.0f};
         const ConjParams conjN{static_cast<std::uint32_t>(cells_),
                                1.0f / static_cast<float>(cells_), 0.0f, 0.0f};
-        // Per-axis line enumeration (base = (l % mod_a)*mul_b + (l / mod_a)*mul_c,
-        // step = stride); n_lines is the dispatch count, ZERO for a length-1 axis
-        // (fft3/record_shear skip it: identity). Cubic grids reproduce the tables
-        // bitwise.
+        // Line l starts at (l % mod_a)*mul_b + (l / mod_a)*mul_c, step = stride.
         const std::int32_t nx = grid.x.n;
         const std::int32_t ny = grid.y.n;
         const std::int32_t nz = grid.z.n;
         const FftParams fftp[3] = {
-            {ny * nz, nx, 0, 1, ny * nz, 0, 0, 0},       // x-lines (contiguous)
-            {nx, 1, nx * ny, nx, nx * nz, 0, 0, 0},      // y-lines
-            {nx * ny, 1, 0, nx * ny, nx * ny, 0, 0, 0},  // z-lines
+            {.mod_a = ny * nz, .mul_b = nx, .mul_c = 0, .stride = 1,
+             .n_lines = ny * nz},
+            {.mod_a = nx, .mul_b = 1, .mul_c = nx * ny, .stride = nx,
+             .n_lines = nx * nz},
+            {.mod_a = nx * ny, .mul_b = 1, .mul_c = 0, .stride = nx * ny,
+             .n_lines = nx * ny},
         };
         for (int a = 0; a < 3; ++a) {
             const std::int32_t len = a == 0 ? nx : a == 1 ? ny : nz;
@@ -521,21 +571,24 @@ public:
                                  static_cast<float>(grid.cell_volume()), 0.0f,
                                  0.0f};
         const ShearParams shear_zero{};
-        if (!write_ubo(&halfp_ubo_, &halfp, sizeof(halfp)) ||
-            !write_ubo(&fullp_ubo_, &fullp, sizeof(fullp)) ||
-            !write_ubo(&kinp_ubo_, &kinp, sizeof(kinp)) ||
-            !write_ubo(&muln_ubo_, &muln, sizeof(muln)) ||
-            !write_ubo(&conj1_ubo_, &conj1, sizeof(conj1)) ||
-            !write_ubo(&conjN_ubo_, &conjN, sizeof(conjN)) ||
-            !write_ubo(&fft_ubo_[0], &fftp[0], sizeof(FftParams)) ||
-            !write_ubo(&fft_ubo_[1], &fftp[1], sizeof(FftParams)) ||
-            !write_ubo(&fft_ubo_[2], &fftp[2], sizeof(FftParams)) ||
-            !write_ubo(&scale_ubo_, &conj1, sizeof(conj1)) ||
-            !write_ubo(&conjA_ubo_, &conjA, sizeof(conjA)) ||
-            !write_ubo(&renorm_ubo_, &renormp, sizeof(renormp)) ||
-            !write_ubo(&shear_ubo_[0], &shear_zero, sizeof(shear_zero)) ||
-            !write_ubo(&shear_ubo_[1], &shear_zero, sizeof(shear_zero))) {
+        if (!create_ubo(&halfp_ubo_, halfp) ||
+            !create_ubo(&fullp_ubo_, fullp) ||
+            !create_ubo(&kinp_ubo_, kinp) ||
+            !create_ubo(&muln_ubo_, muln) ||
+            !create_ubo(&conj1_ubo_, conj1) ||
+            !create_ubo(&conjN_ubo_, conjN) ||
+            !create_ubo(&fft_ubo_[0], fftp[0]) ||
+            !create_ubo(&fft_ubo_[1], fftp[1]) ||
+            !create_ubo(&fft_ubo_[2], fftp[2]) ||
+            !create_ubo(&scale_ubo_, conj1) ||
+            !create_ubo(&conjA_ubo_, conjA) ||
+            !create_ubo(&renorm_ubo_, renormp)) {
             return false;
+        }
+        for (Buffer& ubo : shear_ubo_) {
+            if (!create_ubo(&ubo, shear_zero)) {
+                return false;
+            }
         }
         if (!ctx.create_host_buffer(2 * ubo_slot_stride_,
                                     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
@@ -548,8 +601,8 @@ public:
         const AxpyParams axpy0{static_cast<std::uint32_t>(cells_), 0, 0.0f,
                                0.0f};
         const SynthParams synth0{};
-        if (!write_ubo(&axpy_ubo_, &axpy0, sizeof(axpy0)) ||
-            !write_ubo(&synth_ubo_, &synth0, sizeof(synth0))) {
+        if (!create_ubo(&axpy_ubo_, axpy0) ||
+            !create_ubo(&synth_ubo_, synth0)) {
             return false;
         }
 
@@ -602,8 +655,13 @@ public:
         }
         scale_set_ = make_unary_set(scale_, scale_ubo_, sizeof(ConjParams));
         conjA_set_ = make_unary_set(conj_, conjA_ubo_, sizeof(ConjParams));
-        shear_set_[0] = make_unary_set(shear_, shear_ubo_[0], sizeof(ShearParams));
-        shear_set_[1] = make_unary_set(shear_, shear_ubo_[1], sizeof(ShearParams));
+        for (int i = 0; i < kShearSlots; ++i) {
+            shear_set_[i] =
+                make_unary_set(shear_, shear_ubo_[i], sizeof(ShearParams));
+            if (shear_set_[i] == VK_NULL_HANDLE) {
+                return false;
+            }
+        }
         kick_set_ = arena_.allocate(*ctx_, kick_.set_layout());
         if (kick_set_ != VK_NULL_HANDLE) {
             arena_.write_buffer(*ctx_, kick_set_, 0,
@@ -655,7 +713,6 @@ public:
             fft_set_[0] == VK_NULL_HANDLE || fft_set_[1] == VK_NULL_HANDLE ||
             fft_set_[2] == VK_NULL_HANDLE || scale_set_ == VK_NULL_HANDLE ||
             norm_set_ == VK_NULL_HANDLE || conjA_set_ == VK_NULL_HANDLE ||
-            shear_set_[0] == VK_NULL_HANDLE || shear_set_[1] == VK_NULL_HANDLE ||
             kick_set_ == VK_NULL_HANDLE || synth_any_set_ == VK_NULL_HANDLE ||
             norm_any_set_ == VK_NULL_HANDLE ||
             scale_any_set_ == VK_NULL_HANDLE) {
@@ -686,24 +743,26 @@ public:
     // a compute-to-compute barrier precedes every psi-aliasing dispatch.
     // flags.absorb keeps the absorption rate independent of batch length;
     // flags.bridge rides the same submission (see StepFlags).
-    void step(int nsteps, StepFlags flags = {}) {
+    // False = the batch did not run.
+    [[nodiscard]] bool step(int nsteps, StepFlags flags = {}) {
         wait_async();
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
-            return;
+            return false;
         }
         const bool bridged = record_step_batch(shot.cb(), nsteps, flags);
         const bool ran = shot.submit_and_wait(*ctx_);
         if (bridged && ran) {  // a failed batch wrote no volume: keep the display
             flip_volume();
         }
+        return ran;
     }
 
 private:
     // step()'s body into an arbitrary cb. Returns whether the bridge tail
     // recorded.
     bool record_step_batch(VkCommandBuffer cb, int nsteps, StepFlags flags) {
-        Recorder r{cb, true};
+        Recorder r{cb};
         // Two-center schedule (consumed here): V rebuilt from slot s before
         // the kick that closes step s, so every kick sees V(n(t)).
         const int sched = tc_sched_count_;
@@ -716,7 +775,7 @@ private:
         }
         record_strang_batch(r, nsteps, flags.absorb, [&](int s) {
             if (s < sched) {
-                r.dispatch_dyn(two_center_k_, tc_sched_set_, mul_groups_,
+                r.dispatch_1d_dyn(two_center_k_, tc_sched_set_, cells_,
                                static_cast<std::uint32_t>(s) * ubo_slot_stride_);
             }
         });
@@ -727,47 +786,43 @@ public:
     // Submit a step batch WITHOUT waiting: it runs on the compute queue
     // while the graphics queue renders the previous display volume
     // (ping-pong: the batch writes the OTHER image). Same-queue submission
-    // order is NO dependency: every psi/V entry point calls wait_async() first
-    // or opens with a compute barrier (see norm_and_peak); wait_async()
-    // reclaims the cb and flips the display at a host-observed completion
+    // order is NO dependency: every psi/V entry point calls wait_async() first;
+    // it reclaims the cb and flips the display at a host-observed completion
     // point. Falls back to the blocking step() if the dedicated cb cannot be
-    // created.
-    void step_async(int nsteps, StepFlags flags = {}) {
+    // created. False = nothing was submitted.
+    [[nodiscard]] bool step_async(int nsteps, StepFlags flags = {}) {
         wait_async();
         if (ctx_->device_lost) {
             async_bridged_ = false;
-            return;  // device lost: skip (the director drops to the CPU path)
+            return false;  // device lost: skip (the director drops to the CPU path)
         }
         if (!ensure_async()) {
-            step(nsteps, flags);
-            return;
+            return step(nsteps, flags);
         }
         // Reset/begin failures fall back to the blocking step(): the batch
         // still runs, just without the render overlap.
         if (vkResetCommandPool(ctx_->device, async_pool_, 0) != VK_SUCCESS) {
-            step(nsteps, flags);
-            return;
+            return step(nsteps, flags);
         }
         VkCommandBufferBeginInfo cbbi{};
         cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         if (ctx_->fault.take(ctx_->fault.async_begin) ||
             vkBeginCommandBuffer(async_cb_, &cbbi) != VK_SUCCESS) {
-            step(nsteps, flags);
-            return;
+            return step(nsteps, flags);
         }
         async_bridged_ = record_step_batch(async_cb_, nsteps, flags);
         if (ctx_->fault.take(ctx_->fault.async_end) ||
             vkEndCommandBuffer(async_cb_) != VK_SUCCESS) {
             ctx_->device_lost = true;  // cb state unknown: poison the GPU path
             async_bridged_ = false;
-            return;
+            return false;
         }
         if (ctx_->device_lost) {
             // record_vkfft aborted the batch mid-record: drop it unsubmitted
             // (psi untouched).
             async_bridged_ = false;
-            return;
+            return false;
         }
         // A fence left signaled would let wait_async return before the batch
         // ran: a failed reset poisons the path, as in OneShot::submit_and_wait.
@@ -775,7 +830,7 @@ public:
             std::fprintf(stderr, "ses_vk::Engine: async fence reset failed\n");
             ctx_->device_lost = true;
             async_bridged_ = false;
-            return;
+            return false;
         }
         VkSubmitInfo si{};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -788,9 +843,10 @@ public:
                          vk_result_str(asr));
             ctx_->device_lost = true;
             async_bridged_ = false;
-            return;
+            return false;
         }
         async_pending_ = true;
+        return true;
     }
 
     // Wait for an in-flight async batch (no-op when none). Must run before
@@ -851,25 +907,25 @@ public:
         const VkBufferCopy full{0, 0, field_bytes_};
         vkCmdCopyBuffer(cb, psi_.buf, saved.buf, 1, &full);
         barrier_transfer_to_compute(cb);
-        Recorder r{cb, true};
+        Recorder r{cb};
         // Stage boundaries: the RAW barriers between dispatches serialize the
         // stages, so BOTTOM_OF_PIPE stamps bracket each one cleanly.
         vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
                              profile_pool_, 0);
         if (pd_full_set_ != VK_NULL_HANDLE) {
-            r.dispatch(phase_damp_, pd_full_set_, mul_groups_);
+            r.dispatch_1d(phase_damp_, pd_full_set_, cells_);
         } else {
-            r.dispatch(half_mul_, fullv_set_, mul_groups_);
+            r.dispatch_1d(half_mul_, fullv_set_, cells_);
         }
         vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
                              profile_pool_, 1);
-        record_vkfft(r, -1);  // forward
+        record_vkfft(r, FftDirection::Forward);
         vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
                              profile_pool_, 2);
-        r.dispatch(kin_mul_, kin3_set_, mul_groups_);
+        r.dispatch_1d(kin_mul_, kin3_set_, cells_);
         vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
                              profile_pool_, 3);
-        record_vkfft(r, 1);  // inverse (1/N by the plan)
+        record_vkfft(r, FftDirection::Inverse);
         vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
                              profile_pool_, 4);
         record_psi_restore(cb, saved);
@@ -927,13 +983,10 @@ public:
         const VkBufferCopy full{0, 0, field_bytes_};
         vkCmdCopyBuffer(cb, psi_.buf, saved.buf, 1, &full);
         barrier_transfer_to_compute(cb);
-        Recorder r{cb, true};
+        Recorder r{cb};
         vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
                              profile_pool_, 0);
-        const Kernel& rk = relax_kin_ok_ ? relax_kin_mul_ : damp_;
-        const VkDescriptorSet rks =
-            relax_kin_ok_ ? relax_kin_1d_set_ : relax_kin_set_;
-        run_step_body(r, damp_, relax_half_set_, rk, rks);
+        record_relax_body(r);
         vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
                              profile_pool_, 1);
         barrier_compute_to_compute(cb);  // step body writes psi; reduction reads
@@ -967,12 +1020,13 @@ public:
     // twice the angle. Per-kick thetas differ within the batch, so the kick
     // parameters live in dynamic-offset slots of ONE host-mapped UBO and the
     // whole batch records as a single submission.
-    void driven_step(const ses::DipoleDrive& d, double t0, double dt,
+    // False = the batch did not run.
+    [[nodiscard]] bool driven_step(const ses::DipoleDrive& d, double t0, double dt,
                      int nsteps, StepFlags flags = {}) {
         wait_async();
         const int kicks = nsteps > 0 ? nsteps + 1 : 0;
         if (!ensure_kick_capacity(kicks)) {
-            return;
+            return false;
         }
         char* slots = static_cast<char*>(kick_ubo_.mapped);
         for (int s = 0; s < kicks; ++s) {
@@ -986,11 +1040,11 @@ public:
 
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
-            return;
+            return false;
         }
-        Recorder r{shot.cb(), true};
+        Recorder r{shot.cb()};
         const auto kick = [&](int slot) {
-            r.dispatch_dyn(kick_, kick_set_, mul_groups_,
+            r.dispatch_1d_dyn(kick_, kick_set_, cells_,
                            static_cast<std::uint32_t>(slot) * ubo_slot_stride_);
         };
         if (kicks > 0) {
@@ -1003,40 +1057,25 @@ public:
         if (bridged && ran) {  // a failed batch wrote no volume: keep the display
             flip_volume();
         }
+        return ran;
     }
 
     // Swap the scalar potential (e.g. the field-augmented one before a
     // magnetic/Stark run); the half-kick phase is computed in-shader.
-    bool set_potential(const std::vector<double>& v) {
+    [[nodiscard]] bool set_potential(const std::vector<double>& v) {
         return upload_potential(v);
     }
 
     // The absorbing-boundary mask as a REAL R32 buffer (engine-owned);
     // batches damp with it when their absorb flag is set.
-    bool set_absorber(const std::vector<double>& mask) {
+    [[nodiscard]] bool set_absorber(const std::vector<double>& mask) {
         if (mask.size() != cells_) {
             return false;
         }
-        if (damp_buf_.buf == VK_NULL_HANDLE &&
-            !ctx_->create_device_buffer(cells_ * sizeof(float), &damp_buf_)) {
+        if (!ensure_buffer(damp_buf_, cells_ * sizeof(float)) ||
+            !upload_f64_as_f32(damp_buf_, mask) ||
+            !wire_damp_set(damp_set_, damp_buf_.buf)) {
             return false;
-        }
-        if (!upload_f64_as_f32(damp_buf_, mask)) {
-            return false;
-        }
-        if (damp_set_ == VK_NULL_HANDLE) {
-            damp_set_ = arena_.allocate(*ctx_, damp_.set_layout());
-            if (damp_set_ == VK_NULL_HANDLE) {
-                return false;
-            }
-            arena_.write_buffer(*ctx_, damp_set_, 0,
-                                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, psi_.buf);
-            arena_.write_buffer(*ctx_, damp_set_, 1,
-                                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                                damp_buf_.buf);
-            arena_.write_buffer(*ctx_, damp_set_, 2,
-                                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                                muln_ubo_.buf, sizeof(MulParams));
         }
         // Fused V+mask sets (step()'s fast path): full kick for interior
         // steps, half kick for the batch tail.
@@ -1076,16 +1115,9 @@ public:
         if (!weighted_norm_ok_ || weights.size() != cells_) {
             return false;
         }
-        if (tally_w_buf_.buf == VK_NULL_HANDLE &&
-            !ctx_->create_device_buffer(cells_ * sizeof(float), &tally_w_buf_)) {
-            return false;
-        }
-        if (tally_partials_.buf == VK_NULL_HANDLE &&
-            !ctx_->create_device_buffer(kGroups * sizeof(float),
-                                        &tally_partials_)) {
-            return false;
-        }
-        if (!upload_f64_as_f32(tally_w_buf_, weights)) {
+        if (!ensure_buffer(tally_w_buf_, cells_ * sizeof(float)) ||
+            !ensure_buffer(tally_partials_, kGroups * sizeof(float)) ||
+            !upload_f64_as_f32(tally_w_buf_, weights)) {
             return false;
         }
         if (tally_set_ == VK_NULL_HANDLE) {
@@ -1138,7 +1170,7 @@ public:
                 return false;
             }
             VkCommandBuffer cb = shot.cb();
-            Recorder r{cb, true};
+            Recorder r{cb};
             for (int s = 0; s < m; ++s) {
                 // One-step batches: psi must not depend on how the caller or
                 // the staging capacity splits nsteps (CONTRACT: vkcheck
@@ -1166,9 +1198,8 @@ public:
             if (bridged) {
                 flip_volume();
             }
-            vmaInvalidateAllocation(ctx_->allocator, staging_.alloc, 0,
-                                    static_cast<VkDeviceSize>(m) * kTallyBytes);
-            const float* p = static_cast<const float*>(staging_.mapped);
+            const float* p =
+                staging_floats(static_cast<std::size_t>(m) * kGroups).data();
             for (int s = 0; s < m; ++s) {
                 const float* row =
                     p + static_cast<std::size_t>(s) * kGroups;
@@ -1188,103 +1219,92 @@ public:
 
     // Exact three-shear rotation of psi about coordinate `axis` by theta --
     // the GPU transcription of ses.rotation rotate_axis. One submission.
-    void rotate_axis_shear(int axis, double theta) {
+    // False = psi not rotated.
+    [[nodiscard]] bool rotate_axis_shear(int axis, double theta) {
         wait_async();
         if (planar_off_z(axis)) {
-            return;
+            return false;
         }
         const int b = (axis + 1) % 3;  // in-plane axes (b x c = axis)
         const int c = (axis + 2) % 3;
-        stage_rotation_ubos(b, c, theta);
+        stage_rotation_ubos(Turn::Single, b, c, theta);
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
-            return;
+            return false;
         }
-        Recorder r{shot.cb(), true};
-        record_rotation(r, b, c);
-        shot.submit_and_wait(*ctx_);
+        Recorder r{shot.cb()};
+        record_rotation(r, Turn::Single, b, c);
+        return shot.submit_and_wait(*ctx_);
     }
-    void rotate_z_shear(double theta) { rotate_axis_shear(2, theta); }
+    [[nodiscard]] bool rotate_z_shear(double theta) {
+        return rotate_axis_shear(2, theta);
+    }
     // A planar (n x n x 1) engine has no z extent to rotate into: a rotation
     // about x or y would only translate the plane. Refused (the cubic scenes
     // and vkcheck are the only rotating callers).
     bool planar_off_z(int axis) const { return grid_.z.n == 1 && axis != 2; }
 
-    // Magnetic Strang step: R(a) . real-step . R(a), a = (B/2)(dt/2), about the
-    // field axis; the potential must be the diamagnetic-augmented one. Same
-    // half-angle every rotation, so the two shear UBOs stage once and the whole
-    // batch is one submission.
-    void magnetic_step(int axis, double half_angle, int nsteps,
+    // Magnetic Strang batch R(a) (S R(2a))^{n-1} S R(a), S = real step,
+    // a = (B/2)(dt/2) about the field axis; the potential must be the
+    // diamagnetic-augmented one. The mask acts once per step: before the merged
+    // R(2a), after the closing R(a) (ses.magnetic order for a one-step batch).
+    // False = the batch did not run.
+    [[nodiscard]] bool magnetic_step(int axis, double half_angle, int nsteps,
                        StepFlags flags = {}) {
         wait_async();
         if (planar_off_z(axis)) {
-            return;
+            return false;
         }
         const int b = (axis + 1) % 3;
         const int c = (axis + 2) % 3;
-        stage_rotation_ubos(b, c, half_angle);
+        stage_rotation_ubos(Turn::Single, b, c, half_angle);
+        stage_rotation_ubos(Turn::Double, b, c, 2.0 * half_angle);
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
-            return;
+            return false;
         }
-        Recorder r{shot.cb(), true};
+        Recorder r{shot.cb()};
+        if (nsteps > 0) {
+            record_rotation(r, Turn::Single, b, c);
+        }
         for (int s = 0; s < nsteps; ++s) {
-            record_rotation(r, b, c);
             run_step_body(r, half_mul_, halfv_set_, kin_mul_, kin3_set_);
-            record_rotation(r, b, c);
-            record_absorb(r, flags.absorb);
+            if (s + 1 < nsteps) {
+                record_absorb(r, flags.absorb);
+                record_rotation(r, Turn::Double, b, c);
+            } else {
+                record_rotation(r, Turn::Single, b, c);
+                record_absorb(r, flags.absorb);
+            }
         }
         const bool bridged = record_bridge_tail(shot.cb(), flags.bridge);
         const bool ran = shot.submit_and_wait(*ctx_);
         if (bridged && ran) {  // a failed batch wrote no volume: keep the display
             flip_volume();
         }
+        return ran;
     }
 
     // Imaginary-time real R32 half-potential table + 1D separable kinetic
     // weights exp(-0.5 * dtau * k^2 / m) (avoids 3D kinetic table allocation).
     // cell_volume is ignored: dV is the grid's, baked into the fused renorm.
+    [[nodiscard]]
     bool set_relax_tables(const std::vector<double>& half_w, double dtau,
-                          double cell_volume) {
+                          double /*cell_volume*/) {
         if (half_w.size() != cells_) {
             return false;
         }
-        const auto axis_wd = [this, dtau](const ses::Grid1D& ax) {
-            const std::vector<double> k = ses::wavenumbers(ax);
-            std::vector<double> w(k.size());
-            for (std::size_t i = 0; i < k.size(); ++i) {
-                w[i] = std::exp(-0.5 * dtau * k[i] * k[i] * inv_mass_);
-            }
-            return w;
+        const auto weights = [this, dtau](const ses::Grid1D& ax) {
+            return ses::build_kinetic_table(
+                ax, 1.0 / inv_mass_, dtau,
+                [](double exponent) { return std::exp(exponent); });
         };
-        const std::vector<double> wx = axis_wd(grid_.x);
-        const std::vector<double> wy = axis_wd(grid_.y);
-        const std::vector<double> wz = axis_wd(grid_.z);
-        if (relax_kin_ok_) {
-            return set_relax_tables_1d(half_w, to_f32(wx), to_f32(wy),
-                                       to_f32(wz), dtau);
-        }
-        std::vector<double> kin_w(cells_);
-        for (int k = 0; k < grid_.z.n; ++k) {
-            for (int j = 0; j < grid_.y.n; ++j) {
-                const double wyz =
-                    wy[static_cast<std::size_t>(j)] *
-                    wz[static_cast<std::size_t>(k)];
-                for (int i = 0; i < grid_.x.n; ++i) {
-                    kin_w[static_cast<std::size_t>(grid_.flat(i, j, k))] =
-                        wx[static_cast<std::size_t>(i)] * wyz;
-                }
-            }
-        }
-        return set_relax_tables(half_w, kin_w, dtau, cell_volume);
+        return set_relax_tables_1d(half_w, weights(grid_.x), weights(grid_.y),
+                                   weights(grid_.z), dtau);
     }
 
-    // Imaginary-time real R32 weight tables + dtau (cell_volume ignored, above).
-    // Prefers 1D separable kinetic tables (relax_kx_/ky_/kz_) when
-    // relax_kin_mul_ is wired, falling back to 3D relax_kin_ otherwise.
-    // Re-entrant: tables are transient (uploaded on relax entry, released on
-    // relax exit); descriptor sets are allocated once and re-pointed.
-    // False = also a kin_w the 1D tables cannot represent.
+    // The same from a dense kin_w. False = also one that is not separable.
+    [[nodiscard]]
     bool set_relax_tables(const std::vector<double>& half_w,
                           const std::vector<double>& kin_w, double dtau,
                           double /*cell_volume*/) {
@@ -1292,69 +1312,95 @@ public:
         if (half_w.size() != cells_ || kin_w.size() != cells_) {
             return false;
         }
-        if (relax_kin_ok_) {
-            // wx carries the uniform factor kin_w(0,0,0); wy, wz are ratios.
-            const auto at = [&](int i, int j, int k) {
-                return kin_w[static_cast<std::size_t>(grid_.flat(i, j, k))];
-            };
-            const double w0 = at(0, 0, 0);
-            std::vector<double> wx(static_cast<std::size_t>(grid_.x.n));
-            std::vector<double> wy(static_cast<std::size_t>(grid_.y.n));
-            std::vector<double> wz(static_cast<std::size_t>(grid_.z.n));
-            for (int i = 0; i < grid_.x.n; ++i) {
-                wx[static_cast<std::size_t>(i)] = at(i, 0, 0);
-            }
-            for (int j = 0; j < grid_.y.n; ++j) {
-                wy[static_cast<std::size_t>(j)] = at(0, j, 0) / w0;
-            }
-            for (int k = 0; k < grid_.z.n; ++k) {
-                wz[static_cast<std::size_t>(k)] = at(0, 0, k) / w0;
-            }
-            if (!is_separable(kin_w, wx, wy, wz)) {
-                return false;
-            }
-            return set_relax_tables_1d(half_w, to_f32(wx), to_f32(wy),
-                                       to_f32(wz), dtau);
-        }
-        dtau_ = dtau;
-        const VkDeviceSize rbytes = cells_ * sizeof(float);
-        const std::vector<float> hf = to_f32(half_w);
-        const std::vector<float> kf = to_f32(kin_w);
-        if (relax_half_.buf == VK_NULL_HANDLE ||
-            relax_kin_.buf == VK_NULL_HANDLE) {
-            release_relax_tables();  // a half-made pair from a failed call
-            if (!ctx_->create_device_buffer(rbytes, &relax_half_) ||
-                !ctx_->create_device_buffer(rbytes, &relax_kin_)) {
-                release_relax_tables();
-                return false;
-            }
-        }
-        if (!upload_raw(relax_half_, hf.data(), rbytes) ||
-            !upload_raw(relax_kin_, kf.data(), rbytes)) {
-            return false;
-        }
-        // Each set is allocated once, then re-pointed at the fresh buffer
-        // (legal: every submission fence-waits).
-        const auto point = [this](VkDescriptorSet& set, VkBuffer table) {
-            if (set == VK_NULL_HANDLE) {
-                set = make_damp_set(table);
-            } else {
-                arena_.write_buffer(*ctx_, set, 1,
-                                    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, table);
-            }
-            return set != VK_NULL_HANDLE;
+        // wx carries the uniform factor kin_w(0,0,0); wy, wz are ratios.
+        const auto at = [&](int i, int j, int k) {
+            return kin_w[static_cast<std::size_t>(grid_.flat(i, j, k))];
         };
-        relax_ready_ = point(relax_half_set_, relax_half_.buf) &&
-                       point(relax_kin_set_, relax_kin_.buf);
-        return relax_ready_;
+        const double w0 = at(0, 0, 0);
+        std::vector<double> wx(static_cast<std::size_t>(grid_.x.n));
+        std::vector<double> wy(static_cast<std::size_t>(grid_.y.n));
+        std::vector<double> wz(static_cast<std::size_t>(grid_.z.n));
+        for (int i = 0; i < grid_.x.n; ++i) {
+            wx[static_cast<std::size_t>(i)] = at(i, 0, 0);
+        }
+        for (int j = 0; j < grid_.y.n; ++j) {
+            wy[static_cast<std::size_t>(j)] = at(0, j, 0) / w0;
+        }
+        for (int k = 0; k < grid_.z.n; ++k) {
+            wz[static_cast<std::size_t>(k)] = at(0, 0, k) / w0;
+        }
+        return is_separable(kin_w, wx, wy, wz) &&
+               set_relax_tables_1d(half_w, wx, wy, wz, dtau);
     }
 
+private:
+    // w(i,j,k) == wx wy wz to fp32 resolution; NaN factors (w(0,0,0) = 0) fail.
+    bool is_separable(const std::vector<double>& w,
+                      const std::vector<double>& wx,
+                      const std::vector<double>& wy,
+                      const std::vector<double>& wz) const {
+        const double tol = 1e-7 * std::abs(wx[0]);
+        for (int k = 0; k < grid_.z.n; ++k) {
+            for (int j = 0; j < grid_.y.n; ++j) {
+                const double wyz = wy[static_cast<std::size_t>(j)] *
+                                   wz[static_cast<std::size_t>(k)];
+                for (int i = 0; i < grid_.x.n; ++i) {
+                    const double err =
+                        w[static_cast<std::size_t>(grid_.flat(i, j, k))] -
+                        wx[static_cast<std::size_t>(i)] * wyz;
+                    if (!(std::abs(err) <= tol)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    // Re-entrant: the tables are transient (uploaded on relax entry, released
+    // on relax exit), the sets are allocated once and re-pointed.
+    bool set_relax_tables_1d(const std::vector<double>& half_w,
+                             const std::vector<double>& wx,
+                             const std::vector<double>& wy,
+                             const std::vector<double>& wz, double dtau) {
+        relax_ready_ = false;
+        dtau_ = dtau;
+        if (!ensure_buffer(relax_half_, half_w.size() * sizeof(float)) ||
+            !ensure_buffer(relax_kx_, wx.size() * sizeof(float)) ||
+            !ensure_buffer(relax_ky_, wy.size() * sizeof(float)) ||
+            !ensure_buffer(relax_kz_, wz.size() * sizeof(float))) {
+            release_relax_tables();
+            return false;
+        }
+        if (!upload_f64_as_f32(relax_half_, half_w) ||
+            !upload_f64_as_f32(relax_kx_, wx) ||
+            !upload_f64_as_f32(relax_ky_, wy) ||
+            !upload_f64_as_f32(relax_kz_, wz) ||
+            !wire_damp_set(relax_half_set_, relax_half_.buf) ||
+            !ensure_set(relax_kin_1d_set_, relax_kin_mul_)) {
+            return false;
+        }
+        const auto storage = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        arena_.write_buffer(*ctx_, relax_kin_1d_set_, 0, storage, psi_.buf);
+        arena_.write_buffer(*ctx_, relax_kin_1d_set_, 1, storage,
+                            relax_kx_.buf);
+        arena_.write_buffer(*ctx_, relax_kin_1d_set_, 2, storage,
+                            relax_ky_.buf);
+        arena_.write_buffer(*ctx_, relax_kin_1d_set_, 3, storage,
+                            relax_kz_.buf);
+        arena_.write_buffer(*ctx_, relax_kin_1d_set_, 4,
+                            VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kinp_ubo_.buf,
+                            sizeof(KinMulParams));
+        relax_ready_ = true;
+        return true;
+    }
+
+public:
     // Free the transient imaginary-time tables (the sets stay, re-pointed by
     // the next set_relax_tables).
     void release_relax_tables() {
         relax_ready_ = false;
         if (relax_half_.buf == VK_NULL_HANDLE &&
-            relax_kin_.buf == VK_NULL_HANDLE &&
             relax_kx_.buf == VK_NULL_HANDLE &&
             relax_ky_.buf == VK_NULL_HANDLE &&
             relax_kz_.buf == VK_NULL_HANDLE) {
@@ -1363,7 +1409,6 @@ public:
         wait_async();
         vkDeviceWaitIdle(ctx_->device);
         ctx_->destroy_buffer(&relax_half_);
-        ctx_->destroy_buffer(&relax_kin_);
         ctx_->destroy_buffer(&relax_kx_);
         ctx_->destroy_buffer(&relax_ky_);
         ctx_->destroy_buffer(&relax_kz_);
@@ -1379,31 +1424,32 @@ public:
         if (out_log_gain != nullptr) {
             *out_log_gain = 0.0;
         }
+        const auto failed = [out_log_gain] {
+            if (out_log_gain != nullptr) {
+                *out_log_gain = std::numeric_limits<double>::quiet_NaN();
+            }
+            return RelaxStats{};
+        };
         wait_async();
         RelaxStats stats;
         if (!relax_tables_ready() || nsteps <= 0) {
             return stats;
         }
-        const Kernel& rk = relax_kin_ok_ ? relax_kin_mul_ : damp_;
-        const VkDescriptorSet rks =
-            relax_kin_ok_ ? relax_kin_1d_set_ : relax_kin_set_;
         constexpr VkDeviceSize kPartialsBytes = 2 * kGroups * sizeof(float);
+        static_assert(kMaxPartialsBytes >= kPartialsBytes);  // so cap >= 1
         const int cap = static_cast<int>(staging_bytes_ / kPartialsBytes);
-        if (fused_relax_ok_ && nsteps > 1 && cap > 1) {
+        if (fused_relax_ok_) {
             int done = 0;
             while (done < nsteps) {
                 const int m = std::min(nsteps - done, cap);
                 OneShot shot;
                 if (!shot.begin_compute(*ctx_)) {
-                    if (out_log_gain != nullptr) {
-                        *out_log_gain = std::numeric_limits<double>::quiet_NaN();
-                    }
-                    return {};
+                    return failed();
                 }
                 VkCommandBuffer cb = shot.cb();
-                Recorder r{cb, true};
+                Recorder r{cb};
                 for (int s = 0; s < m; ++s) {
-                    run_step_body(r, damp_, relax_half_set_, rk, rks);
+                    record_relax_body(r);
                     barrier_compute_to_compute(cb);
                     norm_.bind(cb, norm_set_);
                     vkCmdDispatch(cb, kGroups, 1, 1);
@@ -1412,7 +1458,7 @@ public:
                     vkCmdDispatch(cb, 1, 1, 1);
                     barrier_compute_to_compute(cb);
                     scale_buf_.bind(cb, scale_buf_set_);
-                    vkCmdDispatch(cb, mul_groups_, 1, 1);
+                    scale_buf_.dispatch_1d(cb, cells_);
                     barrier_compute_to_transfer(cb);
                     const VkBufferCopy down{
                         0, static_cast<VkDeviceSize>(s) * kPartialsBytes,
@@ -1434,26 +1480,14 @@ public:
                     }
                 }
                 if (!shot.submit_and_wait(*ctx_)) {
-                    if (out_log_gain != nullptr) {
-                        *out_log_gain = std::numeric_limits<double>::quiet_NaN();
-                    }
-                    return {};
+                    return failed();
                 }
-                vmaInvalidateAllocation(
-                    ctx_->allocator, staging_.alloc, 0,
-                    static_cast<VkDeviceSize>(m) * kPartialsBytes);
-                const float* base =
-                    static_cast<const float*>(staging_.mapped);
+                const float* records =
+                    staging_floats(static_cast<std::size_t>(m) * 2 * kGroups)
+                        .data();
                 for (int s = 0; s < m; ++s) {
-                    const float* p =
-                        base + static_cast<std::size_t>(s) * (2 * kGroups);
-                    NormPeak raw;
-                    for (std::uint32_t g = 0; g < kGroups; ++g) {
-                        raw.sum += p[2 * g];
-                        raw.peak = std::max(
-                            raw.peak, static_cast<double>(p[2 * g + 1]));
-                    }
-                    stats = compute_relax_stats(raw);
+                    stats = compute_relax_stats(fold_norm_partials(
+                        records + static_cast<std::size_t>(s) * 2 * kGroups));
                     if (out_log_gain != nullptr) {
                         if (!(stats.peak > 0.0)) {
                             *out_log_gain =
@@ -1470,37 +1504,18 @@ public:
         for (int s = 0; s < nsteps; ++s) {
             OneShot shot;
             if (!shot.begin_compute(*ctx_)) {
-                if (out_log_gain != nullptr) {
-                    *out_log_gain = std::numeric_limits<double>::quiet_NaN();
-                }
-                return {};
+                return failed();
             }
-            Recorder r{shot.cb(), true};
-            run_step_body(r, damp_, relax_half_set_, rk, rks);
+            Recorder r{shot.cb()};
+            record_relax_body(r);
             barrier_compute_to_compute(shot.cb());
             norm_.bind(shot.cb(), norm_set_);
             vkCmdDispatch(shot.cb(), kGroups, 1, 1);
-            if (fused_relax_ok_) {
-                // The GPU finishes the renorm (partials -> inv) and rescales in
-                // this same submit; the host reads the partials afterward only
-                // for the double-precision energy/peak stat.
-                barrier_compute_to_compute(shot.cb());
-                finalize_.bind(shot.cb(), finalize_set_);
-                vkCmdDispatch(shot.cb(), 1, 1, 1);
-                barrier_compute_to_compute(shot.cb());
-                scale_buf_.bind(shot.cb(), scale_buf_set_);
-                vkCmdDispatch(shot.cb(), mul_groups_, 1, 1);
-            }
             record_partials_readback(shot.cb());
-            const bool ok = shot.submit_and_wait(*ctx_);
-            if (!ok) {
-                if (out_log_gain != nullptr) {
-                    *out_log_gain = std::numeric_limits<double>::quiet_NaN();
-                }
-                return {};  // stale partials would fake energy/peak
+            if (!shot.submit_and_wait(*ctx_)) {
+                return failed();  // stale partials would fake energy/peak
             }
-            stats = fused_relax_ok_ ? finish_renorm_stats_only()
-                                    : finish_renorm_from_staging();
+            stats = finish_renorm_from_staging();
             if (out_log_gain != nullptr) {
                 if (!(stats.peak > 0.0)) {
                     *out_log_gain = std::numeric_limits<double>::quiet_NaN();
@@ -1515,7 +1530,7 @@ public:
     bool mirror_project_ready() const { return mirror_kernel_ok_; }
 
     // In-place D2h mirror-sector / axis-parity projection on psi; sx,sy,sz in {-1,0,+1}.
-    bool project_mirror(int sx, int sy, int sz) {
+    [[nodiscard]] bool project_mirror(int sx, int sy, int sz) {
         if (!mirror_kernel_ok_ || sx < -1 || sx > 1 || sy < -1 || sy > 1 ||
             sz < -1 || sz > 1) {
             return false;
@@ -1536,13 +1551,11 @@ public:
                               sz,
                               0};
         if (mirror_ubo_.buf == VK_NULL_HANDLE) {
-            if (!write_ubo(&mirror_ubo_, &mp, sizeof(mp))) {
+            if (!create_ubo(&mirror_ubo_, mp)) {
                 return false;
             }
         } else {
-            std::memcpy(mirror_ubo_.mapped, &mp, sizeof(mp));
-            vmaFlushAllocation(ctx_->allocator, mirror_ubo_.alloc, 0,
-                               VK_WHOLE_SIZE);
+            write_ubo(*ctx_, mirror_ubo_, mp);
         }
         if (mirror_set_ == VK_NULL_HANDLE) {
             mirror_set_ = make_unary_set(mirror_project_, mirror_ubo_,
@@ -1557,14 +1570,14 @@ public:
         }
         barrier_compute_to_compute(shot.cb());
         mirror_project_.bind(shot.cb(), mirror_set_);
-        vkCmdDispatch(shot.cb(), mul_groups_, 1, 1);
+        mirror_project_.dispatch_1d(shot.cb(), cells_);
         return shot.submit_and_wait(*ctx_);
     }
 
     // Copy psi into a resident fp32 state buffer and grid-normalize on device.
     // Reuses `reuse_handle` in place when it names a live fp32 state; on
     // failure releases `reuse_handle` (if valid) and returns -1.
-    int capture_psi_to_state(int reuse_handle = -1) {
+    [[nodiscard]] int capture_psi_to_state(int reuse_handle = -1) {
         wait_async();
         if (ctx_->device_lost) {
             if (state_at(reuse_handle) != nullptr) {
@@ -1606,7 +1619,8 @@ public:
     }
 
     // Reset psi from a host field.
-    bool upload_state(const std::vector<std::complex<double>>& psi) {
+    [[nodiscard]] bool upload_state(
+        const std::vector<std::complex<double>>& psi) {
         return upload_field(psi_, psi);
     }
 
@@ -1614,6 +1628,7 @@ public:
 
     // Upload a CPU state into its own resident fp32 buffer; returns a handle
     // usable with every per-state op, or -1 on failure.
+    [[nodiscard]]
     int create_state_buffer(const std::vector<std::complex<double>>& state) {
         const int handle = create_state_buffer_uninit();
         if (handle < 0) {
@@ -1700,16 +1715,13 @@ public:
         if (!relax_tables_ready()) {
             return stats;
         }
-        const Kernel& rk = relax_kin_ok_ ? relax_kin_mul_ : damp_;
-        const VkDescriptorSet rks =
-            relax_kin_ok_ ? relax_kin_1d_set_ : relax_kin_set_;
         for (int s = 0; s < nsteps; ++s) {
             OneShot shot;
             if (!shot.begin_compute(*ctx_)) {
                 return {};
             }
-            Recorder r{shot.cb(), true};
-            run_step_body(r, damp_, relax_half_set_, rk, rks);
+            Recorder r{shot.cb()};
+            record_relax_body(r);
             if (!shot.submit_and_wait(*ctx_)) {
                 return {};
             }
@@ -1730,13 +1742,14 @@ public:
 
     // psi += (cre + i cim) * state: superposition seeding. fp32 states only.
     // False = psi untouched.
-    bool add_state_into_psi(int handle, double cre, double cim) {
+    [[nodiscard]] bool add_state_into_psi(int handle, double cre, double cim) {
         return subtract_projection(handle, -cre, -cim);
     }
 
     // Persistent scratch state (uninitialized fp32): callers that
     // re-synthesize repeatedly (the MCWF damping path) reuse ONE buffer
     // instead of per-call create + release (release_state device-idles).
+    [[nodiscard]]
     int create_scratch_state() { return create_state_buffer_uninit(); }
 
     struct McwfTerm {
@@ -1754,6 +1767,7 @@ public:
     // from the caller's cache (the grid norm of a fixed radial table is a
     // constant). False = kernel absent / slot overflow / setup failure: caller
     // falls back to the per-state chain.
+    [[nodiscard]]
     bool mcwf_axpy(const std::vector<McwfTerm>& terms, double h_radial,
                    double rmax, int n_radial) {
         if (!mcwf_kernel_ok_ || terms.empty() ||
@@ -1785,12 +1799,7 @@ public:
         mp.nx = grid_.x.n;
         mp.ny = grid_.y.n;
         mp.n_states = static_cast<std::int32_t>(terms.size());
-        mp.box_min[0] = static_cast<float>(grid_.x.xmin);
-        mp.box_min[1] = static_cast<float>(grid_.y.xmin);
-        mp.box_min[2] = static_cast<float>(grid_.z.xmin);
-        mp.cell_h[0] = static_cast<float>(grid_.x.spacing());
-        mp.cell_h[1] = static_cast<float>(grid_.y.spacing());
-        mp.cell_h[2] = static_cast<float>(grid_.z.spacing());
+        mp.box = grid_box();
         mp.n_radial = n_radial;
         mp.h_radial = static_cast<float>(h_radial);
         mp.rmax = static_cast<float>(rmax);
@@ -1812,13 +1821,11 @@ public:
             mp.coef[s][2] = static_cast<float>(t.inv_norm);
         }
         if (mcwf_ubo_.buf == VK_NULL_HANDLE) {
-            if (!write_ubo(&mcwf_ubo_, &mp, sizeof(mp))) {
+            if (!create_ubo(&mcwf_ubo_, mp)) {
                 return false;
             }
         } else {
-            std::memcpy(mcwf_ubo_.mapped, &mp, sizeof(mp));
-            vmaFlushAllocation(ctx_->allocator, mcwf_ubo_.alloc, 0,
-                               VK_WHOLE_SIZE);
+            write_ubo(*ctx_, mcwf_ubo_, mp);
         }
         if (mcwf_set_ == VK_NULL_HANDLE) {
             mcwf_set_ = arena_.allocate(*ctx_, mcwf_.set_layout());
@@ -1847,9 +1854,9 @@ public:
         const VkBufferCopy up{0, 0, rbytes};
         vkCmdCopyBuffer(shot.cb(), staging_.buf, mcwf_radial_.buf, 1, &up);
         barrier_transfer_to_compute(shot.cb());
-        barrier_compute_to_compute(shot.cb());  // psi vs earlier submissions
+        barrier_compute_to_compute(shot.cb());
         mcwf_.bind(shot.cb(), mcwf_set_);
-        vkCmdDispatch(shot.cb(), mul_groups_, 1, 1);
+        mcwf_.dispatch_1d(shot.cb(), cells_);
         const bool ok = shot.submit_and_wait(*ctx_);
         return ok;
     }
@@ -1865,7 +1872,7 @@ public:
     VkBuffer mc_vertex_buffer() const { return mc_vbuf_.buf; }
     VkBuffer mc_indirect_buffer() const { return mc_indirect_.buf; }
 
-    bool mc_prepare(int max_tris) {
+    [[nodiscard]] bool mc_prepare(int max_tris) {
         if (!mc_kernel_ok_ || max_tris <= 0) {
             return false;
         }
@@ -1873,12 +1880,15 @@ public:
             return true;
         }
         release_mc();
-        // One workgroup per 8^3-cell block, dispatched 1D.
-        const int nbx = (grid_.x.n - 1 + 7) / 8;
-        const int nby = (grid_.y.n - 1 + 7) / 8;
-        const int nbz = (grid_.z.n - 1 + 7) / 8;
+        // One workgroup per block of cells, dispatched 1D.
+        const auto blocks = [](const ses::Grid1D& ax) {
+            return (ax.n - 1 + kMcBlockSide - 1) / kMcBlockSide;
+        };
+        const int nbx = blocks(grid_.x);
+        const int nby = blocks(grid_.y);
+        const int nbz = blocks(grid_.z);
         mc_nblocks_ = static_cast<std::uint32_t>(nbx * nby * nbz);
-        if (mc_nblocks_ == 0 || mc_nblocks_ > 65535) {
+        if (mc_nblocks_ == 0 || mc_nblocks_ > kMcMaxBlocks) {
             std::fprintf(stderr, "ses_vk: mc block count %u out of range\n",
                          mc_nblocks_);
             return false;
@@ -1902,7 +1912,7 @@ public:
         const VkDeviceSize den_bytes = cells_ * sizeof(float);
         const VkDeviceSize blk_bytes = mc_nblocks_ * sizeof(std::uint32_t);
         const VkDeviceSize vb_bytes =
-            static_cast<VkDeviceSize>(max_tris) * 27u * sizeof(float);
+            static_cast<VkDeviceSize>(max_tris) * kMcFloatsPerTri * sizeof(float);
         if (!ctx_->create_device_buffer(den_bytes, &mc_den_) ||
             !ctx_->create_device_buffer(tab.size() * sizeof(std::int32_t),
                                         &mc_tables_) ||
@@ -1914,7 +1924,7 @@ public:
             !ctx_->create_device_buffer(vb_bytes, &mc_vbuf_,
                                         VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
                                         /*share_across_queues=*/true) ||
-            !ctx_->create_device_buffer(6 * sizeof(std::uint32_t),
+            !ctx_->create_device_buffer(kMcDrawWords * sizeof(std::uint32_t),
                                         &mc_indirect_,
                                         VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
                                         /*share_across_queues=*/true)) {
@@ -1926,6 +1936,12 @@ public:
             release_mc();
             return false;
         }
+        // A draw before the first extraction draws nothing.
+        constexpr std::uint32_t kNoDraw[kMcDrawWords] = {};
+        if (!upload_raw(mc_indirect_, kNoDraw, sizeof(kNoDraw))) {
+            release_mc();
+            return false;
+        }
         McParams mp{};
         mp.npts[0] = grid_.x.n;
         mp.npts[1] = grid_.y.n;
@@ -1933,49 +1949,30 @@ public:
         mp.nblk[0] = nbx;
         mp.nblk[1] = nby;
         mp.nblk[2] = nbz;
-        mp.box_min[0] = static_cast<float>(grid_.x.xmin);
-        mp.box_min[1] = static_cast<float>(grid_.y.xmin);
-        mp.box_min[2] = static_cast<float>(grid_.z.xmin);
-        mp.cell_h[0] = static_cast<float>(grid_.x.spacing());
-        mp.cell_h[1] = static_cast<float>(grid_.y.spacing());
-        mp.cell_h[2] = static_cast<float>(grid_.z.spacing());
+        mp.box = grid_box();
         mp.iso = 0.0f;  // rewritten by every mc_extract
         mp.max_tris = max_tris;
         const McScanParams sp{static_cast<std::int32_t>(mc_nblocks_),
                               max_tris, 0, 0};
         if ((mc_ubo_.buf == VK_NULL_HANDLE &&
-             !write_ubo(&mc_ubo_, &mp, sizeof(mp))) ||
+             !create_ubo(&mc_ubo_, mp)) ||
             (mc_scan_ubo_.buf == VK_NULL_HANDLE &&
-             !write_ubo(&mc_scan_ubo_, &sp, sizeof(sp)))) {
+             !create_ubo(&mc_scan_ubo_, sp))) {
             release_mc();
             return false;
         }
-        std::memcpy(mc_ubo_.mapped, &mp, sizeof(mp));
-        std::memcpy(mc_scan_ubo_.mapped, &sp, sizeof(sp));
-        vmaFlushAllocation(ctx_->allocator, mc_ubo_.alloc, 0, VK_WHOLE_SIZE);
-        vmaFlushAllocation(ctx_->allocator, mc_scan_ubo_.alloc, 0,
-                           VK_WHOLE_SIZE);
+        write_ubo(*ctx_, mc_ubo_, mp);
+        write_ubo(*ctx_, mc_scan_ubo_, sp);
         // Sets are allocated once and re-pointed on re-prepare (arena sets
         // are never freed individually -- the relax-table pattern).
         const auto storage = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         const auto uniform = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        if (mc_den_set_ == VK_NULL_HANDLE) {
-            mc_den_set_ = arena_.allocate(*ctx_, mc_density_.set_layout());
-            mc_classify_set_ =
-                arena_.allocate(*ctx_, mc_classify_.set_layout());
-            mc_scan_set_ = arena_.allocate(*ctx_, mc_scan_.set_layout());
-            mc_emit_set_ = arena_.allocate(*ctx_, mc_emit_.set_layout());
-            if (mc_den_set_ == VK_NULL_HANDLE ||
-                mc_classify_set_ == VK_NULL_HANDLE ||
-                mc_scan_set_ == VK_NULL_HANDLE ||
-                mc_emit_set_ == VK_NULL_HANDLE) {
-                mc_den_set_ = VK_NULL_HANDLE;
-                mc_classify_set_ = VK_NULL_HANDLE;
-                mc_scan_set_ = VK_NULL_HANDLE;
-                mc_emit_set_ = VK_NULL_HANDLE;
-                release_mc();
-                return false;
-            }
+        if (!ensure_set(mc_den_set_, mc_density_) ||
+            !ensure_set(mc_classify_set_, mc_classify_) ||
+            !ensure_set(mc_scan_set_, mc_scan_) ||
+            !ensure_set(mc_emit_set_, mc_emit_)) {
+            release_mc();
+            return false;
         }
         arena_.write_buffer(*ctx_, mc_den_set_, 0, storage, psi_.buf);
         arena_.write_buffer(*ctx_, mc_den_set_, 1, storage, mc_den_.buf);
@@ -2030,7 +2027,7 @@ public:
     // Extract the |psi|^2 isosurface at `iso` into the vertex buffer; one
     // fenced submission (waits any async physics batch first -- reads psi).
     // Returns the clamped triangle count, < 0 on failure.
-    int mc_extract(double iso) {
+    [[nodiscard]] int mc_extract(double iso) {
         if (!mc_buffers_ok_) {
             return -1;
         }
@@ -2044,9 +2041,9 @@ public:
         if (!shot.begin_compute(*ctx_)) {
             return -1;
         }
-        Recorder r{shot.cb(), true};
-        barrier_compute_to_compute(shot.cb());  // psi vs earlier submissions
-        r.dispatch(mc_density_, mc_den_set_, mul_groups_);
+        Recorder r{shot.cb()};
+        barrier_compute_to_compute(shot.cb());
+        r.dispatch_1d(mc_density_, mc_den_set_, cells_);
         r.dispatch(mc_classify_, mc_classify_set_, mc_nblocks_);
         r.dispatch(mc_scan_, mc_scan_set_, 1);
         r.dispatch(mc_emit_, mc_emit_set_, mc_nblocks_);
@@ -2075,7 +2072,7 @@ public:
         dep.pBufferMemoryBarriers = bmb;
         vkCmdPipelineBarrier2(shot.cb(), &dep);
         record_buffer_readback(shot.cb(), mc_indirect_,
-                               6 * sizeof(std::uint32_t));
+                               kMcDrawWords * sizeof(std::uint32_t));
         const bool ok = shot.submit_and_wait(*ctx_);
         if (!ok) {
             return -1;
@@ -2095,38 +2092,24 @@ public:
 
     // vkcheck readback: the first tri_count triangles as interleaved floats
     // (pos3 normal3 color3 per vertex).
+    [[nodiscard]]
     bool mc_read_vertices(std::vector<float>& out, int tri_count) {
         if (!mc_buffers_ok_ || tri_count < 0) {
             return false;
         }
         wait_async();
-        const VkDeviceSize bytes =
-            static_cast<VkDeviceSize>(tri_count) * 27u * sizeof(float);
-        if (bytes == 0) {
+        const std::size_t count =
+            static_cast<std::size_t>(tri_count) * kMcFloatsPerTri;
+        if (count == 0) {
             out.clear();
             return true;
         }
-        if (!ensure_staging(bytes)) {
-            return false;
-        }
-        OneShot shot;
-        if (!shot.begin_compute(*ctx_)) {
-            return false;
-        }
-        record_buffer_readback(shot.cb(), mc_vbuf_, bytes);
-        const bool ok = shot.submit_and_wait(*ctx_);
-        if (!ok) {
-            return false;
-        }
-        vmaInvalidateAllocation(ctx_->allocator, staging_.alloc, 0,
-                                VK_WHOLE_SIZE);
-        const float* p = static_cast<const float*>(staging_.mapped);
-        out.assign(p, p + static_cast<std::size_t>(tri_count) * 27u);
-        return true;
+        return read_floats(mc_vbuf_, count, out);
     }
 
     // Re-synthesize into an existing fp32 state buffer (see scratch note).
     // Result handle: the SAME handle on success, -1 on failure.
+    [[nodiscard]]
     SynthResult synthesize_state_over(int handle,
                                       const std::vector<double>& u, int l,
                                       int m, double h_radial, double rmax,
@@ -2145,19 +2128,20 @@ public:
     }
 
     // psi <- src (bitwise; the quantum-jump collapse path). fp32 states only.
-    void copy_into_psi(int handle) {
+    // False = psi not written.
+    [[nodiscard]] bool copy_into_psi(int handle) {
         wait_async();
         State* st = state_at(handle);
         if (st == nullptr || st->is_half) {
-            return;
+            return false;
         }
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
-            return;
+            return false;
         }
         copy_.bind(shot.cb(), st->copy_set);
-        vkCmdDispatch(shot.cb(), mul_groups_, 1, 1);
-        shot.submit_and_wait(*ctx_);
+        copy_.dispatch_1d(shot.cb(), cells_);
+        return shot.submit_and_wait(*ctx_);
     }
 
 private:
@@ -2169,7 +2153,7 @@ private:
     // so the absorption rate cannot depend on how steps are batched.
     void record_absorb(Recorder& r, bool absorb) {
         if (absorb && damp_set_ != VK_NULL_HANDLE) {
-            r.dispatch(damp_, damp_set_, mul_groups_);
+            r.dispatch_1d(damp_, damp_set_, cells_);
         }
     }
 
@@ -2186,20 +2170,32 @@ private:
             return;
         }
         const bool fuse = absorb && pd_half_set_ != VK_NULL_HANDLE;
-        r.dispatch(half_mul_, halfv_set_, mul_groups_);
+        r.dispatch_1d(half_mul_, halfv_set_, cells_);
         for (int s = 0; s < nsteps; ++s) {
-            record_kin_body(r);
+            record_kin_body(r, kin_mul_, kin3_set_);
             after_kin(s);
             const bool last = s + 1 == nsteps;
             if (fuse) {
-                r.dispatch(phase_damp_, last ? pd_half_set_ : pd_full_set_,
-                           mul_groups_);
+                r.dispatch_1d(phase_damp_, last ? pd_half_set_ : pd_full_set_,
+                              cells_);
             } else {
-                r.dispatch(half_mul_, last ? halfv_set_ : fullv_set_,
-                           mul_groups_);
+                r.dispatch_1d(half_mul_, last ? halfv_set_ : fullv_set_,
+                              cells_);
                 record_absorb(r, absorb);
             }
         }
+    }
+
+    // psi -> volume_[vol_write_] plus its velocity companion; the display
+    // image leaves in SHADER_READ_ONLY.
+    void record_bridge(VkCommandBuffer cb) {
+        barrier_compute_to_compute(cb);
+        transition_volume(cb, vol_write_, VK_IMAGE_LAYOUT_GENERAL);
+        bridge_store_.bind(cb, store_set_[vol_write_]);
+        bridge_store_.dispatch_1d(cb, cells_);
+        transition_volume(cb, vol_write_,
+                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        record_flow_velocity(cb);
     }
 
     // Record the real-time batch tail: the psi -> volume bridge into an
@@ -2212,13 +2208,7 @@ private:
         // always goes through write_psi_to_volume, which creates the volume
         // outside any recording.
         if (bridge && volume_ready_) {
-            barrier_compute_to_compute(cb);
-            transition_volume(cb, vol_write_, VK_IMAGE_LAYOUT_GENERAL);
-            bridge_store_.bind(cb, store_set_[vol_write_]);
-            vkCmdDispatch(cb, mul_groups_, 1, 1);
-            transition_volume(cb, vol_write_,
-                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            record_flow_velocity(cb);  // fp32 v from the same psi snapshot
+            record_bridge(cb);
             return true;
         }
         return false;
@@ -2270,13 +2260,11 @@ public:
             return;  // ensure_volume stages it
         }
         const FlowVelParams fvp = flow_vel_params();
-        std::memcpy(flow_vel_ubo_.mapped, &fvp, sizeof(fvp));
-        vmaFlushAllocation(ctx_->allocator, flow_vel_ubo_.alloc, 0,
-                           VK_WHOLE_SIZE);
+        write_ubo(*ctx_, flow_vel_ubo_, fvp);
     }
 
     // Raw rgba16f texels of the displayed velocity volume (check only).
-    bool readback_flow_velocity(std::vector<std::uint16_t>& out) {
+    [[nodiscard]] bool readback_flow_velocity(std::vector<std::uint16_t>& out) {
         wait_async();
         if (!flow_vel_ok_ || vol_display_ < 0) {
             return false;
@@ -2326,7 +2314,7 @@ public:
     // image is handed to SHADER_READ_ONLY_OPTIMAL -- the layout the
     // renderer's sampled-image descriptors declare for it. Nobody else may
     // transition these images.
-    bool write_psi_to_volume() {
+    [[nodiscard]] bool write_psi_to_volume() {
         // Immediate flip below: drain any in-flight async batch first, or a
         // caller inside the async-pending window (Key-R reseed) double-flips
         // and the renderer samples the stale pre-reset cloud for a frame.
@@ -2338,64 +2326,11 @@ public:
         if (!shot.begin_compute(*ctx_)) {
             return false;
         }
-        barrier_compute_to_compute(shot.cb());  // psi vs prior compute
-        transition_volume(shot.cb(), vol_write_, VK_IMAGE_LAYOUT_GENERAL);
-        bridge_store_.bind(shot.cb(), store_set_[vol_write_]);
-        vkCmdDispatch(shot.cb(), mul_groups_, 1, 1);
-        transition_volume(shot.cb(), vol_write_,
-                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        record_flow_velocity(shot.cb());
+        record_bridge(shot.cb());
         if (!shot.submit_and_wait(*ctx_)) {
             return false;  // nothing written: keep the display volume
         }
         flip_volume();
-        return true;
-    }
-
-    // psi -> volume -> scratch SSBO -> host; the RG16F texel quantizes, so
-    // the check compares against CPU-side fp16 round-to-nearest (check only).
-    bool bridge_roundtrip(std::vector<float>& out) {
-        if (!write_psi_to_volume()) {
-            return false;
-        }
-        if (scratch_bridge_.buf == VK_NULL_HANDLE) {
-            if (!ctx_->create_device_buffer(field_bytes_, &scratch_bridge_)) {
-                return false;
-            }
-            for (int i = 0; i < 2; ++i) {
-                load_set_[i] = arena_.allocate(*ctx_, bridge_load_.set_layout());
-                if (load_set_[i] == VK_NULL_HANDLE) {
-                    return false;
-                }
-                arena_.write_buffer(*ctx_, load_set_[i], 0,
-                                    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                                    scratch_bridge_.buf);
-                arena_.write_image(*ctx_, load_set_[i], 1, volume_[i].view);
-                arena_.write_buffer(*ctx_, load_set_[i], 2,
-                                    VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                                    bridge_ubo_.buf, sizeof(BridgeParams));
-            }
-        }
-        OneShot shot;
-        if (!shot.begin_compute(*ctx_)) {
-            return false;
-        }
-        barrier_compute_to_compute(shot.cb());  // image written by the store
-        transition_volume(shot.cb(), vol_display_,
-                          VK_IMAGE_LAYOUT_GENERAL);  // imageLoad
-        bridge_load_.bind(shot.cb(), load_set_[vol_display_]);
-        vkCmdDispatch(shot.cb(), mul_groups_, 1, 1);
-        record_buffer_readback(shot.cb(), scratch_bridge_, field_bytes_);
-        transition_volume(shot.cb(), vol_display_,
-                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        const bool ok = shot.submit_and_wait(*ctx_);
-        if (!ok) {
-            return false;
-        }
-        vmaInvalidateAllocation(ctx_->allocator, staging_.alloc, 0,
-                                VK_WHOLE_SIZE);
-        const float* p = static_cast<const float*>(staging_.mapped);
-        out.assign(p, p + 2 * cells_);
         return true;
     }
 
@@ -2405,7 +2340,7 @@ public:
     // second copy of V: set_potential, the two-center rebuild and its per-kick
     // schedule are all seen by the next read (a copy went stale as soon as
     // the H2+ nuclei turned). Idempotent.
-    bool enable_mean_force() {
+    [[nodiscard]] bool enable_mean_force() {
         if (force_set_ == VK_NULL_HANDLE) {
             struct alignas(16) ForceParams {
                 std::uint32_t n, nx, ny, nz;
@@ -2419,20 +2354,13 @@ public:
                 {static_cast<float>(1.0 / (2.0 * grid_.x.spacing())),
                  static_cast<float>(1.0 / (2.0 * grid_.y.spacing())),
                  static_cast<float>(1.0 / (2.0 * grid_.z.spacing())), 0.0f}};
-            // Each piece is created once, so a retry after a partial failure
-            // neither leaks nor reports ready without a descriptor set.
-            if ((force_partials_.buf == VK_NULL_HANDLE &&
-                 !ctx_->create_device_buffer(4 * kGroups * sizeof(float),
-                                             &force_partials_)) ||
+            // force_set_ is the ready flag: last.
+            if (!ensure_buffer(force_partials_, 4 * kGroups * sizeof(float)) ||
                 (force_ubo_.buf == VK_NULL_HANDLE &&
-                 !write_ubo(&force_ubo_, &fp, sizeof(fp)))) {
+                 !create_ubo(&force_ubo_, fp)) ||
+                !ensure_set(force_set_, force_)) {
                 return false;
             }
-            const VkDescriptorSet set = arena_.allocate(*ctx_, force_.set_layout());
-            if (set == VK_NULL_HANDLE) {
-                return false;
-            }
-            force_set_ = set;
             const auto storage = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             arena_.write_buffer(*ctx_, force_set_, 0, storage, psi_.buf);
             arena_.write_buffer(*ctx_, force_set_, 1,
@@ -2478,7 +2406,7 @@ public:
     // Rebuild the R32 potential IN PLACE as the two-center regularized
     // Coulomb of unit charges at +-(R/2) n, sampled exactly like the CPU
     // builder; half_mul reads V live, so nothing else follows. One submission.
-    bool set_two_center_potential(double R, ses::Vec3d n) {
+    [[nodiscard]] bool set_two_center_potential(double R, ses::Vec3d n) {
         wait_async();  // the batch's half_mul reads V live
         if (!ensure_two_center()) {
             return false;
@@ -2489,7 +2417,7 @@ public:
             return false;
         }
         two_center_k_.bind(shot.cb(), tc_pot_set_, 0);
-        vkCmdDispatch(shot.cb(), mul_groups_, 1, 1);
+        two_center_k_.dispatch_1d(shot.cb(), cells_);
         barrier_compute_to_compute(shot.cb());
         const bool ok = shot.submit_and_wait(*ctx_);
         return ok;
@@ -2500,7 +2428,8 @@ public:
     // nuclei keep turning; a frozen V biases J by ~+0.2 hbar per quarter turn
     // at 16 steps (RotorEhrenfest contract). CONTRACT: vkcheck
     // engine_two_center_rotating_batch.
-    bool set_two_center_schedule(double R, const std::vector<ses::Vec3d>& axes) {
+    [[nodiscard]] bool set_two_center_schedule(
+        double R, const std::vector<ses::Vec3d>& axes) {
         wait_async();  // the slot UBO may still feed an in-flight batch
         tc_sched_count_ = 0;
         if (axes.empty()) {
@@ -2532,7 +2461,7 @@ public:
         ses::Vec3d f2;
         bool ok = false;
     };
-    NuclearForces two_center_forces(double R, ses::Vec3d n) {
+    [[nodiscard]] NuclearForces two_center_forces(double R, ses::Vec3d n) {
         wait_async();  // the forces read psi
         NuclearForces out;
         if (!ensure_two_center()) {
@@ -2561,9 +2490,10 @@ public:
 
     // ---- orbital synthesis ----------------------------------------------
     // psi <- normalized (u(|r|)/|r|) Y_lm, synthesized on the GPU from the
-    // radial table u_nl(r). h_radial = rmax/(n_radial+1).
-    bool synthesize_into_psi(const std::vector<double>& u, int l, int m,
-                             double h_radial, double rmax, int n_radial) {
+    // radial table u_nl(r); (h_radial, rmax, n_radial) = one ses::RadialGrid.
+    [[nodiscard]] bool synthesize_into_psi(const std::vector<double>& u, int l,
+                                           int m, double h_radial, double rmax,
+                                           int n_radial) {
         wait_async();
         return synthesize_into_buffer(psi_, u, l, m, h_radial, rmax, n_radial);
     }
@@ -2571,6 +2501,7 @@ public:
     // Synthesize a normalized fp32 eigenstate into its OWN resident state
     // buffer (the atlas path; psi is untouched); the result carries the
     // handle plus the peak/norm2 report.
+    [[nodiscard]]
     SynthResult synthesize_state(const std::vector<double>& u, int l, int m,
                                  double h_radial, double rmax, int n_radial) {
         SynthResult res;
@@ -2591,6 +2522,7 @@ public:
     // Synthesize + normalize in fp32 (the tested path), then pack to fp16
     // storage (cells uints, half the footprint); the result handle is fp16.
     // Consumers unpack fp16 to scratch on demand (decode-on-use).
+    [[nodiscard]]
     SynthResult synthesize_state_half(const std::vector<double>& u, int l,
                                       int m, double h_radial, double rmax,
                                       int n_radial) {
@@ -2634,7 +2566,7 @@ public:
         }
         barrier_compute_to_compute(shot.cb());
         pack_.bind(shot.cb(), pack_set_);
-        vkCmdDispatch(shot.cb(), mul_groups_, 1, 1);
+        pack_.dispatch_1d(shot.cb(), cells_);
         const bool packed = shot.submit_and_wait(*ctx_);
         ctx_->destroy_buffer(&tmp);
         tmp_guard.release();
@@ -2665,15 +2597,8 @@ public:
         dp.n = static_cast<std::uint32_t>(cells_);
         dp.nx = grid_.x.n;
         dp.ny = grid_.y.n;
-        dp.box_min[0] = static_cast<float>(grid_.x.xmin);
-        dp.box_min[1] = static_cast<float>(grid_.y.xmin);
-        dp.box_min[2] = static_cast<float>(grid_.z.xmin);
-        dp.cell_h[0] = static_cast<float>(grid_.x.spacing());
-        dp.cell_h[1] = static_cast<float>(grid_.y.spacing());
-        dp.cell_h[2] = static_cast<float>(grid_.z.spacing());
-        std::memcpy(dipole_ubo_.mapped, &dp, sizeof(dp));
-        vmaFlushAllocation(ctx_->allocator, dipole_ubo_.alloc, 0,
-                           VK_WHOLE_SIZE);
+        dp.box = grid_box();
+        write_ubo(*ctx_, dipole_ubo_, dp);
         // The shared set is re-pointed per call (all submissions fence-wait,
         // so the set is never in flight when rewritten).
         const auto storage = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -2702,16 +2627,17 @@ public:
 
     // ---- orbital-free angular projection --------------------------------
     // Upload the static counting-sort geometry (ses::build_radial_bin_index)
-    // and allocate g_lm[ncomp*nr]. Re-entrant (the relax-table pattern): a
-    // re-call drops the previous buffers and re-points the once-allocated set.
+    // and allocate g_lm[kDepositComps*nr]. Re-entrant (the relax-table pattern):
+    // a re-call drops the previous buffers and re-points the once-allocated set.
+    [[nodiscard]]
     bool set_projection_index(const std::vector<std::uint32_t>& sorted_cell,
                               const std::vector<std::uint32_t>& bin_off,
                               int n_radial, double h_radial, int l_max) {
-        // project_deposit.comp writes ALL kDepositComps (l = 0..5) components
-        // per bin whatever l_max the caller wants to read back, so the buffer
-        // is sized for the kernel, not the request (l_max = 3 on the trap
-        // scene would otherwise overflow it by 20 components x nr on device).
+        // project_deposit.comp writes them ALL per bin; l_max only bounds the
+        // readback.
         constexpr int kDepositComps = 36;
+        static_assert(kDepositComps ==
+                      (ses::kMaxTesseralL + 1) * (ses::kMaxTesseralL + 1));
         if (l_max < 0 || (l_max + 1) * (l_max + 1) > kDepositComps ||
             n_radial <= 0 || !(h_radial > 0.0) || sorted_cell.empty() ||
             bin_off.size() < static_cast<std::size_t>(n_radial) + 1u) {
@@ -2743,7 +2669,7 @@ public:
                                         &next_binoff) ||
             !ctx_->create_device_buffer(glm_bytes, &next_glm) ||
             (proj_ubo_.buf == VK_NULL_HANDLE &&
-             !write_ubo(&proj_ubo_, &pp0, sizeof(pp0)))) {
+             !create_ubo(&proj_ubo_, pp0))) {
             ctx_->destroy_buffer(&next_sorted);
             ctx_->destroy_buffer(&next_binoff);
             ctx_->destroy_buffer(&next_glm);
@@ -2764,11 +2690,8 @@ public:
                         bin_off.size() * sizeof(std::uint32_t))) {
             return false;
         }
-        if (proj_set_ == VK_NULL_HANDLE) {
-            proj_set_ = arena_.allocate(*ctx_, project_.set_layout());
-            if (proj_set_ == VK_NULL_HANDLE) {
-                return false;
-            }
+        if (!ensure_set(proj_set_, project_)) {
+            return false;
         }
         const auto storage = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         arena_.write_buffer(*ctx_, proj_set_, 0, storage, psi_.buf);
@@ -2797,18 +2720,14 @@ public:
         pp.ny = grid_.y.n;
         pp.nr = proj_nr_;
         pp.h_radial = static_cast<float>(proj_h_radial_);
-        pp.box_min[0] = static_cast<float>(grid_.x.xmin);
-        pp.box_min[1] = static_cast<float>(grid_.y.xmin);
-        pp.box_min[2] = static_cast<float>(grid_.z.xmin);
-        pp.cell_h[0] = static_cast<float>(grid_.x.spacing());
-        pp.cell_h[1] = static_cast<float>(grid_.y.spacing());
-        pp.cell_h[2] = static_cast<float>(grid_.z.spacing());
+        pp.box = grid_box();
         pp.dv = static_cast<float>(cell_volume_);
-        std::memcpy(proj_ubo_.mapped, &pp, sizeof(pp));
-        vmaFlushAllocation(ctx_->allocator, proj_ubo_.alloc, 0, VK_WHOLE_SIZE);
+        write_ubo(*ctx_, proj_ubo_, pp);
 
-        const VkDeviceSize glm_bytes =
-            2ull * proj_ncomp_ * proj_nr_ * sizeof(float);
+        const std::size_t glm_floats = std::size_t{2} *
+                                       static_cast<std::size_t>(proj_ncomp_) *
+                                       static_cast<std::size_t>(proj_nr_);
+        const VkDeviceSize glm_bytes = glm_floats * sizeof(float);
         if (!ensure_staging(glm_bytes)) {
             return false;
         }
@@ -2820,7 +2739,7 @@ public:
         if (!shot.begin_compute(*ctx_)) {
             return false;
         }
-        barrier_compute_to_compute(shot.cb());  // see norm_and_peak
+        barrier_compute_to_compute(shot.cb());
         project_.bind(shot.cb(), proj_set_);
         vkCmdDispatch(shot.cb(), static_cast<std::uint32_t>(proj_nr_), 1, 1);
         record_buffer_readback(shot.cb(), glm_buf_, glm_bytes);
@@ -2828,9 +2747,7 @@ public:
         if (!ok) {
             return false;
         }
-        vmaInvalidateAllocation(ctx_->allocator, staging_.alloc, 0,
-                                VK_WHOLE_SIZE);
-        const float* raw = static_cast<const float*>(staging_.mapped);
+        const float* raw = staging_floats(glm_floats).data();
         // Shape once, reuse thereafter (every element is overwritten below);
         // avoids re-allocating the ncomp vectors per projection.
         if (glm_host_.size() != static_cast<std::size_t>(proj_ncomp_) ||
@@ -2852,6 +2769,9 @@ public:
         proj_valid_ = true;
         return true;
     }
+
+    // The last project_psi() succeeded on the current index.
+    [[nodiscard]] bool projection_valid() const { return proj_valid_; }
 
     // <n|psi> raw amplitude = sum_j u_nl[j] g_lm[lm(l,m)][j] (double CPU
     // finish) of the last project_psi(); NaN unless that one succeeded on the
@@ -2876,61 +2796,34 @@ public:
     }
 
     // psi <- s * psi (fp32 drift renormalization). False = psi untouched.
-    bool scale(float s) {
+    [[nodiscard]] bool scale(float s) {
         wait_async();
         const ConjParams sp{static_cast<std::uint32_t>(cells_), s, 0.0f, 0.0f};
-        std::memcpy(scale_ubo_.mapped, &sp, sizeof(sp));
-        vmaFlushAllocation(ctx_->allocator, scale_ubo_.alloc, 0, VK_WHOLE_SIZE);
+        write_ubo(*ctx_, scale_ubo_, sp);
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
             return false;
         }
-        barrier_compute_to_compute(shot.cb());  // see norm_and_peak
+        barrier_compute_to_compute(shot.cb());
         scale_.bind(shot.cb(), scale_set_);
-        vkCmdDispatch(shot.cb(), mul_groups_, 1, 1);
+        scale_.dispatch_1d(shot.cb(), cells_);
         return shot.submit_and_wait(*ctx_);
     }
 
     // Interleaved RG floats, 2 per cell.
-    bool readback(std::vector<float>& out) {
+    [[nodiscard]] bool readback(std::vector<float>& out) {
         wait_async();  // reads psi: never mid-batch
-        OneShot shot;
-        if (!shot.begin_compute(*ctx_)) {
-            return false;
-        }
-        record_buffer_readback(shot.cb(), psi_, field_bytes_);
-        const bool ok = shot.submit_and_wait(*ctx_);
-        if (!ok) {
-            return false;
-        }
-        vmaInvalidateAllocation(ctx_->allocator, staging_.alloc, 0,
-                                VK_WHOLE_SIZE);
-        const float* p = static_cast<const float*>(staging_.mapped);
-        out.assign(p, p + 2 * cells_);
-        return true;
+        return read_floats(psi_, 2 * cells_, out);
     }
 
     // The resident R32 potential (CONTRACT: vkcheck two-center potential values).
-    bool readback_potential(std::vector<float>& out) {
+    [[nodiscard]] bool readback_potential(std::vector<float>& out) {
         wait_async();
-        OneShot shot;
-        if (!shot.begin_compute(*ctx_)) {
-            return false;
-        }
-        record_buffer_readback(shot.cb(), v_buf_, cells_ * sizeof(float));
-        const bool ok = shot.submit_and_wait(*ctx_);
-        if (!ok) {
-            return false;
-        }
-        vmaInvalidateAllocation(ctx_->allocator, staging_.alloc, 0,
-                                VK_WHOLE_SIZE);
-        const float* p = static_cast<const float*>(staging_.mapped);
-        out.assign(p, p + cells_);
-        return true;
+        return read_floats(v_buf_, cells_, out);
     }
 
-    // True once a submit/fence has failed (VK_ERROR_DEVICE_LOST or a 10 s hang):
-    // the GPU path is dead; the director should fall back to the CPU.
+    // Latched: a submit or fence wait (kFenceTimeoutNs) failed, or a batch could
+    // not be recorded. The GPU path is dead; the director falls back to the CPU.
     bool device_lost() const { return ctx_->device_lost; }
 
     void destroy() {
@@ -2965,7 +2858,6 @@ public:
         mirror_project_.destroy(*ctx_);
         unpack_.destroy(*ctx_);
         pack_.destroy(*ctx_);
-        bridge_load_.destroy(*ctx_);
         bridge_store_.destroy(*ctx_);
         flow_vel_k_.destroy(*ctx_);
         project_.destroy(*ctx_);
@@ -2988,7 +2880,6 @@ public:
         norm_.destroy(*ctx_);
         fft_.destroy(*ctx_);
         conj_.destroy(*ctx_);
-        mul_.destroy(*ctx_);
         half_mul_.destroy(*ctx_);
         kin_mul_.destroy(*ctx_);
         relax_kin_mul_.destroy(*ctx_);
@@ -3010,11 +2901,9 @@ public:
         ctx_->destroy_buffer(&relax_kz_);
         ctx_->destroy_buffer(&relax_ky_);
         ctx_->destroy_buffer(&relax_kx_);
-        ctx_->destroy_buffer(&relax_kin_);
         ctx_->destroy_buffer(&relax_half_);
         ctx_->destroy_buffer(&decode_scratch_[1]);
         ctx_->destroy_buffer(&decode_scratch_[0]);
-        ctx_->destroy_buffer(&scratch_bridge_);
         ctx_->destroy_buffer(&bridge_ubo_);
         ctx_->destroy_image(&volume_[1]);
         ctx_->destroy_image(&volume_[0]);
@@ -3033,8 +2922,9 @@ public:
         ctx_->destroy_buffer(&synth_ubo_);
         ctx_->destroy_buffer(&axpy_ubo_);
         ctx_->destroy_buffer(&kick_ubo_);
-        ctx_->destroy_buffer(&shear_ubo_[1]);
-        ctx_->destroy_buffer(&shear_ubo_[0]);
+        for (Buffer& ubo : shear_ubo_) {
+            ctx_->destroy_buffer(&ubo);
+        }
         ctx_->destroy_buffer(&conjA_ubo_);
         ctx_->destroy_buffer(&scale_ubo_);
         ctx_->destroy_buffer(&renorm_);
@@ -3056,7 +2946,7 @@ public:
         ctx_->destroy_buffer(&kinp_ubo_);
         ctx_->destroy_buffer(&damp_buf_);
         ctx_->destroy_buffer(&psi_);
-        reset_lazy_state();  // a second initialize() re-creates from scratch
+        static_cast<EngineSession&>(*this) = EngineSession{};
         ctx_ = nullptr;
     }
 
@@ -3069,74 +2959,6 @@ private:
     static_assert(kGroups <= 256,
                   "norm_finalize.comp folds the partials in ONE 256-lane workgroup");
 
-    // Null the lazily-created descriptor-set handles + the *_ok_ / cache-size
-    // memos after destroy(): the arena that owned the sets is gone, so a
-    // second initialize() on this object must re-allocate and re-wire them
-    // (the `if (set != NULL) return` lazy guards would otherwise bind freed
-    // sets). Eager sets are re-assigned by initialize() regardless; nulling
-    // them too is harmless and keeps this exhaustive.
-    void reset_lazy_state() {
-        for (VkDescriptorSet* s :
-             {&halfv_set_, &fullv_set_, &kin3_set_, &damp_set_, &pd_full_set_,
-              &pd_half_set_, &mcwf_set_, &mc_den_set_, &mc_classify_set_,
-              &mc_scan_set_, &mc_emit_set_, &conj1_set_, &conjN_set_,
-              &norm_set_, &scale_set_, &finalize_set_, &scale_buf_set_,
-              &conjA_set_, &kick_set_,
-              &relax_half_set_, &relax_kin_set_, &relax_kin_1d_set_,
-              &mirror_set_, &tally_set_, &force_set_,
-              &dipole_set_,
-              &proj_set_, &pack_set_, &unpack_set_, &inner_any_set_,
-              &synth_any_set_, &norm_any_set_, &scale_any_set_, &load_set_[0],
-              &load_set_[1], &store_set_[0], &store_set_[1],
-              &flow_vel_set_[0], &flow_vel_set_[1], &fft_set_[0],
-              &fft_set_[1], &fft_set_[2], &shear_set_[0], &shear_set_[1],
-              &tc_pot_set_, &tc_force_set_, &tc_sched_set_}) {
-            *s = VK_NULL_HANDLE;
-        }
-        tc_slots_ = 0;
-        tc_sched_count_ = 0;
-        kick_slots_ = 0;
-        pd_kernel_ok_ = false;
-        fused_relax_ok_ = false;
-        relax_ready_ = false;
-        proj_ok_ = false;
-        proj_valid_ = false;
-        flow_vel_ok_ = false;
-        mcwf_kernel_ok_ = false;
-        mc_kernel_ok_ = false;
-        mirror_kernel_ok_ = false;
-        relax_kin_ok_ = false;
-        weighted_norm_ok_ = false;
-        tally_ready_ = false;
-        mc_buffers_ok_ = false;
-        mc_overflow_warned_ = false;
-        async_pending_ = false;
-        async_bridged_ = false;
-#ifdef SES_HAVE_VKFFT
-        vkfft_failed_ = false;
-#endif
-        mcwf_radial_bytes_ = 0;
-        radial_bytes_ = 0;
-        staging_bytes_ = 0;
-        mc_max_tris_ = 0;
-        mc_nblocks_ = 0;
-        volume_ready_ = false;
-        vol_write_ = 0;
-        vol_display_ = -1;
-        volume_layout_[0] = VK_IMAGE_LAYOUT_UNDEFINED;
-        volume_layout_[1] = VK_IMAGE_LAYOUT_UNDEFINED;
-        flow_vel_layout_[0] = VK_IMAGE_LAYOUT_UNDEFINED;
-        flow_vel_layout_[1] = VK_IMAGE_LAYOUT_UNDEFINED;
-        flow_vel_m_ = 0;
-        flow_b_ = {};
-        use_vkfft_ = true;
-        dtau_ = 0.0;
-        proj_nr_ = 0;
-        proj_ncomp_ = 0;
-        proj_h_radial_ = 0.0;
-        glm_host_.clear();
-    }
-
     struct alignas(16) MulParams {
         std::uint32_t n, p0, p1, p2;
     };
@@ -3148,43 +2970,45 @@ private:
     struct alignas(16) FftParams {
         std::int32_t mod_a, mul_b, mul_c, stride, n_lines, p0, p1, p2;
     };
-    // std140 {uint n; vec2 c}: c aligns to offset 8 (uint + 4 bytes pad).
     struct alignas(16) AxpyParams {
         std::uint32_t n, pad;
-        float cx, cy;
+        float cx, cy;  // std140 vec2
     };
+    static_assert(offsetof(AxpyParams, cx) == 8 && sizeof(AxpyParams) == 16);
     struct alignas(16) KickParams {
         std::uint32_t n;
         std::int32_t nx, ny;
         float theta;
-        float box_min[4];
-        float cell_h[4];
+        GridBox box;
         float axis[4];
     };
-    // std140: n@0, nx@4, ny@8, pad@12, box_min@16, cell_h@32 (dipole.comp).
+    static_assert(offsetof(KickParams, box) == 16 &&
+                  offsetof(KickParams, axis) == 48 && sizeof(KickParams) == 64);
     struct alignas(16) DipoleParams {
         std::uint32_t n;
         std::int32_t nx, ny, pad0;
-        float box_min[4];
-        float cell_h[4];
+        GridBox box;
     };
-    // std140: nx@0, ny@4, nr@8, h_radial@12, box_min@16, cell_h@32, dv@48.
+    static_assert(offsetof(DipoleParams, box) == 16 &&
+                  sizeof(DipoleParams) == 48);
     struct alignas(16) ProjectParams {
         std::int32_t nx, ny, nr;
         float h_radial;
-        float box_min[4];
-        float cell_h[4];
+        GridBox box;
         float dv, pad0, pad1, pad2;
     };
-    // std140: vec4-padded box_min/cell_h at 16/32, matches synth.comp order.
+    static_assert(offsetof(ProjectParams, box) == 16 &&
+                  offsetof(ProjectParams, dv) == 48 &&
+                  sizeof(ProjectParams) == 64);
     struct alignas(16) SynthParams {
         std::uint32_t n;
         std::int32_t nx, ny, l;
-        float box_min[4];
-        float cell_h[4];
+        GridBox box;
         std::int32_t m, n_radial;
         float h_radial, rmax;
     };
+    static_assert(offsetof(SynthParams, box) == 16 &&
+                  offsetof(SynthParams, m) == 48 && sizeof(SynthParams) == 64);
     struct alignas(16) BridgeParams {
         std::int32_t nx, ny, nz, pad;
     };
@@ -3196,8 +3020,10 @@ private:
         float half_b[3];
         float pad0;
     };
-    // std140 all-scalar block (tight 4-byte packing), matches shear.comp;
-    // the trailing pad makes the 16-byte alignment explicit (dodges C4324).
+    static_assert(offsetof(FlowVelParams, box_min) == 32 &&
+                  offsetof(FlowVelParams, half_b) == 48 &&
+                  sizeof(FlowVelParams) == 64);
+    // All-scalar std140 block; the trailing pad dodges C4324.
     struct alignas(16) ShearParams {
         std::uint32_t n;
         std::int32_t nx, ny, nz;
@@ -3205,93 +3031,104 @@ private:
         float kscale, cmin, ch, coeff;
         float pad0;
     };
+    static_assert(offsetof(ShearParams, kscale) == 28 &&
+                  sizeof(ShearParams) == 48);
     struct alignas(16) MirrorParams {
         std::uint32_t n;
         std::int32_t nx, ny, nz;
         std::int32_t sx, sy, sz, pad0;
     };
+    static_assert(sizeof(MirrorParams) == 32);
 
-    // Emits the compute-to-compute hazard edge before every dispatch except
-    // the first of a command buffer (prior submissions are fence-complete).
+    GridBox grid_box() const {
+        return {{static_cast<float>(grid_.x.xmin),
+                 static_cast<float>(grid_.y.xmin),
+                 static_cast<float>(grid_.z.xmin), 0.0f},
+                {static_cast<float>(grid_.x.spacing()),
+                 static_cast<float>(grid_.y.spacing()),
+                 static_cast<float>(grid_.z.spacing()), 0.0f}};
+    }
+
+    // Emits the compute-to-compute hazard edge between dispatches. A fresh
+    // command buffer owes none: prior submissions are fence-complete, so the
+    // leading barrier some one-shots record is belt and braces.
     struct Recorder {
         VkCommandBuffer cb;
-        bool first;
-        // `first` doubles as "the next dispatch needs no hazard barrier";
-        // name both directions so call sites read as intent, not state pokes.
-        void mark_barrier_emitted() { first = true; }
-        void require_barrier() { first = false; }
+        bool barrier_pending = false;
+        void mark_barrier_emitted() { barrier_pending = false; }
+        void barrier_if_pending() {
+            if (barrier_pending) {
+                barrier_compute_to_compute(cb);
+            }
+        }
         void dispatch(const Kernel& k, VkDescriptorSet set,
                       std::uint32_t groups) {
-            if (!first) {
-                barrier_compute_to_compute(cb);
-            }
-            first = false;
+            barrier_if_pending();
             k.bind(cb, set);
             vkCmdDispatch(cb, groups, 1, 1);
+            barrier_pending = true;
         }
-        void dispatch_dyn(const Kernel& k, VkDescriptorSet set,
-                          std::uint32_t groups, std::uint32_t offset) {
-            if (!first) {
-                barrier_compute_to_compute(cb);
-            }
-            first = false;
+        void dispatch_1d(const Kernel& k, VkDescriptorSet set, std::uint64_t n) {
+            barrier_if_pending();
+            k.bind(cb, set);
+            k.dispatch_1d(cb, n);
+            barrier_pending = true;
+        }
+        void dispatch_1d_dyn(const Kernel& k, VkDescriptorSet set,
+                             std::uint64_t n, std::uint32_t offset) {
+            barrier_if_pending();
             k.bind(cb, set, offset);
-            vkCmdDispatch(cb, groups, 1, 1);
+            k.dispatch_1d(cb, n);
+            barrier_pending = true;
         }
     };
 
-    static std::vector<float> to_rg32f(
-        const std::vector<std::complex<double>>& src) {
-        std::vector<float> out(2 * src.size());
-        if (src.size() >= 4096 &&
-            src.size() <= static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-            ses::parallel_for(static_cast<int>(src.size()), [&](int i) {
-                const std::size_t idx = static_cast<std::size_t>(i);
-                out[2 * idx] = static_cast<float>(src[idx].real());
-                out[2 * idx + 1] = static_cast<float>(src[idx].imag());
+    // body(i) for i in [0, n), threaded from kParallelNarrowMin up.
+    static constexpr std::size_t kParallelNarrowMin = 4096;
+    template <class Body>
+    static void for_each_index(std::size_t n, const Body& body) {
+        if (n >= kParallelNarrowMin &&
+            n <= static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+            ses::parallel_for(static_cast<int>(n), [&body](int i) {
+                body(static_cast<std::size_t>(i));
             });
-            return out;
+            return;
         }
-        for (std::size_t i = 0; i < src.size(); ++i) {
-            out[2 * i] = static_cast<float>(src[i].real());
-            out[2 * i + 1] = static_cast<float>(src[i].imag());
+        for (std::size_t i = 0; i < n; ++i) {
+            body(i);
         }
-        return out;
     }
 
-    static std::vector<float> to_f32(const std::vector<double>& src) {
-        std::vector<float> out(src.size());
-        if (src.size() >= 4096 &&
-            src.size() <= static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-            ses::parallel_for(static_cast<int>(src.size()), [&](int i) {
-                const std::size_t idx = static_cast<std::size_t>(i);
-                out[idx] = static_cast<float>(src[idx]);
-            });
-            return out;
-        }
-        for (std::size_t i = 0; i < src.size(); ++i) {
-            out[i] = static_cast<float>(src[i]);
-        }
-        return out;
-    }
-
-    bool write_ubo(Buffer* ubo, const void* data, std::size_t size) {
+    template <typename T>
+    [[nodiscard]] bool create_ubo(Buffer* ubo, const T& params) {
         Buffer next{};
-        if (!ctx_->create_host_buffer(size, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                                      &next)) {
+        if (!ctx_->create_host_buffer(
+                sizeof(T), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &next)) {
             return false;
         }
-        std::memcpy(next.mapped, data, size);
-        vmaFlushAllocation(ctx_->allocator, next.alloc, 0, VK_WHOLE_SIZE);
+        write_ubo(*ctx_, next, params);
         ctx_->destroy_buffer(ubo);
         *ubo = next;
         return true;
     }
 
-    VkDescriptorSet make_damp_set(VkBuffer table) {
-        VkDescriptorSet set = arena_.allocate(*ctx_, damp_.set_layout());
+    // Create-once pieces of the lazy ensure_*() builders: a retry after a
+    // partial failure makes only what is missing (the arena cannot free a set).
+    bool ensure_buffer(Buffer& buf, VkDeviceSize bytes) {
+        return buf.buf != VK_NULL_HANDLE ||
+               ctx_->create_device_buffer(bytes, &buf);
+    }
+    bool ensure_set(VkDescriptorSet& set, const Kernel& k) {
         if (set == VK_NULL_HANDLE) {
-            return set;
+            set = arena_.allocate(*ctx_, k.set_layout());
+        }
+        return set != VK_NULL_HANDLE;
+    }
+
+    // (Re)point a damp_mul set at `table`; the caller is fence-idle.
+    bool wire_damp_set(VkDescriptorSet& set, VkBuffer table) {
+        if (!ensure_set(set, damp_)) {
+            return false;
         }
         arena_.write_buffer(*ctx_, set, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                             psi_.buf);
@@ -3299,7 +3136,7 @@ private:
                             table);
         arena_.write_buffer(*ctx_, set, 2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                             muln_ubo_.buf, sizeof(MulParams));
-        return set;
+        return true;
     }
 
     VkDescriptorSet make_unary_set(const Kernel& k, const Buffer& ubo,
@@ -3338,42 +3175,20 @@ private:
         if (src.size() != cells_) {
             return false;  // a larger src would copy past dst
         }
-        return upload_staged(
-            dst, field_bytes_, [&src](float* out) {
-                if (src.size() >= 4096 &&
-                    src.size() <=
-                        static_cast<std::size_t>(
-                            std::numeric_limits<int>::max())) {
-                    ses::parallel_for(static_cast<int>(src.size()), [&](int i) {
-                        const std::size_t idx = static_cast<std::size_t>(i);
-                        out[2 * idx] = static_cast<float>(src[idx].real());
-                        out[2 * idx + 1] = static_cast<float>(src[idx].imag());
-                    });
-                    return;
-                }
-                for (std::size_t i = 0; i < src.size(); ++i) {
-                    out[2 * i] = static_cast<float>(src[i].real());
-                    out[2 * i + 1] = static_cast<float>(src[i].imag());
-                }
+        return upload_staged(dst, field_bytes_, [&src](float* out) {
+            for_each_index(src.size(), [&src, out](std::size_t i) {
+                out[2 * i] = static_cast<float>(src[i].real());
+                out[2 * i + 1] = static_cast<float>(src[i].imag());
             });
+        });
     }
 
     bool upload_f64_as_f32(Buffer& dst, const std::vector<double>& src) {
         return upload_staged(
             dst, src.size() * sizeof(float), [&src](float* out) {
-                if (src.size() >= 4096 &&
-                    src.size() <=
-                        static_cast<std::size_t>(
-                            std::numeric_limits<int>::max())) {
-                    ses::parallel_for(static_cast<int>(src.size()), [&](int i) {
-                        const std::size_t idx = static_cast<std::size_t>(i);
-                        out[idx] = static_cast<float>(src[idx]);
-                    });
-                    return;
-                }
-                for (std::size_t i = 0; i < src.size(); ++i) {
+                for_each_index(src.size(), [&src, out](std::size_t i) {
                     out[i] = static_cast<float>(src[i]);
-                }
+                });
             });
     }
 
@@ -3423,6 +3238,31 @@ private:
         vkCmdCopyBuffer(cb, src.buf, staging_.buf, 1, &down);
         barrier_transfer_to_host(cb);
     }
+    // The first `count` floats a fenced readback left in staging_.
+    std::span<const float> staging_floats(std::size_t count) {
+        vmaInvalidateAllocation(ctx_->allocator, staging_.alloc, 0,
+                                count * sizeof(float));
+        return {static_cast<const float*>(staging_.mapped), count};
+    }
+    // One fenced submission: out <- the first `count` floats of src.
+    bool read_floats(const Buffer& src, std::size_t count,
+                     std::vector<float>& out) {
+        const VkDeviceSize bytes = count * sizeof(float);
+        if (!ensure_staging(bytes)) {
+            return false;
+        }
+        OneShot shot;
+        if (!shot.begin_compute(*ctx_)) {
+            return false;
+        }
+        record_buffer_readback(shot.cb(), src, bytes);
+        if (!shot.submit_and_wait(*ctx_)) {
+            return false;
+        }
+        const std::span<const float> p = staging_floats(count);
+        out.assign(p.begin(), p.end());
+        return true;
+    }
     void record_partials_readback(VkCommandBuffer cb) {
         record_buffer_readback(cb, partials_, 2 * kGroups * sizeof(float));
     }
@@ -3430,37 +3270,27 @@ private:
     // ---- two-center (rotor) plumbing ----
     struct alignas(16) TwoCenterParams {
         std::uint32_t n, nx, ny, nz;
-        float box_min[4];
-        float cell_h[4];  // xyz, w = h
-        float c1[4];      // xyz, w = Z
-        float c2[4];      // xyz, w unused
-        float misc[4];    // unused (layout kept)
+        GridBox box;    // cell_h.w = h
+        float c1[4];    // xyz, w = Z
+        float c2[4];    // xyz, w unused
+        float misc[4];  // unused (layout kept)
     };
+    static_assert(offsetof(TwoCenterParams, box) == 16 &&
+                  offsetof(TwoCenterParams, c1) == 48 &&
+                  sizeof(TwoCenterParams) == 96);
 
     // Lazy: UBO + partials + the two sets; only rotor scenes pay.
     bool ensure_two_center() {
         if (tc_pot_set_ != VK_NULL_HANDLE) {
             return true;
         }
-        // Each piece is created once (a retry after a partial failure must not
-        // re-create, i.e. leak, what already succeeded); tc_pot_set_ is the
-        // ready flag, so it comes last.
+        // tc_pot_set_ is the ready flag: last.
         const TwoCenterParams zero{};
         if ((tc_ubo_.buf == VK_NULL_HANDLE &&
-             !write_ubo(&tc_ubo_, &zero, sizeof(zero))) ||
-            (tc_partials_.buf == VK_NULL_HANDLE &&
-             !ctx_->create_device_buffer(8 * kGroups * sizeof(float),
-                                         &tc_partials_))) {
-            return false;
-        }
-        if (tc_force_set_ == VK_NULL_HANDLE) {
-            tc_force_set_ = arena_.allocate(*ctx_, tc_force_k_.set_layout());
-            if (tc_force_set_ == VK_NULL_HANDLE) {
-                return false;
-            }
-        }
-        tc_pot_set_ = arena_.allocate(*ctx_, two_center_k_.set_layout());
-        if (tc_pot_set_ == VK_NULL_HANDLE) {
+             !create_ubo(&tc_ubo_, zero)) ||
+            !ensure_buffer(tc_partials_, 8 * kGroups * sizeof(float)) ||
+            !ensure_set(tc_force_set_, tc_force_k_) ||
+            !ensure_set(tc_pot_set_, two_center_k_)) {
             return false;
         }
         const auto storage = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -3517,36 +3347,23 @@ private:
     // (ses::regularized_coulomb_potential: h = x spacing).
     void stage_two_center(double R, ses::Vec3d n) {
         const TwoCenterParams p = two_center_params(R, n);
-        std::memcpy(tc_ubo_.mapped, &p, sizeof(p));
-        vmaFlushAllocation(ctx_->allocator, tc_ubo_.alloc, 0, VK_WHOLE_SIZE);
+        write_ubo(*ctx_, tc_ubo_, p);
     }
 
     TwoCenterParams two_center_params(double R, ses::Vec3d n) const {
-        const double h = grid_.x.spacing();
         const ses::Vec3d c1 = (0.5 * R) * n;
         const ses::Vec3d c2 = (-0.5 * R) * n;
-        TwoCenterParams p{};
-        p.n = static_cast<std::uint32_t>(cells_);
-        p.nx = static_cast<std::uint32_t>(grid_.x.n);
-        p.ny = static_cast<std::uint32_t>(grid_.y.n);
-        p.nz = static_cast<std::uint32_t>(grid_.z.n);
-        const float bm[4] = {static_cast<float>(grid_.x.xmin),
-                             static_cast<float>(grid_.y.xmin),
-                             static_cast<float>(grid_.z.xmin), 0.0f};
-        const float ch[4] = {static_cast<float>(grid_.x.spacing()),
-                             static_cast<float>(grid_.y.spacing()),
-                             static_cast<float>(grid_.z.spacing()),
-                             static_cast<float>(h)};
-        const float k1[4] = {static_cast<float>(c1.x), static_cast<float>(c1.y),
-                             static_cast<float>(c1.z), 1.0f};
-        const float k2[4] = {static_cast<float>(c2.x), static_cast<float>(c2.y),
-                             static_cast<float>(c2.z), 0.0f};
-        const float ms[4] = {0.0f, 0.0f, 0.0f, 0.0f};  // layout kept, unread
-        std::memcpy(p.box_min, bm, sizeof(bm));
-        std::memcpy(p.cell_h, ch, sizeof(ch));
-        std::memcpy(p.c1, k1, sizeof(k1));
-        std::memcpy(p.c2, k2, sizeof(k2));
-        std::memcpy(p.misc, ms, sizeof(ms));
+        TwoCenterParams p{static_cast<std::uint32_t>(cells_),
+                          static_cast<std::uint32_t>(grid_.x.n),
+                          static_cast<std::uint32_t>(grid_.y.n),
+                          static_cast<std::uint32_t>(grid_.z.n),
+                          grid_box(),
+                          {static_cast<float>(c1.x), static_cast<float>(c1.y),
+                           static_cast<float>(c1.z), 1.0f},
+                          {static_cast<float>(c2.x), static_cast<float>(c2.y),
+                           static_cast<float>(c2.z), 0.0f},
+                          {}};
+        p.box.cell_h[3] = static_cast<float>(grid_.x.spacing());
         return p;
     }
 
@@ -3554,9 +3371,7 @@ private:
     // out[c] = sum_g staging[stride*g + c], c < ncomp. Fixed g-ascending
     // order per accumulator (bitwise deterministic).
     void sum_partials(std::uint32_t stride, std::uint32_t ncomp, double* out) {
-        vmaInvalidateAllocation(ctx_->allocator, staging_.alloc, 0,
-                                VK_WHOLE_SIZE);
-        const float* p = static_cast<const float*>(staging_.mapped);
+        const float* p = staging_floats(std::size_t{stride} * kGroups).data();
         for (std::uint32_t c = 0; c < ncomp; ++c) {
             out[c] = 0.0;
         }
@@ -3568,16 +3383,17 @@ private:
     }
 
     // Norm-reduction finish: {sum of p[2g], max of p[2g+1]}. RAW -- no dV.
-    NormPeak sum_norm_partials() {
-        vmaInvalidateAllocation(ctx_->allocator, staging_.alloc, 0,
-                                VK_WHOLE_SIZE);
-        const float* p = static_cast<const float*>(staging_.mapped);
+    static NormPeak fold_norm_partials(const float* p) {
         NormPeak np;
         for (std::uint32_t g = 0; g < kGroups; ++g) {
             np.sum += p[2 * g];
             np.peak = std::max(np.peak, static_cast<double>(p[2 * g + 1]));
         }
         return np;
+    }
+    NormPeak sum_norm_partials() {
+        return fold_norm_partials(
+            staging_floats(std::size_t{2} * kGroups).data());
     }
 
     // Timestamp delta -> milliseconds, wrap-masked to the queue's valid bits.
@@ -3655,8 +3471,7 @@ private:
             return false;  // synth.comp reads u[0, n_radial) unchecked
         }
         wait_async();
-        const std::vector<float> uf = to_f32(u);
-        const VkDeviceSize rbytes = uf.size() * sizeof(float);
+        const VkDeviceSize rbytes = u.size() * sizeof(float);
         if (radial_buf_.buf == VK_NULL_HANDLE || radial_bytes_ != rbytes) {
             Buffer next_radial{};
             if (!ctx_->create_device_buffer(rbytes, &next_radial)) {
@@ -3667,7 +3482,7 @@ private:
             radial_buf_ = next_radial;
             radial_bytes_ = rbytes;
         }
-        if (!upload_raw(radial_buf_, uf.data(), rbytes)) {
+        if (!upload_f64_as_f32(radial_buf_, u)) {
             return false;
         }
 
@@ -3680,14 +3495,8 @@ private:
         sp.n_radial = n_radial;
         sp.h_radial = static_cast<float>(h_radial);
         sp.rmax = static_cast<float>(rmax);
-        sp.box_min[0] = static_cast<float>(grid_.x.xmin);
-        sp.box_min[1] = static_cast<float>(grid_.y.xmin);
-        sp.box_min[2] = static_cast<float>(grid_.z.xmin);
-        sp.cell_h[0] = static_cast<float>(grid_.x.spacing());
-        sp.cell_h[1] = static_cast<float>(grid_.y.spacing());
-        sp.cell_h[2] = static_cast<float>(grid_.z.spacing());
-        std::memcpy(synth_ubo_.mapped, &sp, sizeof(sp));
-        vmaFlushAllocation(ctx_->allocator, synth_ubo_.alloc, 0, VK_WHOLE_SIZE);
+        sp.box = grid_box();
+        write_ubo(*ctx_, synth_ubo_, sp);
 
         const auto storage = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         arena_.write_buffer(*ctx_, synth_any_set_, 0, storage, out.buf);
@@ -3701,7 +3510,7 @@ private:
             return false;
         }
         synth_.bind(shot.cb(), synth_any_set_);
-        vkCmdDispatch(shot.cb(), mul_groups_, 1, 1);
+        synth_.dispatch_1d(shot.cb(), cells_);
         const bool ok = shot.submit_and_wait(*ctx_);
         if (!ok) {
             return false;  // unsynthesized buffer: do not report fake stats
@@ -3721,12 +3530,7 @@ private:
     }
 
     // Grid normalization of `buf` via the re-pointed any-target norm/scale
-    // sets. Returns {pre-normalization grid norm (x dV), raw peak density,
-    // ok}. Each submit opens with a compute barrier, the norm_and_peak idiom:
-    // an explicit dependency on the earlier synth / norm submissions (their
-    // fence wait + this vkQueueSubmit already order and expose them, so it is
-    // belt-and-braces). Host reads of the partials go through
-    // record_partials_readback's host barrier + invalidate.
+    // sets. Returns {pre-normalization grid norm (x dV), raw peak density, ok}.
     NormPeak normalize_buffer(Buffer& buf) {
         NormPeak np;
         const auto storage = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -3739,7 +3543,7 @@ private:
         if (!shot.begin_compute(*ctx_)) {
             return np;
         }
-        barrier_compute_to_compute(shot.cb());  // synth write -> norm read
+        barrier_compute_to_compute(shot.cb());
         norm_.bind(shot.cb(), norm_any_set_);
         vkCmdDispatch(shot.cb(), kGroups, 1, 1);
         record_partials_readback(shot.cb());
@@ -3756,8 +3560,7 @@ private:
         const ConjParams sp{static_cast<std::uint32_t>(cells_),
                             static_cast<float>(1.0 / std::sqrt(np.sum)), 0.0f,
                             0.0f};
-        std::memcpy(scale_ubo_.mapped, &sp, sizeof(sp));
-        vmaFlushAllocation(ctx_->allocator, scale_ubo_.alloc, 0, VK_WHOLE_SIZE);
+        write_ubo(*ctx_, scale_ubo_, sp);
         arena_.write_buffer(*ctx_, scale_any_set_, 0, storage, buf.buf);
         arena_.write_buffer(*ctx_, scale_any_set_, 1,
                             VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, scale_ubo_.buf,
@@ -3766,9 +3569,9 @@ private:
         if (!s2.begin_compute(*ctx_)) {
             return np;
         }
-        barrier_compute_to_compute(s2.cb());  // norm read -> scale write
+        barrier_compute_to_compute(s2.cb());
         scale_.bind(s2.cb(), scale_any_set_);
-        vkCmdDispatch(s2.cb(), mul_groups_, 1, 1);
+        scale_.dispatch_1d(s2.cb(), cells_);
         np.ok = s2.submit_and_wait(*ctx_);
         return np;
     }
@@ -3814,24 +3617,16 @@ private:
         return false;
     }
 
-    // Lazily create the RG16F volume + the store side of the bridge: one
-    // submission transitions UNDEFINED -> GENERAL for the compute stores
-    // (write_psi_to_volume owns the GENERAL <-> SHADER_READ_ONLY round-trip
-    // from then on). fp16 is DISPLAY-ONLY: physics stays in the fp32 psi
-    // SSBO; the texture units convert fp16 texels to fp32 on sample, so
-    // half the raymarch/occupancy/shadow traffic costs no shader math.
+    // Lazily create both ping-pong RG16F display volumes, their velocity
+    // companions and the store sets; one submit UNDEFINED -> GENERAL, the
+    // transition_*() memos track the layout from then on. fp16 is DISPLAY-ONLY:
+    // physics stays in the fp32 psi SSBO.
     bool ensure_volume() {
         if (volume_ready_) {
             return true;
         }
-        const auto has_set = [this](VkDescriptorSet& set, const Kernel& k) {
-            if (set == VK_NULL_HANDLE) {
-                set = arena_.allocate(*ctx_, k.set_layout());
-            }
-            return set != VK_NULL_HANDLE;
-        };
         const BridgeParams bp{grid_.x.n, grid_.y.n, grid_.z.n, 0};
-        if (!write_ubo(&bridge_ubo_, &bp, sizeof(bp))) {
+        if (!create_ubo(&bridge_ubo_, bp)) {
             return fail_volume();
         }
         for (int i = 0; i < 2; ++i) {
@@ -3843,7 +3638,7 @@ private:
                     &volume_[i], /*share_across_queues=*/true)) {
                 return fail_volume();
             }
-            if (!has_set(store_set_[i], bridge_store_)) {
+            if (!ensure_set(store_set_[i], bridge_store_)) {
                 return fail_volume();
             }
             arena_.write_buffer(*ctx_, store_set_[i], 0,
@@ -3857,7 +3652,7 @@ private:
         if (flow_vel_ok_) {
             flow_vel_m_ = std::min(kFlowVelMaxDim, n_);
             const FlowVelParams fvp = flow_vel_params();
-            if (!write_ubo(&flow_vel_ubo_, &fvp, sizeof(fvp))) {
+            if (!create_ubo(&flow_vel_ubo_, fvp)) {
                 return fail_volume();
             }
             for (int i = 0; i < 2; ++i) {
@@ -3870,7 +3665,7 @@ private:
                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
                     return fail_volume();
                 }
-                if (!has_set(flow_vel_set_[i], flow_vel_k_)) {
+                if (!ensure_set(flow_vel_set_[i], flow_vel_k_)) {
                     return fail_volume();
                 }
                 arena_.write_buffer(*ctx_, flow_vel_set_[i], 0,
@@ -4001,28 +3796,16 @@ private:
 
     // Lazily build the fp16 codec resources: two decode scratch buffers (a
     // 2-fp16-operand dipole needs both) + the shared re-pointed sets.
-    // Partial failure unwinds fully (no memo stands), so a retry cannot leak
-    // scratch buffers or duplicate arena sets.
     bool ensure_fp16() {
         if (pack_set_ != VK_NULL_HANDLE) {
             return true;
         }
-        if (!ctx_->create_device_buffer(field_bytes_, &decode_scratch_[0]) ||
-            !ctx_->create_device_buffer(field_bytes_, &decode_scratch_[1])) {
-            ctx_->destroy_buffer(&decode_scratch_[0]);
-            ctx_->destroy_buffer(&decode_scratch_[1]);
-            return false;
-        }
-        pack_set_ = arena_.allocate(*ctx_, pack_.set_layout());
-        unpack_set_ = arena_.allocate(*ctx_, unpack_.set_layout());
-        inner_any_set_ = arena_.allocate(*ctx_, inner_.set_layout());
-        if (pack_set_ == VK_NULL_HANDLE || unpack_set_ == VK_NULL_HANDLE ||
-            inner_any_set_ == VK_NULL_HANDLE) {
-            ctx_->destroy_buffer(&decode_scratch_[0]);
-            ctx_->destroy_buffer(&decode_scratch_[1]);
-            pack_set_ = VK_NULL_HANDLE;
-            unpack_set_ = VK_NULL_HANDLE;
-            inner_any_set_ = VK_NULL_HANDLE;
+        // pack_set_ is the ready flag: last.
+        if (!ensure_buffer(decode_scratch_[0], field_bytes_) ||
+            !ensure_buffer(decode_scratch_[1], field_bytes_) ||
+            !ensure_set(unpack_set_, unpack_) ||
+            !ensure_set(inner_any_set_, inner_) ||
+            !ensure_set(pack_set_, pack_)) {
             return false;
         }
         const auto uniform = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
@@ -4052,7 +3835,7 @@ private:
         }
         barrier_compute_to_compute(shot.cb());
         unpack_.bind(shot.cb(), unpack_set_);
-        vkCmdDispatch(shot.cb(), mul_groups_, 1, 1);
+        unpack_.dispatch_1d(shot.cb(), cells_);
         const bool ok = shot.submit_and_wait(*ctx_);
         if (!ok) {
             return VK_NULL_HANDLE;  // scratch holds stale content
@@ -4066,15 +3849,11 @@ private:
             return true;
         }
         const DipoleParams dp0{};
-        if ((dipole_partials_.buf == VK_NULL_HANDLE &&
-             !ctx_->create_device_buffer(6 * kGroups * sizeof(float),
-                                         &dipole_partials_)) ||
+        // dipole_set_ is the ready flag: last.
+        if (!ensure_buffer(dipole_partials_, 6 * kGroups * sizeof(float)) ||
             (dipole_ubo_.buf == VK_NULL_HANDLE &&
-             !write_ubo(&dipole_ubo_, &dp0, sizeof(dp0)))) {
-            return false;  // a retry re-creates only what is still missing
-        }
-        dipole_set_ = arena_.allocate(*ctx_, dipole_.set_layout());
-        if (dipole_set_ == VK_NULL_HANDLE) {
+             !create_ubo(&dipole_ubo_, dp0)) ||
+            !ensure_set(dipole_set_, dipole_)) {
             return false;
         }
         arena_.write_buffer(*ctx_, dipole_set_, 1,
@@ -4114,14 +3893,13 @@ private:
         }
         const AxpyParams ap{static_cast<std::uint32_t>(cells_), 0,
                             static_cast<float>(cre), static_cast<float>(cim)};
-        std::memcpy(axpy_ubo_.mapped, &ap, sizeof(ap));
-        vmaFlushAllocation(ctx_->allocator, axpy_ubo_.alloc, 0, VK_WHOLE_SIZE);
+        write_ubo(*ctx_, axpy_ubo_, ap);
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
             return false;
         }
         axpy_.bind(shot.cb(), st->axpy_set);
-        vkCmdDispatch(shot.cb(), mul_groups_, 1, 1);
+        axpy_.dispatch_1d(shot.cb(), cells_);
         return shot.submit_and_wait(*ctx_);
     }
 
@@ -4164,25 +3942,13 @@ private:
         return scale(static_cast<float>(inv)) ? stats : RelaxStats{};
     }
 
-    // Fused-path stat finish: the GPU already computed inv and rescaled
-    // psi, so this only distills the double-precision energy/peak diagnostic
-    // from the (pre-scale) partials in staging -- no host scale submit.
-    RelaxStats finish_renorm_stats_only() {
-        return compute_relax_stats(sum_norm_partials());
-    }
-
     KickParams make_kick_params(const ses::Vec3d& axis, double theta) const {
         KickParams kp{};
         kp.n = static_cast<std::uint32_t>(cells_);
         kp.nx = grid_.x.n;
         kp.ny = grid_.y.n;
         kp.theta = static_cast<float>(theta);
-        kp.box_min[0] = static_cast<float>(grid_.x.xmin);
-        kp.box_min[1] = static_cast<float>(grid_.y.xmin);
-        kp.box_min[2] = static_cast<float>(grid_.z.xmin);
-        kp.cell_h[0] = static_cast<float>(grid_.x.spacing());
-        kp.cell_h[1] = static_cast<float>(grid_.y.spacing());
-        kp.cell_h[2] = static_cast<float>(grid_.z.spacing());
+        kp.box = grid_box();
         kp.axis[0] = static_cast<float>(axis.x);
         kp.axis[1] = static_cast<float>(axis.y);
         kp.axis[2] = static_cast<float>(axis.z);
@@ -4237,86 +4003,81 @@ private:
         return sp;
     }
 
-    // Stage the two shear UBOs a three-shear rotation about the axis
-    // perpendicular to (b, c) needs: set0 = (b, c, -tan(theta/2)) used twice,
-    // set1 = (c, b, sin(theta)).
-    void stage_rotation_ubos(int b, int c, double theta) {
-        const double t = std::tan(0.5 * theta);
-        const double sn = std::sin(theta);
-        const ShearParams s0 = make_shear_params(b, c, -t);
-        const ShearParams s1 = make_shear_params(c, b, sn);
-        std::memcpy(shear_ubo_[0].mapped, &s0, sizeof(s0));
-        std::memcpy(shear_ubo_[1].mapped, &s1, sizeof(s1));
-        vmaFlushAllocation(ctx_->allocator, shear_ubo_[0].alloc, 0,
-                           VK_WHOLE_SIZE);
-        vmaFlushAllocation(ctx_->allocator, shear_ubo_[1].alloc, 0,
-                           VK_WHOLE_SIZE);
+    // Staged rotation angles of one submission: theta, and its double where two
+    // steps meet. Each owns two shear slots.
+    enum class Turn : int { Single = 0, Double = 1 };
+    static constexpr int shear_slot(Turn turn, int which) {
+        return 2 * static_cast<int>(turn) + which;
     }
 
-    // One staged shear: FFT along freq_axis, phase-shift (shear_set_[which]),
+    // Stage the two shear UBOs a three-shear rotation about the axis
+    // perpendicular to (b, c) needs: slot 0 = (b, c, -tan(theta/2)) used twice,
+    // slot 1 = (c, b, sin(theta)).
+    void stage_rotation_ubos(Turn turn, int b, int c, double theta) {
+        const double t = std::tan(0.5 * theta);
+        const double sn = std::sin(theta);
+        const ShearParams sp[2] = {make_shear_params(b, c, -t),
+                                   make_shear_params(c, b, sn)};
+        for (int which = 0; which < 2; ++which) {
+            write_ubo(*ctx_, shear_ubo_[shear_slot(turn, which)], sp[which]);
+        }
+    }
+
+    // One staged shear: FFT along freq_axis, phase-shift (shear_set_[slot]),
     // then the inverse FFT along that axis (conj -> FFT -> conj/n).
-    void record_shear(Recorder& r, int which, int freq_axis) {
+    void record_shear(Recorder& r, int slot, int freq_axis) {
         const std::uint32_t nn = fft_lines_[freq_axis];
         if (nn == 0) {
             return;  // length-1 axis: k = 0 only, the shear is the identity
         }
         r.dispatch(fft_, fft_set_[freq_axis], nn);
-        r.dispatch(shear_, shear_set_[which], mul_groups_);
-        r.dispatch(conj_, conj1_set_, mul_groups_);
+        r.dispatch_1d(shear_, shear_set_[slot], cells_);
+        r.dispatch_1d(conj_, conj1_set_, cells_);
         r.dispatch(fft_, fft_set_[freq_axis], nn);
-        r.dispatch(conj_, conjA_set_, mul_groups_);
+        r.dispatch_1d(conj_, conjA_set_, cells_);
     }
 
-    // One full three-shear rotation (set0 on b, set1 on c, set0 on b).
-    void record_rotation(Recorder& r, int b, int c) {
-        record_shear(r, 0, b);
-        record_shear(r, 1, c);
-        record_shear(r, 0, b);
+    // One full three-shear rotation (slot 0 on b, slot 1 on c, slot 0 on b).
+    void record_rotation(Recorder& r, Turn turn, int b, int c) {
+        record_shear(r, shear_slot(turn, 0), b);
+        record_shear(r, shear_slot(turn, 1), c);
+        record_shear(r, shear_slot(turn, 0), b);
     }
 
-    // FFT . kin . IFFT -- the kinetic body of one Strang step; the potential
-    // kicks around it are recorded by the caller (step()'s fused batching).
-    void record_kin_body(Recorder& r) {
+    enum class FftDirection : int { Forward = -1, Inverse = 1 };  // VkFFTAppend
+
+    // FFT . kin . IFFT. VkFFT: two whole-3D blocks, the inverse carrying 1/N;
+    // else line FFTs with inverse = conj . FFT . conj/N.
+    void record_kin_body(Recorder& r, const Kernel& kin_k,
+                         VkDescriptorSet kin_set) {
 #ifdef SES_HAVE_VKFFT
         if (vkfft_active()) {
-            record_vkfft(r, -1);  // forward
-            r.dispatch(kin_mul_, kin3_set_, mul_groups_);
-            record_vkfft(r, 1);   // inverse, normalized 1/N by the plan
+            record_vkfft(r, FftDirection::Forward);
+            r.dispatch_1d(kin_k, kin_set, cells_);
+            record_vkfft(r, FftDirection::Inverse);
             return;
         }
 #endif
         fft3(r);
-        r.dispatch(kin_mul_, kin3_set_, mul_groups_);
-        r.dispatch(conj_, conj1_set_, mul_groups_);
+        r.dispatch_1d(kin_k, kin_set, cells_);
+        r.dispatch_1d(conj_, conj1_set_, cells_);
         fft3(r);
-        r.dispatch(conj_, conjN_set_, mul_groups_);
+        r.dispatch_1d(conj_, conjN_set_, cells_);
     }
 
-    // halfV . IFFT . kin . FFT . halfV. With VkFFT active the two whole-3D
-    // transforms are single VkFFTAppend blocks (coalesced transposes; the
-    // inverse carries the 1/N normalize), replacing six line-FFT dispatches
-    // and both conj-scale dispatches. Else the hand-rolled chain (the
-    // inverse FFT = conj . FFT . conj/N), barriers explicit either way.
+    // halfV . IFFT . kin . FFT . halfV
     void run_step_body(Recorder& r, const Kernel& half_k,
                        VkDescriptorSet half_set, const Kernel& kin_k,
                        VkDescriptorSet kin_set) {
-#ifdef SES_HAVE_VKFFT
-        if (vkfft_active()) {
-            r.dispatch(half_k, half_set, mul_groups_);
-            record_vkfft(r, -1);  // forward
-            r.dispatch(kin_k, kin_set, mul_groups_);
-            record_vkfft(r, 1);   // inverse, normalized 1/N by the plan
-            r.dispatch(half_k, half_set, mul_groups_);
-            return;
-        }
-#endif
-        r.dispatch(half_k, half_set, mul_groups_);
-        fft3(r);
-        r.dispatch(kin_k, kin_set, mul_groups_);
-        r.dispatch(conj_, conj1_set_, mul_groups_);
-        fft3(r);
-        r.dispatch(conj_, conjN_set_, mul_groups_);
-        r.dispatch(half_k, half_set, mul_groups_);
+        r.dispatch_1d(half_k, half_set, cells_);
+        record_kin_body(r, kin_k, kin_set);
+        r.dispatch_1d(half_k, half_set, cells_);
+    }
+
+    // The imaginary-time step: same body, real weights for phases.
+    void record_relax_body(Recorder& r) {
+        run_step_body(r, damp_, relax_half_set_, relax_kin_mul_,
+                      relax_kin_1d_set_);
     }
 
     // Upload helpers for the in-shader phase inputs.
@@ -4414,12 +4175,10 @@ private:
 
     // One whole-3D transform straight into the current primary command
     // buffer, hazard-fenced on both sides (VkFFT records plain dispatches).
-    // direction: -1 forward, 1 inverse (1/N). After the block the recorder
-    // is told a barrier was just emitted, so the next dispatch skips its own.
-    void record_vkfft(Recorder& r, int direction) {
-        if (!r.first) {
-            barrier_compute_to_compute(r.cb);
-        }
+    // After the block the recorder is told a barrier was just emitted, so the
+    // next dispatch skips its own.
+    void record_vkfft(Recorder& r, FftDirection direction) {
+        r.barrier_if_pending();
         VkCommandBuffer cb = r.cb;
         VkFFTLaunchParams lp{};
         lp.buffer = &vkfft_psi_buf_;
@@ -4428,7 +4187,7 @@ private:
         const bool injected = ctx_->fault.take(ctx_->fault.vkfft);
         const VkFFTResult res =
             injected ? VKFFT_ERROR_FAILED_TO_ALLOCATE
-                     : VkFFTAppend(&vkfft_app_, direction, &lp);
+                     : VkFFTAppend(&vkfft_app_, static_cast<int>(direction), &lp);
         if (res != VKFFT_SUCCESS) {
             std::fprintf(stderr, "ses_vk::Engine: VkFFTAppend = %d%s\n",
                          static_cast<int>(res), injected ? " (INJECTED)" : "");
@@ -4478,107 +4237,11 @@ private:
     ses::Grid3D grid_{};
     int n_ = 0;
     std::size_t cells_ = 0;
-    std::uint32_t mul_groups_ = 0;
     VkDeviceSize field_bytes_ = 0;
     double cell_volume_ = 1.0;
-    double dtau_ = 0.0;
     // Dynamic-UBO slot stride shared by the kick AND two-center schedule UBOs
     // (sized in initialize()); a kick-only name once let them overlap.
     std::uint32_t ubo_slot_stride_ = 256;
-    int kick_slots_ = 0;
-
-    Kernel mul_;
-    // w(i,j,k) == wx wy wz to fp32 resolution; NaN factors (w(0,0,0) = 0) fail.
-    bool is_separable(const std::vector<double>& w,
-                      const std::vector<double>& wx,
-                      const std::vector<double>& wy,
-                      const std::vector<double>& wz) const {
-        const double tol = 1e-7 * std::abs(wx[0]);
-        for (int k = 0; k < grid_.z.n; ++k) {
-            for (int j = 0; j < grid_.y.n; ++j) {
-                const double wyz = wy[static_cast<std::size_t>(j)] *
-                                   wz[static_cast<std::size_t>(k)];
-                for (int i = 0; i < grid_.x.n; ++i) {
-                    const double err =
-                        w[static_cast<std::size_t>(grid_.flat(i, j, k))] -
-                        wx[static_cast<std::size_t>(i)] * wyz;
-                    if (!(std::abs(err) <= tol)) {
-                        return false;
-                    }
-                }
-            }
-        }
-        return true;
-    }
-
-    bool set_relax_tables_1d(const std::vector<double>& half_w,
-                             const std::vector<float>& wx,
-                             const std::vector<float>& wy,
-                             const std::vector<float>& wz, double dtau) {
-        relax_ready_ = false;
-        if (!relax_kin_ok_ || half_w.size() != cells_ ||
-            wx.size() != static_cast<std::size_t>(grid_.x.n) ||
-            wy.size() != static_cast<std::size_t>(grid_.y.n) ||
-            wz.size() != static_cast<std::size_t>(grid_.z.n)) {
-            return false;
-        }
-        dtau_ = dtau;
-        const VkDeviceSize hbytes = cells_ * sizeof(float);
-        const VkDeviceSize xbytes = wx.size() * sizeof(float);
-        const VkDeviceSize ybytes = wy.size() * sizeof(float);
-        const VkDeviceSize zbytes = wz.size() * sizeof(float);
-        const std::vector<float> hf = to_f32(half_w);
-        if (relax_half_.buf == VK_NULL_HANDLE ||
-            relax_kx_.buf == VK_NULL_HANDLE ||
-            relax_ky_.buf == VK_NULL_HANDLE ||
-            relax_kz_.buf == VK_NULL_HANDLE) {
-            release_relax_tables();
-            if (!ctx_->create_device_buffer(hbytes, &relax_half_) ||
-                !ctx_->create_device_buffer(xbytes, &relax_kx_) ||
-                !ctx_->create_device_buffer(ybytes, &relax_ky_) ||
-                !ctx_->create_device_buffer(zbytes, &relax_kz_)) {
-                release_relax_tables();
-                return false;
-            }
-        }
-        if (!upload_raw(relax_half_, hf.data(), hbytes) ||
-            !upload_raw(relax_kx_, wx.data(), xbytes) ||
-            !upload_raw(relax_ky_, wy.data(), ybytes) ||
-            !upload_raw(relax_kz_, wz.data(), zbytes)) {
-            return false;
-        }
-        if (relax_half_set_ == VK_NULL_HANDLE) {
-            relax_half_set_ = make_damp_set(relax_half_.buf);
-        } else {
-            arena_.write_buffer(*ctx_, relax_half_set_, 1,
-                                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                                relax_half_.buf);
-        }
-        if (relax_kin_1d_set_ == VK_NULL_HANDLE) {
-            relax_kin_1d_set_ =
-                arena_.allocate(*ctx_, relax_kin_mul_.set_layout());
-            if (relax_kin_1d_set_ != VK_NULL_HANDLE) {
-                arena_.write_buffer(*ctx_, relax_kin_1d_set_, 0,
-                                    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                                    psi_.buf);
-                arena_.write_buffer(*ctx_, relax_kin_1d_set_, 4,
-                                    VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                                    kinp_ubo_.buf, sizeof(KinMulParams));
-            }
-        }
-        if (relax_kin_1d_set_ != VK_NULL_HANDLE) {
-            const auto storage = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            arena_.write_buffer(*ctx_, relax_kin_1d_set_, 1, storage,
-                                relax_kx_.buf);
-            arena_.write_buffer(*ctx_, relax_kin_1d_set_, 2, storage,
-                                relax_ky_.buf);
-            arena_.write_buffer(*ctx_, relax_kin_1d_set_, 3, storage,
-                                relax_kz_.buf);
-        }
-        relax_ready_ = relax_half_set_ != VK_NULL_HANDLE &&
-                       relax_kin_1d_set_ != VK_NULL_HANDLE;
-        return relax_ready_;
-    }
 
     Kernel half_mul_;
     Kernel kin_mul_;
@@ -4608,7 +4271,6 @@ private:
     Kernel dipole_;
     Kernel project_;
     Kernel bridge_store_;
-    Kernel bridge_load_;
     Kernel pack_;
     Kernel unpack_;
     Kernel mirror_project_;
@@ -4619,38 +4281,19 @@ private:
     VkCommandPool async_pool_ = VK_NULL_HANDLE;
     VkCommandBuffer async_cb_ = VK_NULL_HANDLE;
     VkFence async_fence_ = VK_NULL_HANDLE;
-    bool async_pending_ = false;
-    bool async_bridged_ = false;
 
     // Ping-pong display volumes: bridges write volume_[vol_write_]; the
     // renderer samples volume_[vol_display_] (the last HOST-OBSERVED
     // completed write, so an in-flight async batch never races the render).
     DeviceContext::Image volume_[2]{};
-    VkImageLayout volume_layout_[2] = {VK_IMAGE_LAYOUT_UNDEFINED,
-                                       VK_IMAGE_LAYOUT_UNDEFINED};
-    int vol_write_ = 0;
-    int vol_display_ = -1;  // -1: nothing written yet (renderer falls back)
     // Flow velocity field (fp32 Bohmian v -> low-res rgba16f), double-buffered
     // with the display volume (same psi snapshot, same vol_write_/vol_display_).
     Kernel flow_vel_k_;
     DeviceContext::Image flow_vel_[2]{};
-    VkImageLayout flow_vel_layout_[2] = {VK_IMAGE_LAYOUT_UNDEFINED,
-                                         VK_IMAGE_LAYOUT_UNDEFINED};
-    VkDescriptorSet flow_vel_set_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     Buffer flow_vel_ubo_{};
-    int flow_vel_m_ = 0;  // velocity-volume side (0 = not created)
-    ses::Vec3d flow_b_{};
     Buffer decode_scratch_[2]{};
     std::vector<State> states_;
     std::vector<int> free_full_states_;  // released full-state slots
-    VkDeviceSize staging_bytes_ = 0;
-    VkDeviceSize radial_bytes_ = 0;
-    int proj_nr_ = 0;
-    int proj_ncomp_ = 0;
-    double proj_h_radial_ = 0.0;
-    std::vector<std::vector<std::complex<double>>> glm_host_;
-    bool proj_ok_ = false;  // the last set_projection_index fully succeeded
-    bool proj_valid_ = false;  // the last project_psi succeeded on this index
 
     Buffer psi_{};
     Buffer v_buf_{};    // scalar potential, R32
@@ -4672,10 +4315,10 @@ private:
     // a length-1 axis whose pass is skipped (planar grids).
     std::uint32_t fft_lines_[3] = {};
     Buffer scale_ubo_{};
-    Buffer renorm_{};      // SSBO holding the GPU-computed inv (4 floats, std140)
+    Buffer renorm_{};      // SSBO: [0] = GPU-computed 1/sqrt(norm)
     Buffer renorm_ubo_{};  // finalize params {ngroups, cell_volume}
     Buffer conjA_ubo_{};
-    Buffer shear_ubo_[2]{};
+    Buffer shear_ubo_[kShearSlots]{};
     Buffer kick_ubo_{};
     Buffer axpy_ubo_{};
     Buffer synth_ubo_{};
@@ -4689,9 +4332,7 @@ private:
     Buffer glm_buf_{};
     Buffer proj_ubo_{};
     Buffer bridge_ubo_{};
-    Buffer scratch_bridge_{};
     Buffer relax_half_{};
-    Buffer relax_kin_{};
     Buffer relax_kx_{};
     Buffer relax_ky_{};
     Buffer relax_kz_{};
@@ -4699,47 +4340,41 @@ private:
     Buffer tally_w_buf_{};
     Buffer tally_partials_{};
 
-    VkDescriptorSet halfv_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet fullv_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet kin3_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet damp_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet pd_full_set_ = VK_NULL_HANDLE;  // fused V+mask, coef -dt
-    VkDescriptorSet pd_half_set_ = VK_NULL_HANDLE;  // fused V+mask, coef -dt/2
-    bool pd_kernel_ok_ = false;
-    bool fused_relax_ok_ = false;  // finalize_ + scale_buf_ wired
-    bool relax_ready_ = false;     // relax tables + both sets (see set_relax_tables)
-    bool flow_vel_ok_ = false;     // flow_velocity kernel wired
     Buffer mcwf_radial_{};  // kMcwfSlots x n_radial floats (slotted tables)
-    VkDeviceSize mcwf_radial_bytes_ = 0;
     Buffer mcwf_ubo_{};
-    VkDescriptorSet mcwf_set_ = VK_NULL_HANDLE;
-    bool mcwf_kernel_ok_ = false;
 
     // GPU marching cubes: std140 param mirrors + transient buffers.
-    // Tables-SSBO layout, mirrored VERBATIM by mc_classify/mc_emit shaders
-    // (int32 indices; the numbers ARE the contract -- do not change them):
-    // [0,256) edge table, [256,4352) tri table 256x16, [4352,4608) counts.
+    // Tables-SSBO layout (int32 indices), mirrored by mc_common.slang.
     static constexpr int kMcCases = 256;
     static constexpr int kMcTriStride = 16;
     static constexpr int kMcEdgeOff = 0;
-    static constexpr int kMcTriOff = kMcCases;  // 256
-    static constexpr int kMcCountOff =
-        kMcTriOff + kMcCases * kMcTriStride;  // 4352
-    static constexpr int kMcTableInts = kMcCountOff + kMcCases;  // 4608
+    static constexpr int kMcTriOff = kMcCases;
+    static constexpr int kMcCountOff = kMcTriOff + kMcCases * kMcTriStride;
+    static constexpr int kMcTableInts = kMcCountOff + kMcCases;
+    static_assert(kMcTriOff == 256 && kMcCountOff == 4352 &&
+                      kMcTableInts == 4608,
+                  "mc_common.slang layout");
     // mc_indirect_ uint32 layout: VkDrawIndirectCommand, then [4] = raw
     // triangle total, [5] = clamped total (mc_scan.comp writes both).
     static constexpr int kMcRawIdx = 4;
     static constexpr int kMcClampedIdx = 5;
+    static constexpr std::size_t kMcDrawWords = kMcClampedIdx + 1;
+    static constexpr std::size_t kMcFloatsPerTri =
+        3 * 9;  // pos3 normal3 color3 per vertex
+    static constexpr int kMcBlockSide = 8;  // mc_common.slang kMcBlockSide
+    static constexpr std::uint32_t kMcMaxBlocks =
+        65535;  // guaranteed maxComputeWorkGroupCount
     struct McParams {
         std::int32_t npts[4];
         std::int32_t nblk[4];
-        float box_min[4];
-        float cell_h[4];
+        GridBox box;
         float iso;
         std::int32_t max_tris;
         float pad0;
         float pad1;
     };
+    static_assert(offsetof(McParams, box) == 32 &&
+                  offsetof(McParams, iso) == 64 && sizeof(McParams) == 80);
     struct McScanParams {
         std::int32_t nblocks;
         std::int32_t max_tris;
@@ -4754,62 +4389,14 @@ private:
     Buffer mc_indirect_{};   // VkDrawIndirectCommand + raw/clamped totals
     Buffer mc_ubo_{};
     Buffer mc_scan_ubo_{};
-    VkDescriptorSet mc_den_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet mc_classify_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet mc_scan_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet mc_emit_set_ = VK_NULL_HANDLE;
-    bool mc_kernel_ok_ = false;
-    bool mc_buffers_ok_ = false;
-    bool mc_overflow_warned_ = false;
-    int mc_max_tris_ = 0;
 
-    std::uint32_t mc_nblocks_ = 0;
-    VkDescriptorSet conj1_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet conjN_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet fft_set_[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE,
-                                   VK_NULL_HANDLE};
-    VkDescriptorSet norm_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet scale_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet finalize_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet scale_buf_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet conjA_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet shear_set_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    VkDescriptorSet kick_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet relax_half_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet relax_kin_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet relax_kin_1d_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet mirror_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet tally_set_ = VK_NULL_HANDLE;
-    bool mirror_kernel_ok_ = false;
-    bool relax_kin_ok_ = false;
-    bool weighted_norm_ok_ = false;
-    bool tally_ready_ = false;
-    VkDescriptorSet force_set_ = VK_NULL_HANDLE;
     Buffer tc_ubo_;                                    // TwoCenterParams (host-visible)
     Buffer tc_sched_ubo_;                              // per-step slots (ubo_slot_stride_)
     Buffer tc_partials_;                               // {F1, F2} per group
-    VkDescriptorSet tc_pot_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet tc_sched_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet tc_force_set_ = VK_NULL_HANDLE;
-    int tc_slots_ = 0;
-    int tc_sched_count_ = 0;  // armed for the next batch; consumed there
-    VkDescriptorSet dipole_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet proj_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet store_set_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    bool volume_ready_ = false;  // ensure_volume fully succeeded
-    VkDescriptorSet load_set_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    VkDescriptorSet pack_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet unpack_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet inner_any_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet synth_any_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet norm_any_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet scale_any_set_ = VK_NULL_HANDLE;
 
-    bool use_vkfft_ = true;
 #ifdef SES_HAVE_VKFFT
     // VkFFT plan on psi_'s VkBuffer; pointees of the configuration.
     bool vkfft_ready_ = false;
-    bool vkfft_failed_ = false;
     VkFFTApplication vkfft_app_{};
     VkBuffer vkfft_psi_buf_ = VK_NULL_HANDLE;
     std::uint64_t vkfft_buf_size_ = 0;

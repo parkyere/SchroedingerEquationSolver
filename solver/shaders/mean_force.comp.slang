@@ -16,14 +16,14 @@ struct Params {
 };
 [[vk::binding(1, 0)]] ConstantBuffer<Params, Std140DataLayout> params;
 
-groupshared float4 s_acc[256];
+groupshared float4 s_acc[REDUCE_LANES];
 
 [shader("compute")]
-[numthreads(256, 1, 1)]
+[numthreads(REDUCE_LANES, 1, 1)]
 void main(uint3 gid : SV_DispatchThreadID,
           uint tid : SV_GroupIndex,
           uint3 grp : SV_GroupID) {
-    uint stride = WorkgroupCount().x * 256u;
+    uint stride = WorkgroupCount().x * REDUCE_LANES;
     float4 acc = float4(0.0, 0.0, 0.0, 0.0);
     uint nx = params.nx;
     uint ny = params.ny;
@@ -46,7 +46,7 @@ void main(uint3 gid : SV_DispatchThreadID,
     }
     s_acc[tid] = acc;
 #define MF_FOLD(a, b) { s_acc[a] += s_acc[b]; }
-    REDUCE_FOLD_256(MF_FOLD, tid);
+    REDUCE_FOLD(MF_FOLD, tid);
     if (tid == 0u) {
         partials[grp.x] = s_acc[0];
     }

@@ -23,7 +23,8 @@ constexpr double kTun1dK0 = 0.5;
 constexpr double kTun1dLaunchX = -30.0;
 constexpr double kTun1dSigma = 5.0;
 constexpr double kTun1dDt = 0.04;
-constexpr double kTun1dAbsorb = 10.0;  // Bohr
+constexpr double kTun1dAbsorb = 20.0;  // Bohr
+constexpr double kTun1dAbsorbW0 = 0.3;  // Ha
 constexpr double kTun1dRScale = 60.0;  // radius ~ |psi|^2
 constexpr double kTun1dEScale = 40.0;  // V display scale
 constexpr double kTun1dYClamp = 12.0;
@@ -35,7 +36,8 @@ public:
                          ses::barrier_potential(scene_grid(), kTun1dV0,
                                                 kTun1dXLo, kTun1dXHi),
                          kTun1dDt, kTun1dRScale, kTun1dEScale, kTun1dYClamp) {
-        set_mask(ses::absorbing_mask(grid1d_, kTun1dAbsorb));
+        set_mask(ses::box_cap_mask(grid1d_, kTun1dAbsorb, kTun1dAbsorbW0,
+                                   kTun1dDt));
         set_state(ses::gaussian_wavepacket(grid1d_, kTun1dLaunchX, kTun1dSigma,
                                            kTun1dK0));
         after_batch();

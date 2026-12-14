@@ -1,4 +1,4 @@
-// psi <- src, quantum-jump collapse. Plain assignment is bitwise-exact (no arithmetic touches the values).
+// psi <- src, bitwise (quantum-jump collapse).
 import complex;
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<Complex, Std430DataLayout> psi;

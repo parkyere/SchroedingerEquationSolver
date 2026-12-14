@@ -6,6 +6,7 @@ module;
 #include <span>
 #include <vector>
 export module ses.view_state;
+export import ses.cross_section;
 
 // Shell view state behind the F / [ ] hotkeys and their panel widgets: flow
 // tracer toggle + Beer-Lambert fog absorbance (clamped, multiplicative hotkey
@@ -77,6 +78,21 @@ private:
     }
 
     std::vector<Seen> seen_;
+};
+
+// Cross-section controls (Cloud view): clip cuts away a half-space, slice
+// paints psi on a plane. Axis 0/1/2 = x/y/z normal, offsets in Bohr.
+struct CrossSection {
+    bool clip_on = false;
+    int clip_axis = 2;
+    int clip_sign = 1;  // +1 hides the +normal half
+    float clip_offset = 0.0f;
+    bool slice_on = false;
+    int slice_axis = 2;
+    float slice_offset = 0.0f;
+    SliceMap slice_map = SliceMap::Density;
+
+    bool operator==(const CrossSection&) const = default;
 };
 
 // Nucleus-ball opacity dial.

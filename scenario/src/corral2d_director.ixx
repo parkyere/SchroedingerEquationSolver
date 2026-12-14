@@ -17,6 +17,7 @@ import ses.observables;
 import ses.propagator;
 import ses.parallel;
 import ses.vk.engine_blobs;
+import ses.wavepacket;
 
 
 // Quantum corral (Crommie, Lutz & Eigler, IBM 1993): 48 Fe adatoms on
@@ -47,8 +48,8 @@ constexpr double kCr2dPacketSigma = 1.5;  // fired probe packet
 constexpr double kCr2dSeedSigma = 4.0;    // relax seed
 // Cu(111) surface-state effective mass (Crommie et al.), atomic units.
 constexpr double kCr2dMass = 0.38;
-// outer absorber width (Bohr)
-constexpr double kCr2dEdgeW = 3.0;
+// open-boundary quadratic CAP peak (Ha), same as qpc / doubleslit
+constexpr double kCr2dCapW0 = 4.0;
 // leaky-fence absorber peak (partial absorption)
 constexpr double kCr2dFenceW0 = 0.8;
 constexpr int kCr2dMaxStates = 6;
@@ -64,39 +65,8 @@ public:
         start_relax(0);
     }
 
-    // B = 0 spectral scene with the Cu(111) effective mass m* = 0.38: GPU is
-    // the mass-aware split-operator Engine (real time, damp absorber) + its
-    // deflated ITP (relax). Not the base Peierls engine. The relax tables come
-    // from the CPU ITP (mass baked); the disc-cut projection runs on the CPU
-    // between chunks (re-upload). vkcheck: check_engine_planar_mass (512^2 x 1
-    // real time); relax/deflation only via the cubic 8^3, m = 1
-    // check_engine_relax/_deflation -- no planar relax oracle yet.
-    void init_compute(ses_vk::DeviceContext& ctx, bool device_ok,
-                      std::int64_t /*free_vram*/) override {
-        compute_attempted_ = true;
-        if (device_ok &&
-            eng_.initialize(ctx, phys_grid_, ses_vk::engine_blobs(kCr2dN), v_,
-                            kCr2dDt, psi_.data(), kCr2dMass)) {
-            // The absorber IS the fence leak + open boundary: without it the
-            // GPU would step a different H, so the CPU keeps the scene.
-            eng_ok_ = eng_.set_absorber(damp_);
-            if (!eng_ok_) {
-                eng_.destroy();
-            } else {
-                eng_dirty_ = false;
-            }
-        }
-    }
-    void release_gpu() override {
-        for (int h : defl_) {
-            eng_.release_state(h);
-        }
-        defl_.clear();
-        eng_.destroy();
-        eng_ok_ = false;
-        eng_dirty_ = true;
-        relax_tables_stage_ = -1;
-    }
+    void release_gpu() override { gpu_.leave(); }
+    bool steps_on_gpu() const override { return gpu_.active; }
 
     CorralApi* corral() override { return this; }
 
@@ -130,7 +100,7 @@ public:
                 const double w = std::norm(psi_(i, j, 0));
                 total += w;
                 if (std::hypot(phys_grid_.x.coord(i),
-                               phys_grid_.y.coord(j)) < radius_ - 1.0) {
+                               phys_grid_.y.coord(j)) <= radius_) {
                     inside += w;
                 }
             }
@@ -143,17 +113,10 @@ public:
         relaxing_ = false;
         relax_poll_steps_ = 0;
         drop_gpu_relax_tables();
-        ses::parallel_for(kCr2dN, [&](int j) {
-            const double y = phys_grid_.y.coord(j);
-            for (int i = 0; i < kCr2dN; ++i) {
-                const double x = phys_grid_.x.coord(i);
-                psi_(i, j, 0) =
-                    std::exp(-(x * x + y * y) /
-                             (4.0 * kCr2dPacketSigma * kCr2dPacketSigma));
-            }
-        });
-        ses::normalize(psi_);
-        eng_dirty_ = true;  // packet built on the CPU: re-upload before stepping
+        psi_ = ses::gaussian_wavepacket(
+            phys_grid_, ses::Vec3d{},
+            ses::Vec3d{kCr2dPacketSigma, kCr2dPacketSigma, 1.0}, ses::Vec3d{});
+        gpu_.dirty = true;
         mark_fired();
     }
 
@@ -181,9 +144,8 @@ public:
             }
         });
         ses::normalize(psi_);
-        eng_dirty_ = true;  // wave built on the CPU: re-upload before stepping
+        gpu_.dirty = true;
         mark_fired();
-        title_dirty_ = true;
     }
 
     void reset_simulation() override {
@@ -199,7 +161,7 @@ public:
             relaxing_ = false;
             relax_poll_steps_ = 0;
             drop_gpu_relax_tables();
-            title_dirty_ = true;
+            dirt_.title_dirty = true;
         }
     }
 
@@ -225,24 +187,15 @@ public:
     double sim_dt() const override { return kCr2dDt; }
 
     // ---- STM-style surface display ----
-    bool cloud() const override { return false; }
-
-    // tilted so the height relief reads
-    double default_camera_azimuth() const override { return 0.35; }
-    double default_camera_elevation() const override { return 0.95; }
     double default_camera_distance() const override { return 60.0; }
 
     int marker_count() const override { return kCr2dAtoms; }
     SceneMarker marker(int i) const override {
-        const double pi = std::numbers::pi;
-        const double th = 2.0 * pi * i / kCr2dAtoms;
-        return {static_cast<float>(radius_ * std::cos(th)),
-                static_cast<float>(radius_ * std::sin(th)),
-                0.0f,
-                0.45f,
-                0.88f,
-                0.42f,
-                0.15f};
+        const auto [ax, ay] = atom_xy(i);
+        return {.x = static_cast<float>(ax),
+                .y = static_cast<float>(ay),
+                .radius = 0.45f,
+                .r = 0.88f, .g = 0.42f, .b = 0.15f};
     }
 
     std::string title_text() override {
@@ -261,20 +214,33 @@ public:
     }
 
 protected:
+    // B = 0 spectral scene with the Cu(111) effective mass m* = 0.38: GPU is
+    // the mass-aware split-operator Engine (real time, damp absorber) + its
+    // deflated ITP (relax). Not the Peierls engine. The relax tables come
+    // from the CPU ITP (mass baked); the disc-cut projection runs on the CPU
+    // between chunks (re-upload). vkcheck: check_engine_planar_mass (512^2 x 1
+    // real time); relax/deflation only via the cubic 8^3, m = 1
+    // check_engine_relax/_deflation -- no planar relax oracle yet.
+    void do_init_compute(ses_vk::DeviceContext& ctx, bool device_ok) override {
+        defl_.clear();  // handles of an engine left behind
+        relax_tables_stage_ = -1;
+        // The absorber IS the fence leak + open boundary: without it the GPU
+        // would step a different H.
+        gpu_.adopt(device_ok &&
+                   gpu_.engine.initialize(ctx, phys_grid_,
+                                          ses_vk::engine_blobs(kCr2dN), v_,
+                                          kCr2dDt, psi_.data(), kCr2dMass) &&
+                   gpu_.engine.set_absorber(damp_));
+        gpu_.dirty = false;  // initialize() uploaded the current psi_
+    }
+
     bool is_relaxing() const override { return relaxing_; }
 
     void rebuild_display() override {
         rebuild_surface(psi_, kCr2dSurfH, kCr2dMeshStride);
     }
 
-    // The GPU path is left at the first call that fails, with psi_ still the
-    // last state that is known good; the CPU finishes the batch from there.
-    // A refused readback leaves rb_ as it was (empty on the first batch):
-    // never unpack it.
     void do_steps(int n) override {
-        if (eng_ok_ && eng_.device_lost()) {
-            abandon_gpu_engine();
-        }
         if (relaxing_) {
             // Disc projection between chunks makes prep the closed-corral
             // Dirichlet problem; without it the leaky fence drains relax into
@@ -283,35 +249,32 @@ protected:
             // polled and captured psi_ must not carry it. Real time (F) is
             // the leaky H, unprojected.
             constexpr int kCr2dRelaxPollSteps = 4 * 8;
+            constexpr int kCr2dCoarseCutSteps = 20;  // tau 1.0
             int total_left = 4 * n;
             while (total_left > 0 && relaxing_) {
-                const int chunk = fine_ ? 100 : 20;  // tau ~ 0.5 / 1.0 per cut
+                const int chunk =
+                    fine_ ? kCr2dRelaxPollSteps : kCr2dCoarseCutSteps;
                 const int need = kCr2dRelaxPollSteps - relax_poll_steps_;
                 int left = std::min(total_left, need);
                 const int ran = left;
-                bool gpu = eng_ok_ && ensure_gpu_relax_tables() &&
+                bool gpu = gpu_.active && ensure_gpu_relax_tables() &&
                            sync_gpu_deflation();
                 while (gpu && left > 0) {
                     const int c = std::min(left, chunk);
                     project_disc();  // CPU Dirichlet cut + renorm
-                    if (!eng_.upload_state(psi_.data())) {
-                        gpu = false;  // the projected psi_ is the truth
-                        abandon_gpu_engine();
-                        break;
+                    gpu_.dirty = true;
+                    // No peak = the batch did not complete: the readback would
+                    // pass the projected seed off as relaxed.
+                    gpu = gpu_.run(psi_, [&] {
+                        const ses_vk::Engine::RelaxStats stats =
+                            defl_.empty()
+                                ? gpu_.engine.relax_step(c)
+                                : gpu_.engine.relax_deflated_step(defl_, c);
+                        return stats.peak > 0.0;
+                    });
+                    if (gpu) {
+                        left -= c;
                     }
-                    eng_dirty_ = false;
-                    if (defl_.empty()) {
-                        eng_.relax_step(c);
-                    } else {
-                        eng_.relax_deflated_step(defl_, c);
-                    }
-                    if (!eng_.readback(rb_)) {
-                        gpu = false;
-                        abandon_gpu_engine();
-                        break;
-                    }
-                    unpack_interleaved(rb_.data(), psi_.data());
-                    left -= c;
                 }
                 if (!gpu) {
                     std::vector<const ses::Field3D*> lower;
@@ -350,33 +313,19 @@ protected:
         }
         // Damp (fence + open boundary); keep GPU state within a safe fp32 band
         // around unit norm so long runs never underflow or drift from CPU.
-        if (eng_ok_ && eng_dirty_) {
-            if (eng_.upload_state(psi_.data())) {
-                eng_dirty_ = false;
-            } else {
-                abandon_gpu_engine();
+        // One batch: the engine applies damp_ after every step.
+        if (gpu_.run(psi_, [&] {
+                return gpu_.engine.step(n, {.absorb = true});
+            })) {
+            const double raw_n2 = ses::norm_sq(psi_);
+            ses::normalize(psi_);
+            if (raw_n2 > 0.0 && std::isfinite(raw_n2) &&
+                (raw_n2 < 0.25 || raw_n2 > 4.0)) {
+                // Refused: send the normalized psi_ instead.
+                gpu_.dirty = !gpu_.engine.scale(
+                    static_cast<float>(1.0 / std::sqrt(raw_n2)));
             }
-        }
-        bool stepped = false;
-        if (eng_ok_) {
-            // One batch: the engine applies damp_ after every step, and
-            // nothing is read between chunks (8-step chunks only added a
-            // fenced submit per chunk at high dial settings).
-            eng_.step(n, {.absorb = true});
-            if (eng_.readback(rb_)) {
-                unpack_interleaved(rb_.data(), psi_.data());
-                const double raw_n2 = ses::norm_sq(psi_);
-                ses::normalize(psi_);
-                if (raw_n2 > 0.0 && std::isfinite(raw_n2) &&
-                    (raw_n2 < 0.25 || raw_n2 > 4.0)) {
-                    eng_.scale(static_cast<float>(1.0 / std::sqrt(raw_n2)));
-                }
-                stepped = true;
-            } else {
-                abandon_gpu_engine();  // psi_ is the state before this batch
-            }
-        }
-        if (!stepped) {
+        } else {
             for (int s2 = 0; s2 < n; ++s2) {
                 prop_->step(psi_, 1);
                 ses::parallel_for(static_cast<int>(damp_.size()), [&](int i) {
@@ -391,9 +340,8 @@ protected:
 
 private:
     // Load the coarse or fine ITP weights (m* baked in) into the engine.
-    // A failed upload drops the GPU path (relax_step would silently no-op and
-    // the plateau test capture the unrelaxed seed); psi_ is read back every
-    // chunk, so the CPU relax resumes from it.
+    // A failed upload drops the GPU path: relax_step would silently no-op and
+    // the plateau test capture the unrelaxed seed.
     bool ensure_gpu_relax_tables() {
         const int want = fine_ ? 1 : 0;
         if (relax_tables_stage_ == want) {
@@ -401,11 +349,12 @@ private:
         }
         const ses::ImaginaryTimePropagator3D& itp =
             fine_ ? *itp_fine_ : *itp_coarse_;
-        if (!eng_.set_relax_tables(itp.half_potential_weight(),
-                                   itp.kinetic_weight(),
-                                   fine_ ? kCr2dFineDtau : kCr2dCoarseDtau,
-                                   phys_grid_.cell_volume())) {
-            abandon_gpu_engine();
+        if (!gpu_.engine.set_relax_tables(itp.half_potential_weight(),
+                                          itp.kinetic_weight(),
+                                          fine_ ? kCr2dFineDtau
+                                                : kCr2dCoarseDtau,
+                                          phys_grid_.cell_volume())) {
+            gpu_.leave();
             return false;
         }
         relax_tables_stage_ = want;
@@ -416,10 +365,10 @@ private:
     // state k would re-converge onto a lower one).
     bool sync_gpu_deflation() {
         while (defl_.size() < captured_.size()) {
-            const int h =
-                eng_.create_state_buffer(captured_[defl_.size()].data());
+            const int h = gpu_.engine.create_state_buffer(
+                captured_[defl_.size()].data());
             if (h < 0) {
-                abandon_gpu_engine();
+                gpu_.leave();
                 return false;
             }
             defl_.push_back(h);
@@ -427,33 +376,30 @@ private:
         return true;
     }
     void release_gpu_deflation() {
-        for (int h : defl_) {
-            eng_.release_state(h);
+        if (gpu_.active) {
+            for (int h : defl_) {
+                gpu_.engine.release_state(h);
+            }
         }
         defl_.clear();
     }
     void drop_gpu_relax_tables() {
-        if (eng_ok_ && relax_tables_stage_ >= 0) {
-            eng_.release_relax_tables();
+        if (gpu_.active && relax_tables_stage_ >= 0) {
+            gpu_.engine.release_relax_tables();
         }
         relax_tables_stage_ = -1;
     }
-    void abandon_gpu_engine() {
-        release_gpu_deflation();
-        relax_tables_stage_ = -1;
-        eng_.destroy();
-        eng_ok_ = false;
-        eng_dirty_ = true;
+
+    std::pair<double, double> atom_xy(int a) const {
+        const double th = 2.0 * std::numbers::pi * a / kCr2dAtoms;
+        return {radius_ * std::cos(th), radius_ * std::sin(th)};
     }
 
     void rebuild_potential() {
-        const double pi = std::numbers::pi;
         std::vector<double> v(
             static_cast<std::size_t>(phys_grid_.size()), 0.0);
         for (int a = 0; a < kCr2dAtoms; ++a) {
-            const double th = 2.0 * pi * a / kCr2dAtoms;
-            const double ax = radius_ * std::cos(th);
-            const double ay = radius_ * std::sin(th);
+            const auto [ax, ay] = atom_xy(a);
             for (int j = 0; j < kCr2dN; ++j) {
                 const double dy = phys_grid_.y.coord(j) - ay;
                 if (std::abs(dy) > 4.0 * kCr2dBumpSigma) {
@@ -472,14 +418,14 @@ private:
                 }
             }
         }
-        // damp = open-boundary absorber x fence exp(-W dt). Mirrors
-        // tests/corral2d_test.cpp.
-        const std::vector<double> edge =
-            ses::absorbing_mask(phys_grid_, kCr2dEdgeW);
-        damp_.assign(v.size(), 1.0);
-        for (std::size_t i = 0; i < v.size(); ++i) {
-            damp_[i] = edge[i] * std::exp(-kCr2dFenceW0 *
-                                          (v[i] / kCr2dBumpA) * kCr2dDt);
+        // damp = absorbing fence x open-boundary CAP. The CAP starts where the
+        // box clears the ring (4-10 bohr): k_F = 8.65 / R at m* needs the
+        // width, a 3-bohr sin^2 frame returned ~30%.
+        const std::vector<double> edge = ses::quadratic_cap_mask(
+            phys_grid_, kCr2dBox - radius_, kCr2dCapW0, kCr2dDt);
+        damp_ = ses::fence_absorber_mask(v, kCr2dBumpA, kCr2dFenceW0, kCr2dDt);
+        for (std::size_t i = 0; i < damp_.size(); ++i) {
+            damp_[i] *= edge[i];
         }
         v_ = std::move(v);
         prop_ = std::make_unique<ses::SplitOperator3D>(phys_grid_, v_,
@@ -490,31 +436,25 @@ private:
             phys_grid_, v_, kCr2dFineDtau, kCr2dMass);
         captured_.clear();
         energies_.clear();
-        if (eng_ok_) {
-            release_gpu_deflation();      // captured basis dropped
-            drop_gpu_relax_tables();      // itp weights changed with v_
-            // Either upload failing would leave the GPU on the OLD fence: the
-            // CPU propagator takes the scene instead.
-            if (!eng_.set_potential(v_) || !eng_.set_absorber(damp_)) {
-                abandon_gpu_engine();
-            }
-        }
+        release_gpu_deflation();  // captured basis dropped
+        drop_gpu_relax_tables();  // itp weights changed with v_
+        gpu_.update([&] {
+            return gpu_.engine.set_potential(v_) &&
+                   gpu_.engine.set_absorber(damp_);
+        });
     }
 
     void start_relax(int k) {
-        // asymmetric seed to overlap the next mode; deflation cleans the rest.
+        // Off-centre to overlap the next mode (deflation cleans the rest), by
+        // the golden angle: off every mirror of the ring and the grid, and off
+        // the previous seed, so both members of a degenerate pair are reached.
         const double off = k == 0 ? 0.0 : 0.35 * radius_;
-        ses::parallel_for(kCr2dN, [&](int j) {
-            const double y = phys_grid_.y.coord(j);
-            for (int i = 0; i < kCr2dN; ++i) {
-                const double x = phys_grid_.x.coord(i);
-                const double dx = x - off;
-                psi_(i, j, 0) =
-                    std::exp(-(dx * dx + y * y) /
-                             (4.0 * kCr2dSeedSigma * kCr2dSeedSigma));
-            }
-        });
-        ses::normalize(psi_);
+        const double th = k * std::numbers::pi * (3.0 - std::sqrt(5.0));
+        const double x0 = off * std::cos(th);
+        const double y0 = off * std::sin(th);
+        psi_ = ses::gaussian_wavepacket(
+            phys_grid_, ses::Vec3d{x0, y0, 0.0},
+            ses::Vec3d{kCr2dSeedSigma, kCr2dSeedSigma, 1.0}, ses::Vec3d{});
         deflate();
         relaxing_ = true;
         fine_ = false;
@@ -522,7 +462,7 @@ private:
         conv_streak_ = 0;
         relax_poll_steps_ = 0;
         last_e_ = 1e30;
-        eng_dirty_ = true;  // seed built on the CPU: re-upload before relaxing
+        gpu_.dirty = true;
         mark_fired();
     }
 
@@ -541,16 +481,8 @@ private:
 
     // Gram-Schmidt against captured states.
     void deflate() {
-        const double cell = phys_grid_.x.spacing() *
-                            phys_grid_.y.spacing() *
-                            phys_grid_.z.spacing();
         for (const ses::Field3D& s : captured_) {
-            std::complex<double> ov{};
-            for (int i = 0; i < phys_grid_.size(); ++i) {
-                ov += std::conj(s.data()[static_cast<std::size_t>(i)]) *
-                      psi_.data()[static_cast<std::size_t>(i)];
-            }
-            ov *= cell;
+            const std::complex<double> ov = ses::inner_product(s, psi_);
             for (int i = 0; i < phys_grid_.size(); ++i) {
                 psi_.data()[static_cast<std::size_t>(i)] -=
                     ov * s.data()[static_cast<std::size_t>(i)];
@@ -565,7 +497,7 @@ private:
         relaxing_ = false;
         relax_poll_steps_ = 0;
         drop_gpu_relax_tables();
-        title_dirty_ = true;
+        dirt_.title_dirty = true;
     }
 
     std::vector<double> v_;  // fence potential
@@ -582,10 +514,7 @@ private:
     bool relaxing_ = false;
     bool fine_ = false;  // anneal stage: coarse -> fine
 
-    ses_vk::Engine eng_;           // GPU: mass-aware split-operator + deflated ITP
-    bool eng_ok_ = false;
-    bool eng_dirty_ = true;
-    std::vector<float> rb_;        // readback scratch
+    PlanarEngine<ses_vk::Engine> gpu_;  // mass-aware split-operator + deflated ITP
     std::vector<int> defl_;        // GPU deflation handles (parallel to captured_)
     int relax_tables_stage_ = -1;  // -1 none, 0 coarse, 1 fine
 };

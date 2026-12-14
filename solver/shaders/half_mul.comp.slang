@@ -1,4 +1,4 @@
-// Strang half-kick; coef = -dt/2, psi *= exp(i*coef*V), V = R32 potential.
+// V kick: psi *= exp(i*coef*V); coef = -dt/2 (half kick) or -dt (merged pair).
 import complex;
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<Complex, Std430DataLayout> psi;

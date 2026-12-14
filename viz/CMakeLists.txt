@@ -4,9 +4,11 @@
 set(_ses_viz_spv_dir "${CMAKE_CURRENT_BINARY_DIR}/spv")
 file(MAKE_DIRECTORY "${_ses_viz_spv_dir}")
 set(_ses_viz_hdrs "")
-# CPU/GPU mirror constants -- host: vk_render.ixx kMaxMarkers / kAccumCap.
+# CPU/GPU shared constants: -D to slangc here, compile definitions to the host.
 set(_ses_viz_max_markers 64)
 set(_ses_viz_accum_cap 512)
+# Bake DEPENDS of every viz shader: an edit rebakes the importers.
+list(APPEND SES_SLANG_MODULES "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mesh_ubo.slang")
 foreach(_k IN ITEMS bloom_down bloom_up compose particles occ_dilate)
     ses_bake_shader(_ses_viz_hdrs "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
                     "${_ses_viz_spv_dir}" "${_k}.comp" compute "${_k}")
@@ -57,6 +59,9 @@ target_compile_features(ses_viz PUBLIC cxx_std_20)
 add_dependencies(ses_viz ses_viz_spv)
 # PUBLIC: shell's swapchain pass textually includes blit_{vert,frag}_spv.h.
 target_include_directories(ses_viz PUBLIC "${_ses_viz_spv_dir}")
+target_compile_definitions(ses_viz PRIVATE
+    SES_MAX_MARKERS=${_ses_viz_max_markers}
+    SES_ACCUM_CAP=${_ses_viz_accum_cap})
 # PRIVATE: ses_vma.h, the single VMA configuration every ses_vk TU shares.
 target_include_directories(ses_viz PRIVATE "${CMAKE_SOURCE_DIR}/solver/src")
 target_link_libraries(ses_viz

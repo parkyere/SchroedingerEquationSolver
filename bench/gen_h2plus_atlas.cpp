@@ -11,15 +11,9 @@ import ses.spheroidal;
 
 namespace {
 
-// Samples per profile: the loader (ses.h2plus_atlas_loader) reconstructs the
-// sample coordinates as END-INCLUSIVE NODES over [-1, 1] (eta) and
-// [1, xi_max] (xi, xi_max = the live grid's EDGE), so the generator
-// interpolates the live profile at exactly those nodes. Nodes, not cell
-// centres: xi = 1 is the internuclear segment, and a centred grid would
-// clamp the cusp value over its first half-cell.
-constexpr int kProf = 256;
+constexpr int kProf = 256;  // samples per profile, at ses::baked_node()
 constexpr int kMaxOrb = 60;  // candidate cap; representability filters at load
-// snap_r(2.0 bohr H2+ equilibrium) at kH2pBox=40/256^3 -> 1.875.
+// = ses_shell::kH2pR: 6 cells at kH2pBox = 40 / 256^3 (R_e = 1.997).
 constexpr double kFixedR = 1.875;
 
 // Live profile y sampled at the uniform cell centres xs (spacing dx) ->
@@ -36,9 +30,8 @@ std::vector<double> resample(const std::vector<double>& xs,
         return out;
     }
     const double dx = xs[1] - xs[0];
-    const double d_out = (hi_edge - lo_edge) / (n_out - 1);
     for (int i = 0; i < n_out; ++i) {
-        const double x = lo_edge + i * d_out;
+        const double x = ses::baked_node(lo_edge, hi_edge, i, n_out);
         const double t = (x - xs[0]) / dx;
         const int lo = std::clamp(static_cast<int>(std::floor(t)), 0, n - 2);
         const double f = t - lo;  // outside [0, 1] only in the edge half-cells
@@ -71,10 +64,9 @@ std::vector<double> resample_profile(const std::vector<double>& xs,
         smooth[i] = y[i] / std::pow(weight(xs[i]), 0.5 * m);  // centres: w > 0
     }
     std::vector<double> out = resample(xs, smooth, lo_edge, hi_edge, n_out);
-    const double d_out = (hi_edge - lo_edge) / (n_out - 1);
     for (int i = 0; i < n_out; ++i) {
         const bool axis_end = i == 0 || (!radial && i == n_out - 1);
-        const double x = lo_edge + i * d_out;
+        const double x = ses::baked_node(lo_edge, hi_edge, i, n_out);
         out[static_cast<std::size_t>(i)] =
             axis_end ? 0.0
                      : out[static_cast<std::size_t>(i)] *
@@ -156,7 +148,7 @@ int main(int argc, char** argv) {
                     ? &perR[static_cast<std::size_t>(i)][static_cast<std::size_t>(k)]
                     : nullptr;
             const double xi_max = o ? xi_edge(*o) : 1.0;  // grid EDGE
-            std::fprintf(f, "%s{%d,%d,%d,%d,%.8e,%.8e}", k ? "," : "",
+            std::fprintf(f, "%s{%d,%d,%d,%d,%.8e,%.8e}", k ? ",\n" : "",
                          o ? o->m : 0, o ? o->n_eta : 0, o ? o->n_xi : 0,
                          o ? o->parity : 1, o ? o->energy : 0.0, xi_max);
         }
@@ -169,7 +161,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < nR; ++i) {
             std::fprintf(f, "{");
             for (int k = 0; k < kMaxOrb; ++k) {
-                std::fprintf(f, "%s{", k ? "," : "");
+                std::fprintf(f, "%s{", k ? ",\n" : "");
                 std::vector<double> prof(static_cast<std::size_t>(kProf), 0.0);
                 if (k < counts[static_cast<std::size_t>(i)]) {
                     const ses::H2plusOrbital& o =

@@ -53,7 +53,7 @@ constexpr double kBo1dGrav = 2.0;
 constexpr double kBo1dWall = 400.0;
 constexpr double kBo1dDropZ = 40.0;
 constexpr double kBo1dDropSigma = 2.0;
-constexpr double kBo1dRScale = 150.0;
+constexpr double kBo1dRScale = 20.0;  // ground peak 0.93 / Bohr -> 18.5 Bohr
 constexpr double kBo1dEScale = 0.15;
 constexpr int kBo1dStepsPerTick = 20;
 // two-stage ITP anneal (fine polish clears the coarse Trotter bias).
@@ -72,10 +72,7 @@ public:
 
     BouncerApi* bouncer() override { return this; }
 
-    // Two-stage ITP anneal: fine polish clears the coarse dtau's Trotter
-    // bias (corral rule). Potential and seed are fixed, so the result is the
-    // same every time: anneal once, then Reset / key 2 restore it (they used
-    // to re-run 2 x 3000 steps, ~0.5 s of frozen UI per press).
+    // Fixed V and seed: anneal once, Reset / key 2 restore it.
     void relax_ground() override {
         if (!ground_) {
             const ses::ImaginaryTimePropagator1D coarse{grid1d_, potential_,
@@ -87,18 +84,12 @@ public:
             fine.relax(psi, kBo1dItpIters);
             ground_ = std::move(psi);
         }
-        set_state(*ground_);
+        restart(*ground_);
         e1_soft_ = energy();  // measured soft-floor E1 (title truth)
-        sim_time_ = 0.0;
-        pending_steps_ = 0;
-        title_dirty_ = true;
     }
     void drop() override {
-        set_state(ses::gaussian_wavepacket(grid1d_, kBo1dDropZ,
-                                           kBo1dDropSigma, 0.0));
-        sim_time_ = 0.0;
-        pending_steps_ = 0;
-        title_dirty_ = true;
+        restart(ses::gaussian_wavepacket(grid1d_, kBo1dDropZ, kBo1dDropSigma,
+                                         0.0));
     }
     double energy() const override {
         return ses::mean_energy(psi_, potential_);

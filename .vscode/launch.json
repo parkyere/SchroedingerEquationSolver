@@ -5,9 +5,9 @@
             // F5 (VS Code on Linux): configure-if-needed + build via the
             // PINNED linux-clang22 preset (tasks.json), then debug under gdb.
             // No CMake Tools state is involved anywhere -- a fresh clone F5s
-            // immediately (after the one-time vcpkg bootstrap). Note this is
-            // the Release preset: optimized code under the debugger (the
-            // Debug preset's 3D physics crawl).
+            // immediately (after the one-time vcpkg bootstrap). The preset is
+            // Release + -g: breakpoints and symbols, optimized code (the Debug
+            // preset's 3D physics crawl).
             //
             // Windows uses Visual Studio directly (CMakePresets.json): set
             // the startup item to the sesolver_app.exe CMake target. If VS

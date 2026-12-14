@@ -1,7 +1,5 @@
 // Orbital-free angular projection: one workgroup per radial bin.
-// Requires wave arithmetic (WaveActiveSum/WaveGetLaneCount).
-// 36 components = l=0..5 (sum of 2l+1 = 36).
-// Per-wave partials fold in fixed order -> deterministic but not bit-exact;
+// Lane partials fold in lane order -> deterministic, not the CPU cell order:
 // the projection oracle compares within tolerance.
 import complex;
 import ylm;
@@ -23,22 +21,24 @@ struct Params {
 };
 [[vk::binding(1, 0)]] ConstantBuffer<Params, Std140DataLayout> params;
 
-// Thread-private 36-component accumulators stay in registers/local storage;
-// only cross-wave partial sums use groupshared (9 KiB < 16 KiB Vulkan floor).
-// sg sized 32 = 128 threads / smallest wave (4).
-groupshared float sg_re[36 * 32];
-groupshared float sg_im[36 * 32];
+static const uint kLanes = 128;
+static const uint kLmax = 5;
+static const uint kComps = (kLmax + 1u) * (kLmax + 1u);  // host kDepositComps
+static const uint kBatch = 12;  // components folded at a time
+// Thread-private accumulators stay in registers/local storage;
+// only the batch being folded is groupshared (12 KiB < 16 KiB Vulkan floor).
+groupshared Complex part[kLanes * kBatch];
 
 [shader("compute")]
-[numthreads(128, 1, 1)]
+[numthreads(kLanes, 1, 1)]
 void main(uint3 grp : SV_GroupID, uint tid : SV_GroupIndex) {
     int bin = int(grp.x);
     if (bin >= params.nr) {
         return;
     }
-    float acc_re[36];
-    float acc_im[36];
-    for (int c = 0; c < 36; ++c) {
+    float acc_re[kComps];
+    float acc_im[kComps];
+    for (uint c = 0u; c < kComps; ++c) {
         acc_re[c] = 0.0;
         acc_im[c] = 0.0;
     }
@@ -48,10 +48,10 @@ void main(uint3 grp : SV_GroupID, uint tid : SV_GroupIndex) {
     uint nP = p_end - p_beg;
     uint nS = (bin > 0) ? (bin_off[bin] - s_beg) : 0u;
     uint total = nP + nS;
-    for (uint e = tid; e < total; e += 128u) {
+    for (uint e = tid; e < total; e += kLanes) {
         bool primary = (e < nP);
         uint cell = primary ? sorted_cell[p_beg + e] : sorted_cell[s_beg + (e - nP)];
-        int3 ijk = unflatten_moddiv(cell, params.nx, params.ny);
+        int3 ijk = unflatten_pow2(cell, params.nx, params.ny);
         float3 pos = cell_pos(ijk, params.box_min.xyz, params.cell_h.xyz);
         float x = pos.x;
         float y = pos.y;
@@ -75,7 +75,7 @@ void main(uint3 grp : SV_GroupID, uint tid : SV_GroupIndex) {
             w = f / r;
         }
         Complex pv = psi[cell] * (w * params.dv);
-        for (int l = 0; l <= 5; ++l) {
+        for (int l = 0; l <= int(kLmax); ++l) {
             for (int m = -l; m <= l; ++m) {
                 float Y = real_Ylm(l, m, x, y, z);
                 int slot = l * l + (l + m);
@@ -84,28 +84,18 @@ void main(uint3 grp : SV_GroupID, uint tid : SV_GroupIndex) {
             }
         }
     }
-    // All 128 lanes active here (bin guard returned uniformly) => wave ops convergent.
-    uint waveSize = WaveGetLaneCount();
-    uint numSg = (128u + waveSize - 1u) / waveSize;
-    uint sgId = tid / waveSize;
-    for (int c = 0; c < 36; ++c) {
-        float vr = WaveActiveSum(acc_re[c]);
-        float vi = WaveActiveSum(acc_im[c]);
-        if (WaveIsFirstLane()) {
-            sg_re[uint(c) * numSg + sgId] = vr;
-            sg_im[uint(c) * numSg + sgId] = vi;
+    for (uint first = 0u; first < kComps; first += kBatch) {
+        for (uint c = 0u; c < kBatch; ++c) {
+            part[c * kLanes + tid] = Complex(acc_re[first + c], acc_im[first + c]);
         }
-    }
-    GroupMemoryBarrierWithGroupSync();
-    if (tid == 0u) {
-        for (int c = 0; c < 36; ++c) {
-            float sr = 0.0;
-            float si = 0.0;
-            for (uint s = 0u; s < numSg; ++s) {
-                sr += sg_re[uint(c) * numSg + s];
-                si += sg_im[uint(c) * numSg + s];
+        GroupMemoryBarrierWithGroupSync();
+        if (tid < kBatch) {
+            Complex sum = Complex(0.0, 0.0);
+            for (uint s = 0u; s < kLanes; ++s) {
+                sum = sum + part[tid * kLanes + s];
             }
-            g_lm[uint(c) * uint(params.nr) + uint(bin)] = Complex(sr, si);
+            g_lm[(first + tid) * uint(params.nr) + uint(bin)] = sum;
         }
+        GroupMemoryBarrierWithGroupSync();
     }
 }

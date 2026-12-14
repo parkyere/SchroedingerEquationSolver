@@ -18,11 +18,10 @@ import ses.potential;
 //
 // Unit-mass analog: a real alpha (m~7300, ~5 MeV) is classical and unresolvable
 // on a grid. Scattering depends on eta = Z_eff/v (Z_eff = 2Z), not on m and E
-// separately, so keep Z_eff physical and scale ENERGY to the alpha velocity:
-// E=25 Ha at m=1 -> v=7.07 a.u. -> eta=22.3, matching the gold-alpha experiment.
+// separately, so keep Z_eff physical and scale ENERGY to the alpha velocity.
 // E, v and eta are the beam's at infinity: the launch has E - 2Z/|x0| left.
-// Scaling Z instead breaks eta. Packet turns at r_min >> a cell, so it never
-// samples the regularized core spike.
+// Scaling Z instead breaks eta. The default turns ~20 cells out
+// (r_min = Z_eff/E); low-Z beams do reach the regularized core.
 
 
 export namespace ses_shell {
@@ -37,6 +36,7 @@ constexpr double kRu3dEMin = 5.0;
 constexpr double kRu3dZMin = 5.0;
 constexpr double kRu3dZMax = 100.0;
 constexpr double kRu3dAbsorberWidth = 6.0;
+constexpr double kRu3dAbsorberPeak = 10.0;  // Ha
 constexpr double kRu3dLaunchX = -22.0;
 constexpr double kRu3dSigma = 4.0;
 static_assert(-kRu3dLaunchX + 3.0 * kRu3dSigma <=
@@ -58,12 +58,9 @@ constexpr double ru3d_energy_min(double z) {
 static_assert(ru3d_energy_min(kRu3dZMax) < kRu3dEMax);
 constexpr double kRu3dBackscatterX = -30.0;  // "returned upstream" beyond this
 constexpr double kRu3dDt = 0.01;        // small: V*dt/2 moderate at the turn
-// Kick-phase budget for the core cells: |V| <= 2*1.5/dt = 300 Ha, i.e. only
-// r < Z_eff/300 is capped while the turning point is r_min = Z_eff/E >=
-// Z_eff/41 -- never reachable at any slider setting. Uncapped, the +2Z/h
-// core aliased (5 rad) into a -245 Ha trap that collected the absorbed
-// packet's residue (--selftest-rutherford closest <r> 4.5 < r_min).
-constexpr double kRu3dMaxKickPhase = 1.5;  // rad
+constexpr double kRu3dMaxKickPhase = 1.5;  // rad (ses::clamp_trotter_phase)
+static_assert(2.0 * kRu3dMaxKickPhase / kRu3dDt > kRu3dEMax,
+              "the cap must stay above V(r_min) = E");
 constexpr double kRu3dTallyMinNorm = 0.5;   // tallies need the packet present
 constexpr double kRu3dRadiusInterval = 0.3;  // au of sim time per <r> sample
 
@@ -92,8 +89,7 @@ public:
     }
     double z() const override { return z_; }
     void refire() override { reset_simulation(); }
-    // The panel's "Fire alpha (2)": the base key 2 is Relax, which this scene
-    // refuses (no bound target), so the advertised hotkey did nothing.
+    // Key 2 = refire; the base's Relax has no bound target here.
     bool handle_key(char key) override {
         if (key == '2') {
             refire();
@@ -101,6 +97,9 @@ public:
         }
         return BaseDirector::handle_key(key);
     }
+    double energy_min() const override { return ru3d_energy_min(z_); }
+    double energy_max() const override { return kRu3dEMax; }
+    bool tallies_live() const override { return tally_.has_value(); }
     double turning_point() const override {
         return kRu3dZProj * z_ / energy_;
     }
@@ -127,6 +126,8 @@ protected:
         return "Rutherford scattering (repulsive Coulomb)";
     }
     double absorber_width() const override { return kRu3dAbsorberWidth; }
+    double absorber_peak() const override { return kRu3dAbsorberPeak; }
+    double projectile_charge() const override { return kRu3dZProj; }
     bool relax_allowed() const override { return false; }  // no bound target
 
     // gold nucleus (CPK color)
@@ -149,12 +150,12 @@ protected:
             std::lround(z_) == std::lround(kRu3dZDefault) ? "Au" : "target",
             z_, v, eta, alpha_mev, energy_ * kHaToEv, turning_point());
         if (!tally_) {
-            return s + "measured: no tallies until the next fire";
+            return s + "measured: no tallies until the next fire  2=fire";
         }
         s += tally_->closest
                  ? strf("closest <r> = {:.1f} ", *tally_->closest)
                  : std::string("closest <r> = -- ");
-        return s + strf(" backscatter {:.2f}", tally_->back);
+        return s + strf(" backscatter {:.2f}  2=fire", tally_->back);
     }
 
     // <r> weights; m^2 makes the sum, taken before the absorber, the one of
@@ -162,7 +163,8 @@ protected:
     void on_gpu_ready() override {
         const ses::Grid3D& g = sim_.grid();
         const std::vector<double> m =
-            ses::absorbing_mask(g.x, absorber_on_ ? absorber_width() : 0.0);
+            ses::box_cap_mask(g.x, absorber_on_ ? absorber_width() : 0.0,
+                              absorber_peak(), sim_.dt());
         std::vector<double> w(static_cast<std::size_t>(g.size()));
         ses::for_each_cell(g, [&](int i, int j, int k, int flat) {
             const double x = g.x.coord(i);
@@ -211,6 +213,10 @@ protected:
             return;
         }
         const ses::Grid3D& g = sim_.grid();
+        std::vector<double> xs;
+        for (int i = 0; i < g.x.n; ++i) {
+            xs.push_back(g.x.coord(i));
+        }
         double den = 0.0;
         double back = 0.0;
         if (!probe_readback([&](int i, int /*j*/, int /*k*/, double d) {
@@ -218,7 +224,7 @@ protected:
                     return;
                 }
                 den += d;
-                if (g.x.coord(i) < kRu3dBackscatterX) {
+                if (xs[static_cast<std::size_t>(i)] < kRu3dBackscatterX) {
                     back += d;
                 }
             })) {
@@ -243,15 +249,15 @@ private:
         const double p0 =
             std::sqrt(2.0 * (e - kRu3dZProj * z / -kRu3dLaunchX));
         return ses::WavepacketSimulation{ses::WavepacketSimulation::Config{
-            grid,
-            ses::clamp_trotter_phase(
+            .grid = grid,
+            .potential = ses::clamp_trotter_phase(
                 ses::regularized_coulomb_potential(grid, -kRu3dZProj * z,
                                                    ses::Vec3d{}),
                 kRu3dDt, kRu3dMaxKickPhase),
-            ses::Vec3d{kRu3dLaunchX, 0.0, 0.0},
-            ses::Vec3d{kRu3dSigma, kRu3dSigma, kRu3dSigma},
-            ses::Vec3d{p0, 0.0, 0.0},
-            kRu3dDt,
+            .r0 = ses::Vec3d{kRu3dLaunchX, 0.0, 0.0},
+            .sigma = ses::Vec3d{kRu3dSigma, kRu3dSigma, kRu3dSigma},
+            .k0 = ses::Vec3d{p0, 0.0, 0.0},
+            .dt = kRu3dDt,
         }};
     }
 

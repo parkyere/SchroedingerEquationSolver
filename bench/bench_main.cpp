@@ -1,4 +1,4 @@
-// Micro-benchmark for the per-frame hot path; not in ctest (machine-dependent timing). Run: sesolver_bench
+// CPU reference-path micro-benchmark (fft/advance/relax/density/MC); not in ctest (timing). Run: sesolver_bench
 
 
 #include <algorithm>
@@ -36,12 +36,12 @@ void bench_size(int n) {
     const ses::Grid1D axis{-12.0, 12.0, n};
     const ses::Grid3D grid{axis, axis, axis};
     ses::WavepacketSimulation sim{ses::WavepacketSimulation::Config{
-        grid,
-        ses::soft_coulomb_potential(grid, 1.0, 1.0, ses::Vec3d{}),
-        ses::Vec3d{3.0, 0.0, 0.0},
-        ses::Vec3d{1.5, 1.5, 1.5},
-        ses::Vec3d{0.0, 0.4, 0.0},
-        0.02,
+        .grid = grid,
+        .potential = ses::soft_coulomb_potential(grid, 1.0, 1.0, ses::Vec3d{}),
+        .r0 = {3.0, 0.0, 0.0},
+        .sigma = {1.5, 1.5, 1.5},
+        .k0 = {0.0, 0.4, 0.0},
+        .dt = 0.02,
     }};
 
     ses::Field3D f = sim.psi();

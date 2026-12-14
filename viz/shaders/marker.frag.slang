@@ -1,5 +1,7 @@
 // Output PREMULTIPLIED: pipeline blends One/OneMinusSrcAlpha, depth-write off, drawn after overlays.
 // Mirrors ses::glass_shell (tests/volume_test.cpp): v_color.a = ball opacity.
+import mesh_ubo;
+
 struct FSIn {
     float4 pos : SV_Position;
     [[vk::location(0)]] float3 v_normal : TEXCOORD0;
@@ -7,11 +9,7 @@ struct FSIn {
     [[vk::location(2)]] float4 v_color : TEXCOORD2;
 };
 
-struct Ubo {
-    float4x4 mvp;
-    float4 eye;
-};
-[[vk::binding(0, 0)]] ConstantBuffer<Ubo, Std140DataLayout> ubo;
+[[vk::binding(0, 0)]] ConstantBuffer<MeshUbo, Std140DataLayout> ubo;
 
 [shader("fragment")]
 float4 main(FSIn input) : SV_Target {

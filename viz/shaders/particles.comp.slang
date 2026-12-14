@@ -1,8 +1,7 @@
 // Probability-flow streaklines: head advects a Bohmian midpoint step, v = j/rho,
-// j = Im(conj(psi) grad psi) (au, ses.flow::probability_current). Respawn =
-// up to 4 rejection tries against |psi|^2, so seeds are only APPROXIMATELY
-// |psi|^2-distributed: a seed that fails every try keeps its uniform draw and
-// is re-drawn next frame only if it sits below the 1e-4 peak-density gate.
+// j = Im(conj(psi) grad psi) (au, ses.flow::probability_current). Seeds are
+// |psi|^2-distributed by rejection; a streak whose tries all fail stays dead
+// (zero length, nothing drawn) and draws again next frame.
 import viz_util;
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<float4, Std430DataLayout> trail;
@@ -16,7 +15,7 @@ struct Params {
     float frame;     // RNG decorrelation
     int n_streaks;
     int trail_len;
-    int animate;
+    int animate;  // 0 with reset: paused, trace the whole trail at once
     int reset;
 };
 [[vk::binding(1, 0)]] ConstantBuffer<Params, Std140DataLayout> params;
@@ -51,20 +50,29 @@ float rnd(inout uint state) {
     return float(w) / 4294967296.0;
 }
 
-// Rejection-sample respawn vs |psi|^2; on fail keep the last (uniform) draw.
-float3 respawn_seed(inout uint rng) {
-    float3 p = params.box_min.xyz;
-    for (int t = 0; t < 4; ++t) {
-        float3 cand = params.box_min.xyz +
-                      float3(rnd(rng), rnd(rng), rnd(rng)) *
-                          (params.box_max.xyz - params.box_min.xyz);
-        p = cand;
-        float2 cs = psi_at(cand);
+// A try accepts with (int rho / peak) / box volume: ~1e-4 for 2p in +-80 bohr.
+static const int kSeedTries = 4096;
+static const int kResetSeedTries = 32768;  // a paused reset is never retried
+
+// Rejection-sample |psi|^2; false = no try accepted.
+bool respawn_seed(int tries, inout uint rng, inout float3 p) {
+    for (int t = 0; t < tries; ++t) {
+        p = params.box_min.xyz +
+            float3(rnd(rng), rnd(rng), rnd(rng)) *
+                (params.box_max.xyz - params.box_min.xyz);
+        float2 cs = psi_at(p);
         if (rnd(rng) < dot(cs, cs) * params.inv_peak) {
-            break;
+            return true;
         }
     }
-    return p;
+    return false;
+}
+
+// Midpoint: closed streamlines stay closed (forward Euler spirals out,
+// r^2 += |v dt|^2 a step). vel_at is already node-guarded/clamped.
+float3 advected(float3 p) {
+    float3 v = vel_at(p);
+    return p + params.dt * vel_at(p + 0.5 * params.dt * v);
 }
 
 [shader("compute")]
@@ -89,19 +97,22 @@ void main(uint3 gid : SV_DispatchThreadID) {
                 any(p > params.box_max.xyz);
 
     if (params.reset != 0 || dead) {
-        float3 seed = respawn_seed(rng);
-        float na = params.lifetime * rnd(rng) * 0.25;  // stagger lifetimes
+        bool alive = respawn_seed(
+            params.reset != 0 ? kResetSeedTries : kSeedTries, rng, p);
+        float na = alive ? params.lifetime * rnd(rng) * 0.25  // stagger
+                         : 2.0 * params.lifetime;             // still dead
+        bool trace = alive && params.animate == 0;
         for (uint k = 0u; k < L; ++k) {
-            trail[base + k] = float4(seed, na);
+            trail[base + k] = float4(p, na);
+            if (trace) {
+                p = advected(p);
+            }
         }
         return;
     }
 
     if (params.animate != 0) {
-        // Midpoint: closed streamlines stay closed (forward Euler spirals out,
-        // r^2 += |v dt|^2 a step). vel_at is already node-guarded/clamped.
-        float3 v = vel_at(p);
-        p += params.dt * vel_at(p + 0.5 * params.dt * v);
+        p = advected(p);
         age += 1.0;
 
         // One thread owns its L slots; ascending copy reads k+1 before overwrite -> no aliasing.

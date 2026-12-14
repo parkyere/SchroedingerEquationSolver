@@ -1,5 +1,4 @@
-// Marching-cubes emit: 8^3-cell blocks (matches classify pass); vertices packed
-// interleaved pos3/normal3/color3 -- the mesh pipeline's exact vertex layout;
+// Marching-cubes emit: interleaved vertices in the mesh pipeline's layout,
 // deterministic cell order. Gradient, sampling and colormap are verbatim ports
 // of the CPU core (keep in sync); tables/classification in mc_common.
 import complex;
@@ -11,19 +10,10 @@ import mc_common;
 [[vk::binding(2, 0)]] StructuredBuffer<uint, Std430DataLayout> block_offsets;
 [[vk::binding(3, 0)]] RWStructuredBuffer<float, Std430DataLayout> vb;
 [[vk::binding(4, 0)]] StructuredBuffer<Complex, Std430DataLayout> psi;
-
-struct Params {
-    int4 npts;
-    int4 nblk;
-    float4 box_min;
-    float4 cell_h;
-    float iso;
-    int max_tris;
-};
-[[vk::binding(5, 0)]] ConstantBuffer<Params, Std140DataLayout> params;
+[[vk::binding(5, 0)]] ConstantBuffer<McParams, Std140DataLayout> params;
 [[vk::binding(6, 0)]] StructuredBuffer<uint, Std430DataLayout> block_sums;
 
-groupshared uint s_cnt[512];
+groupshared uint s_cnt[kMcBlockCells];
 
 int flat_at(int3 p) { return mc_flat_at(p, params.npts.xyz); }
 
@@ -71,15 +61,14 @@ float3 phase_color_at(float3 pos) {
 }
 
 [shader("compute")]
-[numthreads(512, 1, 1)]
+[numthreads(kMcBlockCells, 1, 1)]
 void main(uint3 grp : SV_GroupID, uint lidx : SV_GroupIndex) {
     int wg = int(grp.x);
     if (block_sums[wg] == 0u) {
         return;  // group-uniform: no thread reaches a barrier
     }
-    int3 blk = unflatten_moddiv(grp.x, params.nblk.x, params.nblk.y);
     int li = int(lidx);
-    int3 cell = blk * 8 + unflatten_moddiv(lidx, 8, 8);
+    int3 cell = mc_block_cell(grp.x, lidx, params.nblk.xyz);
 
     int cube = 0;
     uint tris = 0u;
@@ -92,7 +81,7 @@ void main(uint3 grp : SV_GroupID, uint lidx : SV_GroupIndex) {
     // exclusive in-block scan of triangle counts
     s_cnt[li] = tris;
     GroupMemoryBarrierWithGroupSync();
-    for (uint stride = 1u; stride < 512u; stride <<= 1u) {
+    for (uint stride = 1u; stride < uint(kMcBlockCells); stride <<= 1u) {
         uint v = s_cnt[li];
         uint add = (uint(li) >= stride) ? s_cnt[li - int(stride)] : 0u;
         GroupMemoryBarrierWithGroupSync();
@@ -140,7 +129,7 @@ void main(uint3 grp : SV_GroupID, uint lidx : SV_GroupIndex) {
         }
         for (uint v = 0u; v < 3u; ++v) {
             int e = mc_tab[kMcTriOff + cube * kMcTriStride + int(tr) * 3 + int(v)];
-            uint o = slot * 27u + v * 9u;
+            uint o = (slot * 3u + v) * kMcVertFloats;
             vb[o + 0u] = ev[e].x;
             vb[o + 1u] = ev[e].y;
             vb[o + 2u] = ev[e].z;

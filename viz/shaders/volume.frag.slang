@@ -41,9 +41,9 @@ float2 ray_sphere(float3 o, float3 d, float3 center, float radius) {
     return float2(-b - s, -b + s);
 }
 
-// Mirrors ses::kMarkerOpaque / the layer capacity of ses::plan_markers.
-static const float kMarkerOpaque = 0.999;
-static const int kMaxLayers = 8;
+static const float kMarkerOpaque = 0.999;    // ses::kMarkerOpaque
+static const float kAlphaSaturated = 0.999;  // ses::kAlphaSaturated
+static const int kMaxLayers = 8;             // ses::plan_markers capacity
 
 float3 shade_marker(int m, float t, float3 dir) {
     float3 p = ubo.eye.xyz + t * dir;
@@ -54,37 +54,37 @@ float3 shade_marker(int m, float t, float3 dir) {
            float3(0.2, 0.2, 0.2) * spec;
 }
 
-[shader("fragment")]
-float4 main(FSIn input) : SV_Target {
-    float3 v_world = input.v_world;
-    float3 dir = normalize(v_world - ubo.eye.xyz);
-    float2 t = ray_box(ubo.eye.xyz, dir);
-    float tn = max(t.x, 0.0);
-    if (t.y <= tn) {
-        discard;
+// Mirrors ses::clip_ray_interval: keep half-space clip.z*(p[axis]-offset) <= 0;
+// false = nothing left.
+bool clip_ray_interval(inout float tn, inout float t_stop, float3 dir) {
+    int ax = int(ubo.clip.y + 0.5);
+    float a = ubo.clip.z * comp(dir, ax);
+    float b = ubo.clip.z * (ubo.clip.w - comp(ubo.eye.xyz, ax));
+    if (abs(a) < 1e-8) {
+        return b >= 0.0 && t_stop > tn;  // parallel: one side whole
     }
-    float t_stop = t.y;
-
-    // Mirrors ses::clip_ray_interval / ses.cross_section: keep half-space clip.z*(p[axis]-offset) <= 0.
-    if (ubo.clip.x > 0.5) {
-        int ax = int(ubo.clip.y + 0.5);
-        float a = ubo.clip.z * comp(dir, ax);
-        float b = ubo.clip.z * (ubo.clip.w - comp(ubo.eye.xyz, ax));
-        if (abs(a) < 1e-8) {
-            if (b < 0.0) discard;  // whole ray on the cut side
-        } else {
-            float tp = b / a;
-            if (a > 0.0) t_stop = min(t_stop, tp);
-            else tn = max(tn, tp);
-        }
-        if (t_stop <= tn) discard;
+    float tp = b / a;
+    if (a > 0.0) {
+        t_stop = min(t_stop, tp);
+    } else {
+        tn = max(tn, tp);
     }
+    return t_stop > tn;
+}
 
-    // Mirrors ses::plan_markers. Opaque ball: the march stops at the nearest
-    // entry (front cloud fogs it, back is occluded). Translucent balls in
-    // front of it: depth-ordered layers composited in passing.
-    int hit_marker = -1;
-    float hit_t = 0.0;
+struct MarkerPlan {
+    int opaque_marker;          // ball ending the march at t_stop, -1 = none
+    int n_layers;               // translucent entries, front to back
+    float layer_t[kMaxLayers];
+    int layer_m[kMaxLayers];
+};
+
+// Mirrors ses::plan_markers. Opaque ball: the march stops at the nearest
+// entry (front cloud fogs it, back is occluded). Translucent balls in
+// front of it: depth-ordered layers composited in passing.
+MarkerPlan plan_markers(float3 dir, float tn, inout float t_stop) {
+    MarkerPlan plan = {};
+    plan.opaque_marker = -1;
     int n_markers = int(ubo.marker_meta.x + 0.5);
     for (int m = 0; m < n_markers; ++m) {
         if (ubo.marker_col[m].w < kMarkerOpaque) {
@@ -93,14 +93,10 @@ float4 main(FSIn input) : SV_Target {
         float2 sp = ray_sphere(ubo.eye.xyz, dir, ubo.marker_cr[m].xyz,
                                ubo.marker_cr[m].w);
         if (sp.x <= sp.y && sp.x > tn && sp.x < t_stop) {
-            hit_marker = m;
-            hit_t = sp.x;
+            plan.opaque_marker = m;
             t_stop = sp.x;
         }
     }
-    float layer_t[kMaxLayers] = {};
-    int layer_m[kMaxLayers] = {};
-    int n_layers = 0;
     for (int m = 0; m < n_markers; ++m) {
         float op = ubo.marker_col[m].w;
         if (op >= kMarkerOpaque || op <= 0.0) {
@@ -113,24 +109,49 @@ float4 main(FSIn input) : SV_Target {
         }
         // Nearest first, equal depths keep the lower index; the farthest
         // falls off a full list.
-        int at = n_layers;
-        while (at > 0 && layer_t[at - 1] > sp.x) {
+        int at = plan.n_layers;
+        while (at > 0 && plan.layer_t[at - 1] > sp.x) {
             --at;
         }
         if (at >= kMaxLayers) {
             continue;
         }
-        for (int k = min(n_layers, kMaxLayers - 1); k > at; --k) {
-            layer_t[k] = layer_t[k - 1];
-            layer_m[k] = layer_m[k - 1];
+        for (int k = min(plan.n_layers, kMaxLayers - 1); k > at; --k) {
+            plan.layer_t[k] = plan.layer_t[k - 1];
+            plan.layer_m[k] = plan.layer_m[k - 1];
         }
-        layer_t[at] = sp.x;
-        layer_m[at] = m;
-        n_layers = min(n_layers + 1, kMaxLayers);
+        plan.layer_t[at] = sp.x;
+        plan.layer_m[at] = m;
+        plan.n_layers = min(plan.n_layers + 1, kMaxLayers);
     }
+    return plan;
+}
+
+// Premultiplied front-to-back "over" of one marker layer.
+void composite_layer(inout float3 C, inout float A, int m, float t,
+                     float3 dir) {
+    float w = (1.0 - A) * ubo.marker_col[m].w;
+    C += w * shade_marker(m, t, dir);
+    A += w;
+}
+
+[shader("fragment")]
+float4 main(FSIn input) : SV_Target {
+    float3 v_world = input.v_world;
+    float3 dir = normalize(v_world - ubo.eye.xyz);
+    float2 t = ray_box(ubo.eye.xyz, dir);
+    float tn = max(t.x, 0.0);
+    if (t.y <= tn) {
+        discard;
+    }
+    float t_stop = t.y;
+    if (ubo.clip.x > 0.5 && !clip_ray_interval(tn, t_stop, dir)) {
+        discard;
+    }
+    MarkerPlan plan = plan_markers(dir, tn, t_stop);
     int next_layer = 0;
 
-    const int kSteps = 384;  // ~0.42 Bohr/sample across the box
+    const int kSteps = 384;  // samples per ray chord
     float step_len = (t_stop - tn) / float(kSteps);
     // IGN jitter kills banding, decorrelates accumulation.
     float jitter = ign(input.fragCoord.xy, ubo.jitter_frame);
@@ -139,9 +160,11 @@ float4 main(FSIn input) : SV_Target {
     psi_tex.GetDimensions(tw, th, tdp);
     float3 ext = ubo.box_max.xyz - ubo.box_min.xyz;
     // Empty-space skip: jump a block where occupancy is empty; fine-march at original step elsewhere.
-    // 32.0 = the host's kOccSize (vk_render.ixx): one occupancy cell, the most
-    // the occ_dilate halo keeps conservative -- change both together.
-    float skip_len = min(min(ext.x, ext.y), ext.z) / 32.0;
+    // One occupancy cell: the most the occ_dilate halo keeps conservative.
+    uint ow, oh, od;
+    occ_tex.GetDimensions(ow, oh, od);
+    float3 cell = ext / float3(ow, oh, od);
+    float skip_len = min(min(cell.x, cell.y), cell.z);
 
     float3 C = float3(0.0, 0.0, 0.0);
     float A = 0.0;
@@ -160,14 +183,13 @@ float4 main(FSIn input) : SV_Target {
             continue;
         }
         for (int k = 0; k < 8 && t_cur < t_stop && fine_budget > 0 &&
-                        A < 0.999; ++k) {
+                        A < kAlphaSaturated; ++k) {
             // Mirrors ses::composite_with_layers: a layer goes ahead of
             // every sample at or behind its depth.
-            while (next_layer < n_layers && layer_t[next_layer] <= t_cur) {
-                int lm = layer_m[next_layer];
-                float lw = (1.0 - A) * ubo.marker_col[lm].w;
-                C += lw * shade_marker(lm, layer_t[next_layer], dir);
-                A += lw;
+            while (next_layer < plan.n_layers &&
+                   plan.layer_t[next_layer] <= t_cur) {
+                composite_layer(C, A, plan.layer_m[next_layer],
+                                plan.layer_t[next_layer], dir);
                 ++next_layer;
             }
             float3 p = ubo.eye.xyz + t_cur * dir;
@@ -196,23 +218,21 @@ float4 main(FSIn input) : SV_Target {
             t_cur += step_len;
             --fine_budget;
         }
-        if (A >= 0.999) {
+        if (A >= kAlphaSaturated) {
             break;
         }
     }
 
     // Layers the march skipped or saturated past (empty space behind the
     // last sample included).
-    while (next_layer < n_layers) {
-        int lm = layer_m[next_layer];
-        float lw = (1.0 - A) * ubo.marker_col[lm].w;
-        C += lw * shade_marker(lm, layer_t[next_layer], dir);
-        A += lw;
+    while (next_layer < plan.n_layers) {
+        composite_layer(C, A, plan.layer_m[next_layer],
+                        plan.layer_t[next_layer], dir);
         ++next_layer;
     }
 
-    if (hit_marker >= 0) {
-        C += (1.0 - A) * shade_marker(hit_marker, hit_t, dir);
+    if (plan.opaque_marker >= 0) {
+        C += (1.0 - A) * shade_marker(plan.opaque_marker, t_stop, dir);
         A = 1.0;
     }
 

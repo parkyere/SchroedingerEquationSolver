@@ -14,11 +14,19 @@ struct FSIn {
 [[vk::binding(1, 0)]] Sampler3D<float4> psi_tex;
 [[vk::binding(2, 0)]] Sampler1D<float4> phase_tex;
 
+// ses::SliceMap (ses.cross_section).
+static const int kSliceReal = 1;
+static const int kSlicePhase = 2;
+
 [shader("fragment")]
 float4 main(FSIn input) : SV_Target {
     float3 v_world = input.v_world;
-    if (ubo.clip.x > 0.5 &&
-        ubo.clip.z * (comp(v_world, int(ubo.clip.y + 0.5)) - ubo.clip.w) > 0.0) {
+    // Along its own axis the sheet sits at exactly slice.z; the interpolated
+    // coordinate is off by an ulp and would speckle a clip at the same offset.
+    int clip_ax = int(ubo.clip.y + 0.5);
+    float along = (clip_ax == int(ubo.slice.y + 0.5)) ? ubo.slice.z
+                                                      : comp(v_world, clip_ax);
+    if (ubo.clip.x > 0.5 && ubo.clip.z * (along - ubo.clip.w) > 0.0) {
         discard;
     }
     uint tw, th, td;
@@ -33,7 +41,7 @@ float4 main(FSIn input) : SV_Target {
     float3 col;
     float bright;
     switch (mode) {
-    case 1: {  // Re(psi)
+    case kSliceReal: {
         float r = clamp(s.r * amp, -1.0, 1.0);
         float3 pos = float3(1.0, 0.55, 0.15);
         float3 neg = float3(0.15, 0.45, 1.0);
@@ -42,14 +50,14 @@ float4 main(FSIn input) : SV_Target {
         bright = abs(r);
         break;
     }
-    case 2: {  // phase
+    case kSlicePhase: {
         float ph = phase01(s);
         col = phase_tex.SampleLevel(ph, 0.0).rgb;
         bright = sqrt(clamp(dens, 0.0, 1.0));
         col *= 0.25 + 0.75 * bright;
         break;
     }
-    default: {  // density (mode 0)
+    default: {  // density
         float dd = clamp(dens, 0.0, 1.0);
         col = float3(pow(dd, 1.6), pow(dd, 0.9), 0.25 + 0.75 * dd);
         bright = dd;

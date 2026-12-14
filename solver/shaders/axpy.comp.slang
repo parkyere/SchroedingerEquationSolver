@@ -1,4 +1,4 @@
-// c = <phi|psi>: deflation projection (relax_deflated step).
+// psi -= c * phi; the host picks c (adding = negated c).
 // std140: vec2 c at offset 8 (uint n + 4B pad).
 import complex;
 

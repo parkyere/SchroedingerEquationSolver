@@ -20,6 +20,7 @@ export module ses.vk.lattice2d_engine;
 export import ses.vk.device;
 export import ses.vk.compute;
 import ses.grid;
+import ses.lattice2d;
 // volk/VMA textually first: VK_*/VMA macros never cross module boundaries.
 
 
@@ -52,21 +53,14 @@ public:
             {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
             {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
             {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}};
-        if (!phase_k_.create(ctx, k_phase_multiply_spv,
-                             k_phase_multiply_spv_size, ssb_ssb_ubo) ||
-            !sweepx_k_.create(ctx, k_lat2d_sweep_x_spv, k_lat2d_sweep_x_spv_size,
-                              ssb_ssb_ubo) ||
-            !sweepy_k_.create(ctx, k_lat2d_sweep_y_spv, k_lat2d_sweep_y_spv_size,
-                              ssb_ssb_ubo) ||
-            !normpeak_k_.create(ctx, k_norm_peak_spv, k_norm_peak_spv_size,
-                                ssb_ubo_ssb) ||
-            !normfinal_k_.create(ctx, k_norm_finalize_spv,
-                                 k_norm_finalize_spv_size, ssb_ubo_ssb) ||
-            !scalebuf_k_.create(ctx, k_scale_buf_spv, k_scale_buf_spv_size,
-                                ssb_ubo_ssb) ||
-            !damp_k_.create(ctx, k_damp_mul_spv, k_damp_mul_spv_size,
-                            ssb_ssb_ubo) ||
-            !tap_k_.create(ctx, k_lat2d_col_tap_spv, k_lat2d_col_tap_spv_size,
+        if (!phase_k_.create(ctx, k_phase_multiply_spv, ssb_ssb_ubo) ||
+            !sweepx_k_.create(ctx, k_lat2d_sweep_x_spv, ssb_ssb_ubo) ||
+            !sweepy_k_.create(ctx, k_lat2d_sweep_y_spv, ssb_ssb_ubo) ||
+            !normpeak_k_.create(ctx, k_norm_peak_spv, ssb_ubo_ssb) ||
+            !normfinal_k_.create(ctx, k_norm_finalize_spv, ssb_ubo_ssb) ||
+            !scalebuf_k_.create(ctx, k_scale_buf_spv, ssb_ubo_ssb) ||
+            !damp_k_.create(ctx, k_damp_mul_spv, ssb_ssb_ubo) ||
+            !tap_k_.create(ctx, k_lat2d_col_tap_spv,
                            {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                             {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                             {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC}})) {
@@ -130,8 +124,6 @@ public:
         nx_ = g.x.n;
         ny_ = g.y.n;
         const int cells = nx_ * ny_;
-        const double tx = 0.5 / (g.x.spacing() * g.x.spacing());
-        const double ty = 0.5 / (g.y.spacing() * g.y.spacing());
         bool ok = true;
         if (cells != n_cells_) {
             free_lattice();
@@ -149,105 +141,38 @@ public:
             ok = upload_complex(link_x_, ones) && ok;
             ok = upload_complex(link_y_, ones) && ok;
         }
-        // On-site tables: real-time e^{-i e0 dt/2}, imag-time e^{-e0 dt/2}.
-        std::vector<std::complex<double>> hv_rt(static_cast<std::size_t>(cells));
-        std::vector<std::complex<double>> hv_it(static_cast<std::size_t>(cells));
-        for (int idx = 0; idx < cells; ++idx) {
-            const double e0 = potential[static_cast<std::size_t>(idx)] +
-                              2.0 * tx + 2.0 * ty;
-            hv_rt[static_cast<std::size_t>(idx)] = std::complex<double>{
-                std::cos(-0.5 * e0 * dt), std::sin(-0.5 * e0 * dt)};
-            hv_it[static_cast<std::size_t>(idx)] =
-                std::complex<double>{std::exp(-0.5 * e0 * dt), 0.0};
-        }
-        ok = upload_complex(hv_rt_, hv_rt) && ok;
-        ok = upload_complex(hv_it_, hv_it) && ok;
+        const ses::PeierlsLattice2D cpu(g, potential, dt);
+        ok = upload_factors(cpu.real_time(), hv_rt_, sx_ubo_, sy_ubo_) && ok;
+        ok = upload_factors(cpu.imaginary_time(), hv_it_, sx_it_ubo_,
+                            sy_it_ubo_) &&
+             ok;
 
         const NParams np{static_cast<std::uint32_t>(cells), 0, 0, 0};
-        write_ubo(*ctx_, phase_ubo_, &np, sizeof(np));
-        write_ubo(*ctx_, np_ubo_, &np, sizeof(np));
-        write_ubo(*ctx_, sc_ubo_, &np, sizeof(np));
+        write_ubo(*ctx_, np_ubo_, np);
         const NFParams nf{kGroups, static_cast<float>(g.cell_volume()), 0.0f,
                           0.0f};
-        write_ubo(*ctx_, nf_ubo_, &nf, sizeof(nf));
-        // Real-time bonds: c = cos(t dt/2), mix = i sin(t dt/2); y-odd = full dt.
-        write_sweep(sx_ubo_[0], 0, std::cos(tx * 0.5 * dt),
-                    {0.0, std::sin(tx * 0.5 * dt)});
-        write_sweep(sx_ubo_[1], 1, std::cos(tx * 0.5 * dt),
-                    {0.0, std::sin(tx * 0.5 * dt)});
-        write_sweep(sy_ubo_[0], 0, std::cos(ty * 0.5 * dt),
-                    {0.0, std::sin(ty * 0.5 * dt)});
-        write_sweep(sy_ubo_[1], 1, std::cos(ty * dt), {0.0, std::sin(ty * dt)});
-        // Imag-time bonds: c = cosh, mix = sinh (real).
-        write_sweep(sx_it_ubo_[0], 0, std::cosh(tx * 0.5 * dt),
-                    {std::sinh(tx * 0.5 * dt), 0.0});
-        write_sweep(sx_it_ubo_[1], 1, std::cosh(tx * 0.5 * dt),
-                    {std::sinh(tx * 0.5 * dt), 0.0});
-        write_sweep(sy_it_ubo_[0], 0, std::cosh(ty * 0.5 * dt),
-                    {std::sinh(ty * 0.5 * dt), 0.0});
-        write_sweep(sy_it_ubo_[1], 1, std::cosh(ty * dt),
-                    {std::sinh(ty * dt), 0.0});
+        write_ubo(*ctx_, nf_ubo_, nf);
         return ok;
     }
 
-    // Uniform field B along z (Landau gauge A_x = B y): x-links of row j carry
-    // e^{-i B hx y_j}, anchored at y = 0. Mirrors PeierlsLattice2D. link_y = 1.
+    // Landau gauge, anchored at y = 0: PeierlsLattice2D::set_uniform_field.
     [[nodiscard]] bool set_uniform_field(double b) {
-        if (n_cells_ == 0) {
-            return false;
-        }
-        const double bh = b * g_.x.spacing();
-        std::vector<std::complex<double>> lx(static_cast<std::size_t>(n_cells_));
-        for (int j = 0; j < ny_; ++j) {
-            const double th = -bh * g_.y.coord(j);
-            const std::complex<double> u{std::cos(th), std::sin(th)};
-            for (int i = 0; i < nx_; ++i) {
-                lx[static_cast<std::size_t>(j * nx_ + i)] = u;
-            }
-        }
-        return upload_complex(link_x_, lx);
+        return upload_x_links(
+            [b](ses::PeierlsLattice2D& cpu) { cpu.set_uniform_field(b); });
     }
 
-    // Localized flux (double-slit solenoid) via the string gauge: x-links on one
-    // column above/below (is,js) carry e^{-+i phi}. Mirrors PeierlsLattice2D.
+    // Localized flux in the string gauge: PeierlsLattice2D::set_solenoid.
     [[nodiscard]] bool set_solenoid(double phi, double xs, double ys,
                                     bool cut_up = true) {
-        if (n_cells_ == 0) {
-            return false;
-        }
-        std::vector<std::complex<double>> lx(static_cast<std::size_t>(n_cells_),
-                                             std::complex<double>{1.0, 0.0});
-        int is = -1;
-        for (int i = 0; i + 1 < nx_; ++i) {
-            if (g_.x.coord(i) <= xs && xs < g_.x.coord(i + 1)) {
-                is = i;
-            }
-        }
-        int js = -1;
-        for (int j = 0; j + 1 < ny_; ++j) {
-            if (g_.y.coord(j) <= ys && ys < g_.y.coord(j + 1)) {
-                js = j;
-            }
-        }
-        if (is >= 0 && js >= 0) {
-            const std::complex<double> up{std::cos(phi), -std::sin(phi)};
-            const std::complex<double> dn{std::cos(phi), std::sin(phi)};
-            if (cut_up) {
-                for (int j = js + 1; j < ny_; ++j) {
-                    lx[static_cast<std::size_t>(j * nx_ + is)] = up;
-                }
-            } else {
-                for (int j = 0; j <= js; ++j) {
-                    lx[static_cast<std::size_t>(j * nx_ + is)] = dn;
-                }
-            }
-        }
-        return upload_complex(link_x_, lx);
+        return upload_x_links([=](ses::PeierlsLattice2D& cpu) {
+            cpu.set_solenoid(phi, xs, ys, cut_up);
+        });
     }
 
     // Real per-step absorbing mask (interior 1; a cos^2 taper or a quadratic
     // CAP exp(-w dt), which is not 0 at the walls) applied after each
-    // real-time step. Empty / not-called => no absorber. Not used during relax.
+    // real-time step, not during relax. Its size must equal the lattice; turn
+    // the absorber off with clear_absorber().
     [[nodiscard]] bool set_absorber(const std::vector<double>& mask) {
         if (n_cells_ == 0 || static_cast<int>(mask.size()) != n_cells_) {
             return false;
@@ -298,7 +223,7 @@ public:
     // n real-time Strang steps in one submit; leaves state_ GPU-resident.
     // False = the batch did not complete (a refused begin latches no
     // device_lost): the caller must not advance its clock.
-    bool step(int n) {
+    [[nodiscard]] bool step(int n) {
         if (n_cells_ == 0) {
             return false;
         }
@@ -311,12 +236,7 @@ public:
         }
         VkCommandBuffer cb = shot.cb();
         for (int s = 0; s < n; ++s) {
-            palindrome(cb, phase_set_, sx_set_, sy_set_);
-            if (has_absorber_) {
-                damp_k_.bind(cb, damp_set_);
-                vkCmdDispatch(cb, cell_groups(), 1, 1);
-                barrier_compute_to_compute(cb);
-            }
+            record_real_step(cb);
         }
         return shot.submit_and_wait(*ctx_);
     }
@@ -339,8 +259,6 @@ public:
         }
         out_taps.resize(static_cast<std::size_t>(nsteps) *
                         static_cast<std::size_t>(ny_) * 2u);
-        const std::uint32_t tap_groups =
-            group_count(static_cast<std::uint64_t>(ny_));
         const VkDeviceSize col_bytes =
             static_cast<VkDeviceSize>(ny_) * 2u * sizeof(float);
         const VkDeviceSize state_bytes =
@@ -366,15 +284,10 @@ public:
             }
             VkCommandBuffer cb = shot.cb();
             for (int s = 0; s < m; ++s) {
-                palindrome(cb, phase_set_, sx_set_, sy_set_);
-                if (has_absorber_) {
-                    damp_k_.bind(cb, damp_set_);
-                    vkCmdDispatch(cb, cell_groups(), 1, 1);
-                    barrier_compute_to_compute(cb);
-                }
+                record_real_step(cb);
                 tap_k_.bind(cb, tap_set_,
                             static_cast<std::uint32_t>(s) * kTapSlot);
-                vkCmdDispatch(cb, tap_groups, 1, 1);
+                tap_k_.dispatch_1d(cb, static_cast<std::uint64_t>(ny_));
                 barrier_compute_to_compute(cb);
             }
             const VkDeviceSize chunk_bytes =
@@ -409,7 +322,7 @@ public:
 
     // n imaginary-time steps, each renormalized to <psi|psi> = 1 (cell measure).
     // Same return contract as step().
-    bool relax(int n) {
+    [[nodiscard]] bool relax(int n) {
         if (n_cells_ == 0) {
             return false;
         }
@@ -421,7 +334,6 @@ public:
             return false;
         }
         VkCommandBuffer cb = shot.cb();
-        const std::uint32_t groups = cell_groups();
         for (int s = 0; s < n; ++s) {
             palindrome(cb, phase_it_set_, sx_it_set_, sy_it_set_);
             normpeak_k_.bind(cb, normpeak_set_);
@@ -430,9 +342,7 @@ public:
             normfinal_k_.bind(cb, normfinal_set_);
             vkCmdDispatch(cb, 1, 1, 1);
             barrier_compute_to_compute(cb);
-            scalebuf_k_.bind(cb, scale_set_);
-            vkCmdDispatch(cb, groups, 1, 1);
-            barrier_compute_to_compute(cb);
+            record_cell_pass(cb, scalebuf_k_, scale_set_);
         }
         return shot.submit_and_wait(*ctx_);
     }
@@ -462,19 +372,28 @@ private:
         float mix_re, mix_im, pad0, pad1;
     };
 
-    std::uint32_t cell_groups() const {
-        return group_count(static_cast<std::uint64_t>(n_cells_));
+    // One kernel over every cell + the compute-to-compute barrier the next
+    // pass needs (state aliased in place).
+    void record_cell_pass(VkCommandBuffer cb, const Kernel& k,
+                          VkDescriptorSet set) const {
+        k.bind(cb, set);
+        k.dispatch_1d(cb, static_cast<std::uint64_t>(n_cells_));
+        barrier_compute_to_compute(cb);
     }
 
-    // One Strang palindrome: (1/2)V . Bx . By(full) . Bx . (1/2)V, with a
-    // compute-to-compute barrier between every dispatch (state aliased in place).
+    // One real-time step: the Strang palindrome, then the optional absorber.
+    void record_real_step(VkCommandBuffer cb) const {
+        palindrome(cb, phase_set_, sx_set_, sy_set_);
+        if (has_absorber_) {
+            record_cell_pass(cb, damp_k_, damp_set_);
+        }
+    }
+
+    // One Strang palindrome: (1/2)V . Bx . By(full) . Bx . (1/2)V.
     void palindrome(VkCommandBuffer cb, VkDescriptorSet phase_set,
-                    const VkDescriptorSet* sx, const VkDescriptorSet* sy) {
-        const std::uint32_t groups = cell_groups();
-        auto go = [&](const Kernel& k, VkDescriptorSet set) {
-            k.bind(cb, set);
-            vkCmdDispatch(cb, groups, 1, 1);
-            barrier_compute_to_compute(cb);
+                    const VkDescriptorSet* sx, const VkDescriptorSet* sy) const {
+        const auto go = [&](const Kernel& k, VkDescriptorSet set) {
+            record_cell_pass(cb, k, set);
         };
         go(phase_k_, phase_set);
         go(sweepx_k_, sx[0]);
@@ -487,17 +406,28 @@ private:
         go(phase_k_, phase_set);
     }
 
-    void write_sweep(Buffer& b, std::uint32_t parity, double c,
-                     std::complex<double> mix) {
+    void write_sweep(Buffer& ubo, std::uint32_t parity, const ses::Bond& bond) {
         SweepParams sp{static_cast<std::uint32_t>(nx_),
                        static_cast<std::uint32_t>(ny_),
                        parity,
-                       static_cast<float>(c),
-                       static_cast<float>(mix.real()),
-                       static_cast<float>(mix.imag()),
+                       static_cast<float>(bond.c),
+                       static_cast<float>(bond.mix.real()),
+                       static_cast<float>(bond.mix.imag()),
                        0.0f,
                        0.0f};
-        write_ubo(*ctx_, b, &sp, sizeof(sp));
+        write_ubo(*ctx_, ubo, sp);
+    }
+
+    // ubo[parity]; the y-odd sweep is the palindrome's full-dt centre.
+    bool upload_factors(
+        const ses::PalindromeFactors& f, Buffer& half_v, Buffer (&sx)[2],
+        Buffer (&sy)[2],
+        std::source_location loc = std::source_location::current()) {
+        write_sweep(sx[0], 0, f.x);
+        write_sweep(sx[1], 1, f.x);
+        write_sweep(sy[0], 0, f.y);
+        write_sweep(sy[1], 1, f.y_mid);
+        return upload_complex(half_v, f.half_v, loc);
     }
 
     // Pack into staging via `pack`, flush, then staged copy to `dst`.
@@ -541,6 +471,28 @@ private:
                       });
     }
 
+    // The CPU propagator computes the x-links (one owner of gauge, anchor and
+    // cut); link_y stays 1 for both fields.
+    template <typename SetLinks>
+    bool upload_x_links(
+        SetLinks&& set_links,
+        std::source_location loc = std::source_location::current()) {
+        if (n_cells_ == 0) {
+            return false;
+        }
+        const std::size_t cells = static_cast<std::size_t>(n_cells_);
+        ses::PeierlsLattice2D cpu(g_, std::vector<double>(cells, 0.0), 0.0);
+        set_links(cpu);
+        std::vector<std::complex<double>> lx;
+        lx.reserve(cells);
+        for (int j = 0; j < ny_; ++j) {
+            for (int i = 0; i < nx_; ++i) {
+                lx.push_back(cpu.link_x(i, j));
+            }
+        }
+        return upload_complex(link_x_, lx, loc);
+    }
+
     bool alloc_lattice(int cells) {
         const VkDeviceSize bytes =
             static_cast<VkDeviceSize>(cells) * 2 * sizeof(float);
@@ -559,10 +511,8 @@ private:
                                         VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                             VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                         &staging_) &&
-               ctx_->create_host_buffer(sizeof(NParams), ubo, &phase_ubo_) &&
                ctx_->create_host_buffer(sizeof(NParams), ubo, &np_ubo_) &&
                ctx_->create_host_buffer(sizeof(NFParams), ubo, &nf_ubo_) &&
-               ctx_->create_host_buffer(sizeof(NParams), ubo, &sc_ubo_) &&
                ctx_->create_host_buffer(sizeof(SweepParams), ubo, &sx_ubo_[0]) &&
                ctx_->create_host_buffer(sizeof(SweepParams), ubo, &sx_ubo_[1]) &&
                ctx_->create_host_buffer(sizeof(SweepParams), ubo, &sy_ubo_[0]) &&
@@ -660,8 +610,8 @@ private:
                 return false;
             }
         }
-        write3(phase_set_, hv_rt_.buf, phase_ubo_.buf, sizeof(NParams));
-        write3(phase_it_set_, hv_it_.buf, phase_ubo_.buf, sizeof(NParams));
+        write3(phase_set_, hv_rt_.buf, np_ubo_.buf, sizeof(NParams));
+        write3(phase_it_set_, hv_it_.buf, np_ubo_.buf, sizeof(NParams));
         for (int p = 0; p < 2; ++p) {
             const std::size_t pi = static_cast<std::size_t>(p);
             write3(sx_set_[p], link_x_.buf, sx_ubo_[pi].buf, sizeof(SweepParams));
@@ -675,7 +625,7 @@ private:
                      partials_.buf);
         write_reduce(normfinal_set_, partials_.buf, nf_ubo_.buf, sizeof(NFParams),
                      renorm_.buf);
-        write_reduce(scale_set_, state_.buf, sc_ubo_.buf, sizeof(NParams),
+        write_reduce(scale_set_, state_.buf, np_ubo_.buf, sizeof(NParams),
                      renorm_.buf);
         write3(damp_set_, mask_.buf, np_ubo_.buf, sizeof(NParams));
         return true;
@@ -703,13 +653,13 @@ private:
                             aux);
     }
 
-    // Unconditional: destroy_buffer is null-safe, so a PARTIAL alloc_lattice
-    // failure is reclaimed too (the old n_cells_ guard leaked it forever).
+    // Unconditional: destroy_buffer is null-safe, so a partial alloc_lattice
+    // is reclaimed too.
     void free_lattice() {
         for (Buffer* b : {&state_, &link_x_, &link_y_, &hv_rt_, &hv_it_,
-                          &partials_, &renorm_, &mask_, &staging_, &phase_ubo_,
-                          &np_ubo_, &nf_ubo_, &sc_ubo_, &sx_ubo_[0], &sx_ubo_[1],
-                          &sy_ubo_[0], &sy_ubo_[1], &sx_it_ubo_[0],
+                          &partials_, &renorm_, &mask_, &staging_, &np_ubo_,
+                          &nf_ubo_, &sx_ubo_[0], &sx_ubo_[1], &sy_ubo_[0],
+                          &sy_ubo_[1], &sx_it_ubo_[0],
                           &sx_it_ubo_[1], &sy_it_ubo_[0], &sy_it_ubo_[1],
                           &tap_dev_, &tap_host_, &tap_dyn_ubo_}) {
             ctx_->destroy_buffer(b);
@@ -747,10 +697,8 @@ private:
     Buffer renorm_;
     Buffer mask_;
     Buffer staging_;
-    Buffer phase_ubo_;
     Buffer np_ubo_;
     Buffer nf_ubo_;
-    Buffer sc_ubo_;
     Buffer sx_ubo_[2];
     Buffer sy_ubo_[2];
     Buffer sx_it_ubo_[2];

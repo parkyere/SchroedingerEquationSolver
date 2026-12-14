@@ -17,8 +17,10 @@ module;
 #include <cmath>
 #include <complex>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <optional>
+#include <span>
 #include <vector>
 export module ses.vk.spin_engine;
 export import ses.vk.device;
@@ -38,8 +40,8 @@ export import ses.spinexact;
 
 export namespace ses_vk {
 
-// Last term fp32 can still see: the CPU oracle's tail pad reaches double
-// round-off, and every extra term costs one matvec.
+// Last term fp32 can still see: ses::chebyshev_order reaches double round-off,
+// and every extra term costs one matvec.
 inline int chebyshev_fp32_order(const std::vector<double>& bessel) {
     constexpr double kCut = 0x1p-30;  // of |psi|; fp32 round-off is 2^-24
     int k = static_cast<int>(bessel.size()) - 1;
@@ -60,16 +62,11 @@ public:
     [[nodiscard]] bool initialize(DeviceContext& ctx) {
         ctx_ = &ctx;
         dim_ = ses::kExactDim;
-        // Shaders declare local_size_x = kWorkgroupSize (ses.vk.compute contract).
-        half_groups_ = group_count(dim_ / 2);
-        quarter_groups_ = group_count(dim_ / 4);
 
         if (!site_k_.create(ctx, k_spin_site_gate_spv,
-                            k_spin_site_gate_spv_size,
                             {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                              {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}}) ||
             !bond_k_.create(ctx, k_spin_bond_gate_spv,
-                            k_spin_bond_gate_spv_size,
                             {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                              {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}})) {
             return false;
@@ -132,7 +129,6 @@ public:
         }
         // Per-site Bloch reduction: state SSBO -> 48-float device buffer.
         if (!reduce_k_.create(ctx, k_spin_site_bloch_spv,
-                              k_spin_site_bloch_spv_size,
                               {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                                {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                                {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}})) {
@@ -150,7 +146,7 @@ public:
         }
         BlochParams bp{};
         bp.half_n = static_cast<std::uint32_t>(dim_ / 2);
-        write_ubo(ctx, bloch_ubo_, &bp, sizeof(bp));
+        write_ubo(ctx, bloch_ubo_, bp);
         reduce_set_ = arena_.allocate(ctx, reduce_k_.set_layout());
         if (reduce_set_ == VK_NULL_HANDLE) return false;
         arena_.write_buffer(ctx, reduce_set_, 0,
@@ -163,12 +159,10 @@ public:
                             sizeof(BlochParams));
         // Exact projective measurement: Born-sample a basis state, then collapse.
         if (!sample_k_.create(ctx, k_spin_born_sample_spv,
-                              k_spin_born_sample_spv_size,
                               {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                                {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                                {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}}) ||
             !collapse_k_.create(ctx, k_spin_collapse_basis_spv,
-                                k_spin_collapse_basis_spv_size,
                                 {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                                  {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                                  {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}})) {
@@ -187,7 +181,7 @@ public:
         }
         CollapseParams cp{};
         cp.n = static_cast<std::uint32_t>(dim_);
-        write_ubo(ctx, collapse_ubo_, &cp, sizeof(cp));
+        write_ubo(ctx, collapse_ubo_, cp);
         sample_set_ = arena_.allocate(ctx, sample_k_.set_layout());
         collapse_set_ = arena_.allocate(ctx, collapse_k_.set_layout());
         if (sample_set_ == VK_NULL_HANDLE || collapse_set_ == VK_NULL_HANDLE) {
@@ -211,19 +205,17 @@ public:
         // - T_{k-2}) accumulating exp(-iHt)psi. Five work buffers + a dynamic
         // UBO carrying one c_k coefficient per recurrence step.
         if (!ham_k_.create(ctx, k_spin_hamiltonian_spv,
-                           k_spin_hamiltonian_spv_size,
                            {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                             {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                             {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                             {3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}}) ||
             !first_k_.create(ctx, k_spin_cheb_first_spv,
-                             k_spin_cheb_first_spv_size,
                              {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                               {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                               {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                               {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                               {4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}}) ||
-            !next_k_.create(ctx, k_spin_cheb_next_spv, k_spin_cheb_next_spv_size,
+            !next_k_.create(ctx, k_spin_cheb_next_spv,
                             {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                              {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                              {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
@@ -342,14 +334,18 @@ public:
         }
         ctx_ = nullptr;
         ready_ = false;
+        state_lost_ = false;
     }
 
     bool ready() const { return ready_; }
     // A failed submit or copy latches this on the shared context; every later
     // call here is then a no-op, so the caller must leave the GPU path. A
     // refused one-shot begin latches nothing: only the call's false says that
-    // the batch never ran and bloch() is still the previous one.
-    bool device_lost() const { return ctx_ != nullptr && ctx_->device_lost; }
+    // the batch never ran and bloch() is still the previous one. A register
+    // measure_exact could not turn back latches it for this engine alone.
+    bool device_lost() const {
+        return state_lost_ || (ctx_ != nullptr && ctx_->device_lost);
+    }
     std::size_t dim() const { return dim_; }
 
     // Host UBO writes only, no GPU dispatch.
@@ -367,7 +363,7 @@ public:
         hp.nb = static_cast<std::uint32_t>(nbonds_);
         hp.n = static_cast<std::uint32_t>(dim_);
         hp.n_sites = static_cast<std::uint32_t>(ses::kExactSites);
-        write_ubo(*ctx_, matvec_ubo_, &hp, sizeof(hp));
+        write_ubo(*ctx_, matvec_ubo_, hp);
         const double bmag = std::sqrt(bx * bx + by * by + bz * bz);
         has_field_ = bmag > 0.0;
         write_field_gates();
@@ -382,14 +378,16 @@ public:
             fill_c(bp.gate, bg.phase);
             fill_c(bp.gate + 2, bg.diag);
             fill_c(bp.off4, bg.off);
-            write_ubo(*ctx_, bond_ubo_[static_cast<std::size_t>(i)], &bp,
-                      sizeof(bp));
+            write_ubo(*ctx_, bond_ubo_[static_cast<std::size_t>(i)], bp);
         }
     }
 
-    bool upload(const std::vector<std::complex<double>>& c) {
+    [[nodiscard]] bool upload(const std::vector<std::complex<double>>& c) {
         if (c.size() != static_cast<std::size_t>(dim_)) {
             return false;  // a short vector would be read out of bounds below
+        }
+        if (device_lost()) {
+            return false;
         }
         float* dst = static_cast<float*>(staging_.mapped);
         for (std::size_t m = 0; m < dim_; ++m) {
@@ -406,9 +404,12 @@ public:
 
     // n Strang steps then a per-site Bloch reduction, all in one submit; only
     // 48 floats read back (state stays GPU-resident).
-    bool step(int n) {
+    [[nodiscard]] bool step(int n) {
         if (n <= 0) {
             return true;
+        }
+        if (device_lost()) {
+            return false;
         }
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
@@ -458,17 +459,17 @@ public:
     // T_k=2(H/R)T_{k-1}-T_{k-2}, result=sum_k c_k T_k with c_k=(2-d0)(-i)^k
     // J_k(R*dt). Spectrally accurate; one submit + a Bloch reduce. Replaces the
     // Trotter step() for exact-mode runtime.
-    bool chebyshev_step(double dt) {
+    [[nodiscard]] bool chebyshev_step(double dt) {
         if (dt == 0.0) {
             return true;
         }
-        // The CPU oracle's own bound and tail pad (re-typed copies drift).
+        if (device_lost()) {
+            return false;
+        }
         const double R =
             ses::hamiltonian_spectral_bound(f_bx_, f_by_, f_bz_, f_j_);
         const double alpha = R * std::abs(dt);
-        const bool neg = dt < 0.0;
-        const int k_want =
-            static_cast<int>(std::ceil(alpha)) + ses::kChebTailPad;
+        const int k_want = ses::chebyshev_order(alpha);
         const int k_have = std::clamp(k_want, 2, kMaxCheb - 1);
         if (k_have < k_want && !cheb_warned_) {
             cheb_warned_ = true;
@@ -480,34 +481,22 @@ public:
         const std::vector<double> bessel =
             ses::chebyshev_bessel_j(k_have, alpha);
         const int K = chebyshev_fp32_order(bessel);
-        auto pow_phase = [neg](int k) -> std::complex<double> {
-            switch (k & 3) {
-                case 0: return {1.0, 0.0};
-                case 1: return {0.0, neg ? 1.0 : -1.0};
-                case 2: return {-1.0, 0.0};
-                default: return {0.0, neg ? -1.0 : 1.0};
-            }
-        };
-        auto coeff = [&](int k) {
-            return (k == 0 ? 1.0 : 2.0) * pow_phase(k) *
-                   bessel[static_cast<std::size_t>(k)];
-        };
-        const std::complex<double> c0 = coeff(0);
-        const std::complex<double> c1 = coeff(1);
+        const std::vector<std::complex<double>> c =
+            ses::chebyshev_coefficients(bessel, dt < 0.0);
         ChebFirst fp{};
-        fp.c0re = static_cast<float>(c0.real());
-        fp.c0im = static_cast<float>(c0.imag());
-        fp.c1re = static_cast<float>(c1.real());
-        fp.c1im = static_cast<float>(c1.imag());
+        fp.c0re = static_cast<float>(c[0].real());
+        fp.c0im = static_cast<float>(c[0].imag());
+        fp.c1re = static_cast<float>(c[1].real());
+        fp.c1im = static_cast<float>(c[1].imag());
         fp.R = static_cast<float>(R);
         fp.n = static_cast<std::uint32_t>(dim_);
-        write_ubo(*ctx_, first_ubo_, &fp, sizeof(fp));
+        write_ubo(*ctx_, first_ubo_, fp);
         char* base = static_cast<char*>(cheb_dyn_ubo_.mapped);
         for (int k = 2; k <= K; ++k) {
-            const std::complex<double> c = coeff(k);
+            const std::complex<double> ck = c[static_cast<std::size_t>(k)];
             ChebNext slot{};
-            slot.cre = static_cast<float>(c.real());
-            slot.cim = static_cast<float>(c.imag());
+            slot.cre = static_cast<float>(ck.real());
+            slot.cim = static_cast<float>(ck.imag());
             slot.R = static_cast<float>(R);
             slot.two = 2.0f;
             slot.n = static_cast<std::uint32_t>(dim_);
@@ -522,25 +511,24 @@ public:
             return false;
         }
         VkCommandBuffer cb = shot.cb();
-        const std::uint32_t groups = group_count(dim_);
         const VkDeviceSize bytes = dim_ * 2 * sizeof(float);
         const VkBufferCopy full{0, 0, bytes};
         vkCmdCopyBuffer(cb, state_.buf, t_prev_.buf, 1, &full);  // T_0
         barrier_transfer_to_compute(cb);
         ham_k_.bind(cb, mv_state_set_);  // hbuf = H*T_0
-        vkCmdDispatch(cb, groups, 1, 1);
+        ham_k_.dispatch_1d(cb, dim_);
         barrier_compute_to_compute(cb);
         first_k_.bind(cb, first_set_);  // T_1 -> t_cur, result = c0 T0 + c1 T1
-        vkCmdDispatch(cb, groups, 1, 1);
+        first_k_.dispatch_1d(cb, dim_);
         barrier_compute_to_compute(cb);
         for (int k = 2; k <= K; ++k) {
             const int r = (k - 2) % 3;
             ham_k_.bind(cb, mv_ring_set_[r]);  // hbuf = H*T_{k-1}
-            vkCmdDispatch(cb, groups, 1, 1);
+            ham_k_.dispatch_1d(cb, dim_);
             barrier_compute_to_compute(cb);
             next_k_.bind(cb, next_ring_set_[r],
                          static_cast<std::uint32_t>(k) * kChebSlot);
-            vkCmdDispatch(cb, groups, 1, 1);  // T_k -> ring[(r+2)%3], result += c_k T_k
+            next_k_.dispatch_1d(cb, dim_);  // T_k -> ring[(r+2)%3], result += c_k T_k
             barrier_compute_to_compute(cb);
         }
         memory_barrier(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -558,9 +546,11 @@ public:
         return true;
     }
 
-    // Full 2^16 state -> host staging; vkcheck readback only (measure_exact
-    // samples and collapses on the device, no download).
-    bool download_state() {
+    // Full 2^16 state -> host staging: for leaving the GPU path and for vkcheck.
+    [[nodiscard]] bool download_state() {
+        if (device_lost()) {
+            return false;
+        }
         if (!copy_sync(*ctx_, state_.buf, staging_.buf,
                        dim_ * 2 * sizeof(float), CopyDir::to_host)) {
             return false;
@@ -584,29 +574,28 @@ public:
     // rotate n->z, Born-sample a basis state, collapse, rotate back. Returns the
     // sampled bitstring m (bit i set = site i is -n), nullopt on GPU failure.
     // Refreshes bloch(); the repurposed half-field site UBOs are self-restored.
-    std::optional<std::uint32_t> measure_exact(double nx, double ny, double nz,
-                                               double u) {
-        const double th = std::acos(std::clamp(nz, -1.0, 1.0));
-        const double axn = std::hypot(-ny, nx);
-        const double ax = axn > 1e-12 ? -ny / axn : 1.0;
-        const double ay = axn > 1e-12 ? nx / axn : 0.0;
-        if (!apply_uniform_rotation(ax, ay, 0.0, -th)) {  // n -> z
+    [[nodiscard]] std::optional<std::uint32_t> measure_exact(
+        double nx, double ny, double nz, double u) {
+        if (device_lost()) {
+            return std::nullopt;
+        }
+        const auto [axis, th] = ses::z_to_axis({nx, ny, nz});
+        if (!apply_uniform_rotation(axis.x, axis.y, 0.0, -th)) {  // n -> z
             write_field_gates();
             return std::nullopt;
         }
         BornParams bp{};
         bp.u = static_cast<float>(u);
-        write_ubo(*ctx_, sample_ubo_, &bp, sizeof(bp));
-        const ses::SiteGate g_back = ses::site_gate_matrix(ax, ay, 0.0, th);
+        write_ubo(*ctx_, sample_ubo_, bp);
+        const ses::SiteGate g_back = ses::site_gate_matrix(axis.x, axis.y, 0.0, th);
         for (int i = 0; i < ses::kExactSites; ++i) {
             write_site_gate(g_back, i,
                             site_ubo_full_[static_cast<std::size_t>(i)]);
         }
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
-            if (!ctx_->device_lost) {
-                (void)apply_uniform_rotation(ax, ay, 0.0, th);  // roll back z -> n
-            }
+            // roll back z -> n; refused too, the register is of no further use
+            state_lost_ = !apply_uniform_rotation(axis.x, axis.y, 0.0, th);
             write_field_gates();
             return std::nullopt;
         }
@@ -615,19 +604,15 @@ public:
         vkCmdDispatch(cb, 1, 1, 1);
         barrier_compute_to_compute(cb);
         collapse_k_.bind(cb, collapse_set_);
-        vkCmdDispatch(cb, group_count(dim_), 1, 1);
+        collapse_k_.dispatch_1d(cb, dim_);
         for (int i = 0; i < ses::kExactSites; ++i) {
             dispatch_site(cb, i, false, site_set_full_);  // z -> n in same submit
         }
         barrier_compute_to_compute(cb);
-        reduce_k_.bind(cb, reduce_set_);
-        vkCmdDispatch(cb, static_cast<std::uint32_t>(ses::kExactSites), 1, 1);
-        barrier_compute_to_transfer(cb);
+        record_reduce(cb);
         const VkBufferCopy rm{0, 0, sizeof(std::uint32_t)};
         vkCmdCopyBuffer(cb, m_dev_.buf, m_host_.buf, 1, &rm);
-        const VkBufferCopy rb{0, 0, kBlochFloats * sizeof(float)};
-        vkCmdCopyBuffer(cb, bloch_dev_.buf, bloch_host_.buf, 1, &rb);
-        barrier_transfer_to_host(cb);
+        record_bloch_to_host(cb);
         if (!shot.submit_and_wait(*ctx_)) {
             write_field_gates();
             return std::nullopt;
@@ -670,7 +655,7 @@ private:
         fill_c(sp.row0 + 2, u.a01);
         fill_c(sp.row1, u.a10);
         fill_c(sp.row1 + 2, u.a11);
-        write_ubo(*ctx_, ubo, &sp, sizeof(sp));
+        write_ubo(*ctx_, ubo, sp);
     }
     // (Re)fill both site UBO banks from the stored field/dt: half = per-step-end
     // sweep, full = merged step-boundary (2x angle). No-op without a field.
@@ -696,21 +681,27 @@ private:
             barrier_compute_to_compute(cb);
         }
         site_k_.bind(cb, sets[static_cast<std::size_t>(s)]);
-        vkCmdDispatch(cb, half_groups_, 1, 1);
+        site_k_.dispatch_1d(cb, dim_ / 2);
     }
     void dispatch_bond(VkCommandBuffer cb, int b, bool first) {
         if (!first) {
             barrier_compute_to_compute(cb);
         }
         bond_k_.bind(cb, bond_set_[static_cast<std::size_t>(b)]);
-        vkCmdDispatch(cb, quarter_groups_, 1, 1);
+        bond_k_.dispatch_1d(cb, dim_ / 4);
     }
-    // One workgroup per site reduces state_ -> bloch_dev_, then copy 48 floats
-    // to host. Caller must barrier the state writes visible to this read.
-    void record_reduce_and_copy(VkCommandBuffer cb) {
+    // One workgroup per site reduces state_ -> bloch_dev_, ready to copy.
+    // Caller must barrier the state writes visible to this read.
+    void record_reduce(VkCommandBuffer cb) {
         reduce_k_.bind(cb, reduce_set_);
         vkCmdDispatch(cb, static_cast<std::uint32_t>(ses::kExactSites), 1, 1);
         barrier_compute_to_transfer(cb);
+    }
+    void record_reduce_and_copy(VkCommandBuffer cb) {
+        record_reduce(cb);
+        record_bloch_to_host(cb);
+    }
+    void record_bloch_to_host(VkCommandBuffer cb) {
         const VkDeviceSize bytes = kBlochFloats * sizeof(float);
         const VkBufferCopy r{0, 0, bytes};
         vkCmdCopyBuffer(cb, bloch_dev_.buf, bloch_host_.buf, 1, &r);
@@ -788,8 +779,6 @@ private:
 
     DeviceContext* ctx_ = nullptr;
     std::size_t dim_ = 0;
-    std::uint32_t half_groups_ = 0;
-    std::uint32_t quarter_groups_ = 0;
     static constexpr int nbonds_ = static_cast<int>(ses::exact_bonds.size());
     Buffer state_{};
     Buffer staging_{};
@@ -830,6 +819,7 @@ private:
     double dt_ = 0.0;
     bool has_field_ = false;
     bool cheb_warned_ = false;
+    bool state_lost_ = false;
     bool ready_ = false;
 };
 
@@ -852,16 +842,14 @@ public:
     [[nodiscard]] bool initialize(DeviceContext& ctx) {
         ctx_ = &ctx;
         if (!snap_k_.create(ctx, k_spin_mf_snapshot_spv,
-                            k_spin_mf_snapshot_spv_size,
                             {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                              {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                              {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}}) ||
-            !sweep_k_.create(ctx, k_spin_mf_sweep_spv, k_spin_mf_sweep_spv_size,
+            !sweep_k_.create(ctx, k_spin_mf_sweep_spv,
                              {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                               {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                               {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}}) ||
             !meas_k_.create(ctx, k_spin_mf_measure_spv,
-                            k_spin_mf_measure_spv_size,
                             {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                              {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                              {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
@@ -895,7 +883,7 @@ public:
         }
         SnapParams snp{};
         snp.n_sites = static_cast<std::uint32_t>(kSites);
-        write_ubo(ctx, snap_ubo_, &snp, sizeof(snp));
+        write_ubo(ctx, snap_ubo_, snp);
         // 4 sets (snap/sweep0/sweep1/meas): 9 storage + 4 uniform descriptors.
         if (!arena_.create(ctx, 4, 9, 4)) {
             return false;
@@ -986,14 +974,14 @@ public:
         p.ny = static_cast<std::uint32_t>(kNy);
         p.h = static_cast<float>(0.5 * dt);
         p.parity = 0;
-        write_ubo(*ctx_, ubo0_, &p, sizeof(p));
+        write_ubo(*ctx_, ubo0_, p);
         p.h = static_cast<float>(dt);
         p.parity = 1;
-        write_ubo(*ctx_, ubo1_, &p, sizeof(p));
+        write_ubo(*ctx_, ubo1_, p);
     }
 
-    bool upload(const std::vector<std::complex<double>>& up,
-                const std::vector<std::complex<double>>& dn) {
+    [[nodiscard]] bool upload(const std::vector<std::complex<double>>& up,
+                              const std::vector<std::complex<double>>& dn) {
         if (static_cast<int>(up.size()) < kSites ||
             static_cast<int>(dn.size()) < kSites) {
             return false;
@@ -1018,7 +1006,7 @@ public:
         }
         VkCommandBuffer cb = shot.cb();
         snap_k_.bind(cb, snap_set_);
-        vkCmdDispatch(cb, site_groups(), 1, 1);
+        snap_k_.dispatch_1d(cb, kSites);
         copy_bloch_to_host(cb);
         if (!shot.submit_and_wait(*ctx_)) {
             return false;
@@ -1029,7 +1017,7 @@ public:
     }
 
     // n steps; each = snapshot + parity sweeps 0,1,0. Reads back 48 Bloch floats.
-    bool step(int n) {
+    [[nodiscard]] bool step(int n) {
         if (n <= 0) {
             return true;
         }
@@ -1038,22 +1026,21 @@ public:
             return false;
         }
         VkCommandBuffer cb = shot.cb();
-        const std::uint32_t groups = site_groups();
         for (int k = 0; k < n; ++k) {
             if (k > 0) {
                 barrier_compute_to_compute(cb);
             }
             snap_k_.bind(cb, snap_set_);
-            vkCmdDispatch(cb, groups, 1, 1);
+            snap_k_.dispatch_1d(cb, kSites);
             barrier_compute_to_compute(cb);
             sweep_k_.bind(cb, sweep0_set_);
-            vkCmdDispatch(cb, groups, 1, 1);
+            sweep_k_.dispatch_1d(cb, kSites);
             barrier_compute_to_compute(cb);
             sweep_k_.bind(cb, sweep1_set_);
-            vkCmdDispatch(cb, groups, 1, 1);
+            sweep_k_.dispatch_1d(cb, kSites);
             barrier_compute_to_compute(cb);
             sweep_k_.bind(cb, sweep0_set_);
-            vkCmdDispatch(cb, groups, 1, 1);
+            sweep_k_.dispatch_1d(cb, kSites);
         }
         copy_bloch_to_host(cb);
         if (!shot.submit_and_wait(*ctx_)) {
@@ -1071,14 +1058,15 @@ public:
 
     // Born-measure every site along unit axis n with host uniform draws u16
     // (one per site); collapses each spinor and refreshes bloch().
-    bool measure(double nx, double ny, double nz, const float* u16) {
+    [[nodiscard]] bool measure(double nx, double ny, double nz,
+                               std::span<const float, kSites> u16) {
         AxisParams ap{};
         ap.nx = static_cast<float>(nx);
         ap.ny = static_cast<float>(ny);
         ap.nz = static_cast<float>(nz);
         ap.n_sites = static_cast<std::uint32_t>(kSites);
-        write_ubo(*ctx_, axis_ubo_, &ap, sizeof(ap));
-        std::memcpy(u_buf_.mapped, u16, kSites * sizeof(float));
+        write_ubo(*ctx_, axis_ubo_, ap);
+        std::memcpy(u_buf_.mapped, u16.data(), u16.size_bytes());
         vmaFlushAllocation(ctx_->allocator, u_buf_.alloc, 0, VK_WHOLE_SIZE);
         OneShot shot;
         if (!shot.begin_compute(*ctx_)) {
@@ -1086,7 +1074,7 @@ public:
         }
         VkCommandBuffer cb = shot.cb();
         meas_k_.bind(cb, meas_set_);
-        vkCmdDispatch(cb, site_groups(), 1, 1);
+        meas_k_.dispatch_1d(cb, kSites);
         copy_bloch_to_host(cb);
         if (!shot.submit_and_wait(*ctx_)) {
             return false;
@@ -1109,10 +1097,6 @@ private:
     struct alignas(16) SnapParams {
         std::uint32_t n_sites, pad0, pad1, pad2;
     };
-    // Site kernels declare local_size_x = kFusedWorkgroup.
-    static std::uint32_t site_groups() {
-        return group_count(static_cast<std::uint64_t>(kSites), kFusedWorkgroup);
-    }
     void copy_bloch_to_host(VkCommandBuffer cb) {
         barrier_compute_to_transfer(cb);
         const VkBufferCopy r{0, 0, kBlochFloats * sizeof(float)};

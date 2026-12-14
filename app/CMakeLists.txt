@@ -70,14 +70,18 @@ endif()
 # Opt-in: a full arc sweep is a multi-minute GPU battery, too heavy for the red/green loop.
 option(SES_ARC_TESTS "Register the --selftest-* arcs as ctest entries (slow, GPU)" OFF)
 if(SES_ARC_TESTS)
-    foreach(_arc IN ITEMS anderson benzene benzene-pi benzene-ring benzene-shell billiard
-            bloch bouncer
-            carpet
-            cascade cat corral decay doubleslit2d
-            dw1d efield energy h2p h2p-orbitals kepler ladder1d landau magnetic
-            manifold morse1d partial probe-fault project-fault pt1d qdot qpc2d
-            rabi rotate
-            rotor rutherford scene spin spins trapdecay tunnel tunnel1d)
+    if(NOT SES_BUILD_TESTS)
+        message(FATAL_ERROR "SES_ARC_TESTS needs SES_BUILD_TESTS=ON: ctest registers nothing without it.")
+    endif()
+    # kArcSpecs is the list: every {"selftest-*", ...} row becomes one entry.
+    set(_arc_table "${CMAKE_SOURCE_DIR}/scenario/src/selftest_arcs.ixx")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_arc_table}")
+    file(STRINGS "${_arc_table}" _arc_rows REGEX "{\"selftest-[a-z0-9-]+\",")
+    if(NOT _arc_rows)
+        message(FATAL_ERROR "No {\"selftest-*\", ...} row in ${_arc_table}.")
+    endif()
+    foreach(_row IN LISTS _arc_rows)
+        string(REGEX REPLACE "^.*{\"selftest-([a-z0-9-]+)\",.*$" "\\1" _arc "${_row}")
         add_test(NAME Arc.${_arc}
                  COMMAND sesolver_app --selftest-${_arc})
         set_tests_properties(Arc.${_arc} PROPERTIES

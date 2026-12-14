@@ -62,6 +62,7 @@ import ses.scenario.ptwell1d_director;
 import ses.scenario.tunneling1d_director;
 import ses.scenario.selftest_arcs;
 import ses.camera;
+import ses.surface_pick;
 import ses.view_state;
 import ses.vk.render_blobs;
 import app.imgui_ui;
@@ -70,22 +71,17 @@ import ses.vk.vram_probe;
 
 namespace {
 
-bool g_headless_mode = false;
-
-[[noreturn]] void fatal_shell_error(const char* stage, const char* detail) {
-    std::fprintf(stderr, "%s: %s\n", stage, detail);
-    if (!g_headless_mode) {
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, stage, detail, nullptr);
-    }
-    std::exit(EXIT_FAILURE);
-}
-
 // The ImGui backend ignores its own Vulkan failures and goes on with null
 // handles unless this stops it.
 void check_imgui_vk_result(VkResult r) {
-    if (r < VK_SUCCESS) {
-        fatal_shell_error("ImGui Vulkan backend", ses_vk::vk_result_str(r));
+    if (r >= VK_SUCCESS) {
+        return;
     }
+    constexpr const char* kStage = "ImGui Vulkan backend";
+    const char* detail = ses_vk::vk_result_str(r);
+    std::fprintf(stderr, "%s: %s\n", kStage, detail);
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, kStage, detail, nullptr);
+    std::exit(EXIT_FAILURE);
 }
 
 constexpr std::uint64_t kTickMs = 16;
@@ -127,12 +123,7 @@ public:
         // presenting would tie the loop to vsync + Windows' occlusion throttle,
         // which strangles the sim rate and false-fails wall-clock verdicts.
         // A render arc (ArcSpec::render) still renders, but OFFSCREEN.
-        for (const std::string& a : args_) {
-            if (is_headless_flag(a)) {
-                headless_ = true;
-                g_headless_mode = true;
-            }
-        }
+        headless_ = std::ranges::any_of(args_, is_headless_flag);
         for (const ses_shell::ArcSpec& arc : ses_shell::kArcSpecs) {
             if (arc.render && has_arg((std::string("--") + arc.flag).c_str())) {
                 needs_render_ = true;
@@ -195,9 +186,13 @@ public:
             fail_fatal("Vulkan surface extensions", SDL_GetError());
         }
         const std::vector<const char*> exts{sdl_exts, sdl_exts + n_ext};
-        if (vk_ctx_.create_instance(want_validation, exts) != ses_vk::Boot::ok) {
+        const ses_vk::Boot inst = vk_ctx_.create_instance(want_validation, exts);
+        if (inst != ses_vk::Boot::ok) {
             fail_fatal("Vulkan instance",
-                       "no Vulkan runtime on this machine");
+                       inst == ses_vk::Boot::no_driver
+                           ? "no Vulkan runtime on this machine"
+                           : "Vulkan instance creation failed (layer or "
+                             "extension missing; see stderr)");
         }
         if (!SDL_Vulkan_CreateSurface(window_, vk_ctx_.instance, nullptr,
                                       &surface_)) {
@@ -321,8 +316,10 @@ public:
                 last_tick_ = now - kTickMs;
             }
             ticked_ = false;
+            int wall_ticks = 0;  // paused or not
             while (now - last_tick_ >= kTickMs) {
                 last_tick_ += kTickMs;
+                ++wall_ticks;
                 // No ticks before init_compute: a fresh 3D director would
                 // take a 256^3 CPU-fallback step on this thread that its GPU
                 // path discards a moment later (ticks are dropped, not owed).
@@ -351,6 +348,7 @@ public:
                 // Compute half runs before any render (offscreen engine frames
                 // must not interleave a render), once per frame even while
                 // paused (Key E works paused). Physics arcs skip rendering.
+                director_->set_display_ticks(wall_ticks);
                 director_->run_frame();
                 if (director_->take_title_dirty()) {
                     refresh_status();
@@ -447,9 +445,9 @@ public:
     void set_absorbance(double a) { view_.set_absorbance(a); }
     // Selftest hook: z-normal density slice sheet through z = 0.
     void enable_cross_section_demo() {
-        ui_.slice_on = true;
-        ui_.slice_axis = 2;
-        ui_.slice_map = 0;     // density
+        ui_.section.slice_on = true;
+        ui_.section.slice_axis = 2;
+        ui_.section.slice_map = ses::SliceMap::Density;
     }
     void set_time_scale(int scale) {
         director_->set_time_scale(scale);
@@ -465,11 +463,13 @@ public:
                director_->steps_per_tick_x1();
     }
 
-    // ImGui panel entry point: feed a scenario key as if typed.
-    void press(char ch) {
-        if (director_->handle_key(ch)) {
+    // Offer a key to the scene, typed or from a panel button; true = taken.
+    bool press(char ch) {
+        const bool taken = director_->handle_key(ch);
+        if (taken) {
             refresh_status();
         }
+        return taken;
     }
 
     int scene_index() const { return scene_index_; }
@@ -519,7 +519,7 @@ public:
     ses_shell::SpinsApi* sn() { return director_->spins(); }
     bool manifold_ready() const { return director_->scene_ready(); }
     void debug_set_camera_distance(double d) {
-        distance_ = std::clamp(d, 4.0, 300.0);
+        set_distance(d);
     }
 
     // Validation-layer errors so far (0 without SES_VK_VALIDATION=1).
@@ -594,8 +594,6 @@ private:
         }
         std::fprintf(stderr, "scene: switching to %s\n", scene_table_name(idx));
         if (vkDeviceWaitIdle(vk_ctx_.device) != VK_SUCCESS) {
-            // No idle guarantee (device lost): tearing down live resources
-            // would be UB.
             fail_fatal("Vulkan device",
                        "wait-idle failed before scene switch");
         }
@@ -618,7 +616,7 @@ private:
         distance_ = director_->default_camera_distance();
         azimuth_ = director_->default_camera_azimuth();
         elevation_ = director_->default_camera_elevation();
-        acc_prev_ = {};
+        acc_prev_.reset();
         paused_ = false;
         compute_init_done_ = false;
         refresh_status();
@@ -710,13 +708,12 @@ private:
                     if (!io.WantCaptureMouse &&
                         e.button.button == SDL_BUTTON_RIGHT) {
                         if (auto* qd = director_->qdot()) {
-                            double gx = 0.0;
-                            double gy = 0.0;
+                            const ses::StagePick p =
+                                pick_stage(e.button.x, e.button.y);
                             const double box = box_half_extent();
-                            if (pick_stage(e.button.x, e.button.y, &gx,
-                                           &gy) &&
-                                std::abs(gx) <= box && std::abs(gy) <= box) {
-                                qd->begin_grab(gx, gy);
+                            if (p.hit && std::abs(p.x) <= box &&
+                                std::abs(p.y) <= box) {
+                                qd->begin_grab(p.x, p.y);
                                 grab_pixels_ = 0.0;
                             }
                         }
@@ -754,11 +751,9 @@ private:
                     break;
                 case SDL_EVENT_MOUSE_WHEEL:
                     if (!io.WantCaptureMouse) {
-                        // Per-notch zoom: SDL gives ~1 unit/notch; 120 sets
-                        // ~11% per notch.
-                        distance_ *=
-                            std::pow(0.999, 120.0 * e.wheel.y);
-                        distance_ = std::clamp(distance_, 4.0, 300.0);
+                        // x0.887 per wheel notch
+                        set_distance(distance_ *
+                                     std::pow(0.999, 120.0 * e.wheel.y));
                     }
                     break;
                 default:
@@ -767,26 +762,20 @@ private:
         }
     }
 
-    // Window point -> z=0 stage plane via the orbit camera (ses.camera
-    // unproject_to_z0; CONTRACT: pick_test).
-    bool pick_stage(float mx, float my, double* out_x, double* out_y) {
+    // Window point -> stage (x, y) under the drawn surface.
+    ses::StagePick pick_stage(float mx, float my) const {
         int w = 0;
         int h = 0;
         SDL_GetWindowSize(window_, &w, &h);
         if (w <= 0 || h <= 0) {
-            return false;
+            return {};
         }
         const double ndc_x = 2.0 * mx / w - 1.0;
         const double ndc_y = 1.0 - 2.0 * my / h;
-        const ses::StagePick p =
-            ses::unproject_to_z0(azimuth_, elevation_, distance_,
+        return ses::pick_surface(director_->mesh(), azimuth_, elevation_,
+                                 distance_,
                                  ses::kStageFovy,  // the renderer's projection
                                  static_cast<double>(w) / h, ndc_x, ndc_y);
-        if (p.hit) {
-            *out_x = p.x;
-            *out_y = p.y;
-        }
-        return p.hit;
     }
 
     // Generic keys handled here; anything else is offered to the scenario as
@@ -806,25 +795,17 @@ private:
                 measure_now();
                 return;
             case SDLK_F:
-                // Scene hotkey first; an unhandled F toggles the flow tracers
-                // (Bohmian current).
-                if (director_->handle_key('F')) {
-                    refresh_status();  // as the Z branch and the generic path do
-                    return;
+                if (!press('F')) {
+                    toggle_flow();
                 }
-                toggle_flow();
                 return;
             case SDLK_TAB:
                 toggle_view_mode();
                 return;
             case SDLK_Z:
-                // Scene hotkey first (hydrogen z-rotation); unhandled Z snaps
-                // the camera.
-                if (director_->handle_key('Z')) {
-                    refresh_status();
-                    return;
+                if (!press('Z')) {
+                    snap_camera_z();
                 }
-                snap_camera_z();
                 return;
             case SDLK_LEFTBRACKET:
                 view_.step_absorbance(-1);
@@ -841,12 +822,18 @@ private:
         } else if (key >= SDLK_A && key <= SDLK_Z) {
             ch = static_cast<char>('A' + (key - SDLK_A));
         }
-        if (ch != '\0' && director_->handle_key(ch)) {
-            refresh_status();
+        if (ch != '\0') {
+            press(ch);
         }
     }
 
     void refresh_status() { status_text_ = director_->title_text(); }
+
+    void set_distance(double bohr) {
+        constexpr double kMin = 4.0;
+        constexpr double kMax = 300.0;
+        distance_ = std::clamp(bohr, kMin, kMax);
+    }
 
     // The DRAW half (ses_vk): render() is synchronous -- the presenter
     // samples afterwards.
@@ -881,20 +868,7 @@ private:
         in.flow_animate = ticked_;
         in.flow_dt =
             static_cast<float>(ses::flow_advect_dt(director_->time_scale()));
-        in.clip_on = ui_.clip_on;
-        in.clip_axis = ui_.clip_axis;
-        in.clip_sign = ui_.clip_sign;
-        in.clip_offset = ui_.clip_offset;
-        in.slice_on = ui_.slice_on;
-        in.slice_axis = ui_.slice_axis;
-        in.slice_offset = ui_.slice_offset;
-        in.slice_map = ui_.slice_map;
-        // Field-compared (a packed weighted sum could alias two simultaneous
-        // control edits and freeze the accumulator).
-        const PlaneState plane{ui_.clip_on,      ui_.clip_axis,
-                               ui_.clip_sign,    ui_.clip_offset,
-                               ui_.slice_on,     ui_.slice_axis,
-                               ui_.slice_offset, ui_.slice_map};
+        in.section = ui_.section;
         // Overlay polylines (1D phasor curves, photon streaks).
         const int nov = std::min(director_->overlay_curve_count(),
                                  ses_vk::SceneRenderer::kMaxOverlayCurves);
@@ -941,64 +915,52 @@ private:
             in.mesh = &director_->mesh();
             in.mesh_colors = &director_->colors();
         }
-        // Temporal accumulation: average only while NOTHING changed (camera,
-        // display params, flash, psi volume, animating particles).
+        // Temporal accumulation: average only while NOTHING changed.
         in.frame_index = static_cast<float>(frame_index_++ % 4096);
         const bool volume_written = director_->take_volume_written();
-        const bool scene_static =
-            !volume_written && in.mesh == nullptr &&
-            azimuth_ == acc_prev_.azimuth &&
-            elevation_ == acc_prev_.elevation &&
-            distance_ == acc_prev_.distance && in.peak == acc_prev_.peak &&
-            view_.absorbance == acc_prev_.absorbance && in.flash == 0.0f &&
-            acc_prev_.flash == 0.0f && in.cloud == acc_prev_.cloud &&
-            plane == acc_prev_.plane &&
-            // A flow toggle (F) redraws the streaks even on a paused frame;
-            // averaged in, it would fade in at 1/N or be skipped once converged.
-            in.flow == acc_prev_.flow;
-        if (!scene_static) {
-            props_prev_.clear();
-        }
-        in.accumulate = ses::accumulate_frame(
-            scene_static && !props_moved(in), in.flow && in.flow_animate,
-            /*overlay_curves=*/0);
+        const AccumKey key{.azimuth = azimuth_,
+                           .elevation = elevation_,
+                           .distance = distance_,
+                           .peak = in.peak,
+                           .absorbance = view_.absorbance,
+                           .flash = in.flash,
+                           .cloud = in.cloud,
+                           .section = in.section,
+                           .flow = in.flow};
+        const bool scene_static = !volume_written && in.mesh == nullptr &&
+                                  in.flash == 0.0f && acc_prev_ == key;
+        in.accumulate =
+            ses::accumulate_frame(scene_static, in.flow && in.flow_animate,
+                                  scene_static && props_moved(in));
         // Occupancy + self-shadow rebuild when the field or the absorbance
         // dial (baked into the shadow transmittance) moved.
-        in.volume_changed =
-            volume_written || view_.absorbance != acc_prev_.absorbance;
-        acc_prev_ = {azimuth_, elevation_, distance_, in.peak, view_.absorbance,
-                     in.flash, in.cloud, plane, in.flow};
+        in.volume_changed = volume_written || !acc_prev_ ||
+                            acc_prev_->absorbance != key.absorbance;
+        acc_prev_ = key;
         last_render_ok_ = vk_renderer_.render(in);
     }
 
-    // Overlay curves or marker balls changed since the last call. Compares the
-    // vertices: a flying photon streak keeps its buffer, a resting frame line
-    // (1D/2D/spin scenes) must not block the averaging.
+    // Overlay curves or marker balls changed since the last call.
     bool props_moved(const ses_vk::SceneRenderer::FrameInput& in) {
-        props_now_.clear();
-        const auto add = [this](const float* v, int n) {
-            props_now_.insert(props_now_.end(), v, v + n);
-        };
+        prop_views_.clear();
         for (int c = 0; c < in.overlay_count; ++c) {
             const ses_vk::SceneRenderer::OverlayCurve& oc = in.overlay[c];
-            props_now_.insert(props_now_.end(),
-                              {static_cast<float>(oc.count), oc.r, oc.g, oc.b,
-                               oc.a, oc.fill ? 1.0f : 0.0f,
-                               oc.rgba != nullptr ? 1.0f : 0.0f});
-            add(oc.xyz, 3 * oc.count);
-            if (oc.rgba != nullptr) {
-                add(oc.rgba, 4 * oc.count);
-            }
+            const std::size_t n = static_cast<std::size_t>(oc.count);
+            prop_views_.push_back(
+                {.xyz = {oc.xyz, 3 * n},
+                 .rgba = {oc.rgba, oc.rgba != nullptr ? 4 * n : 0},
+                 .tint = {oc.r, oc.g, oc.b, oc.a},
+                 .fill = oc.fill});
         }
+        marker_floats_.clear();
         for (int m = 0; m < in.marker_count; ++m) {
             const ses_vk::SceneRenderer::Marker& mk = in.markers[m];
-            props_now_.insert(props_now_.end(),
-                              {mk.x, mk.y, mk.z, mk.radius, mk.r, mk.g, mk.b,
-                               mk.opacity});
+            marker_floats_.insert(marker_floats_.end(),
+                                  {mk.x, mk.y, mk.z, mk.radius, mk.r, mk.g,
+                                   mk.b, mk.opacity});
         }
-        const bool moved = props_now_ != props_prev_;
-        props_prev_.swap(props_now_);
-        return moved;
+        prop_views_.push_back({.xyz = marker_floats_});
+        return prop_motion_.moved(prop_views_);
     }
 
     // Context declared FIRST: members destroy in reverse order and all
@@ -1038,35 +1000,30 @@ private:
     std::uint64_t last_tick_ = 0;
     std::uint64_t headless_now_ms_ = 0;
 
-    // Cross-section controls snapshot for the accumulation early-out.
-    struct PlaneState {
-        bool clip_on = false;
-        int clip_axis = 0;
-        int clip_sign = 0;
-        float clip_offset = 0.0f;
-        bool slice_on = false;
-        int slice_axis = 0;
-        float slice_offset = 0.0f;
-        int slice_map = 0;
-        bool operator==(const PlaneState&) const = default;
+    // What a frame shows besides the field and the props.
+    struct AccumKey {
+        double azimuth;
+        double elevation;
+        double distance;
+        double peak;
+        double absorbance;
+        float flash;
+        bool cloud;
+        ses::CrossSection section;
+        bool flow;
+        bool operator==(const AccumKey&) const = default;
     };
-    struct AccumPrev {
-        double azimuth = 1e9, elevation = 0, distance = 0, peak = 0,
-               absorbance = 0;
-        float flash = 0.0f;
-        bool cloud = true;
-        PlaneState plane;
-        bool flow = false;
-    } acc_prev_;
-    std::vector<float> props_prev_;  // props_moved: last static frame's props
-    std::vector<float> props_now_;
+    std::optional<AccumKey> acc_prev_;  // the last rendered frame
+    ses::OverlayMotion prop_motion_;
+    std::vector<ses::OverlayCurveView> prop_views_;  // props_moved scratch
+    std::vector<float> marker_floats_;
     long long frame_index_ = 0;
     ses::ViewState view_;  // flow tracers (F) + fog absorbance ([ ])
     bool paused_ = false;
 
-    double azimuth_ = 0.6;
-    double elevation_ = 0.4;
-    double distance_ = 150.0;  // frames ~+-62 Bohr at 45 deg fovy (n<=6 body)
+    double azimuth_ = 0.0;  // the scene's default_camera_* at every switch
+    double elevation_ = 0.0;
+    double distance_ = 0.0;
 };
 
 template <typename DirectorT>
@@ -1136,7 +1093,7 @@ constexpr SceneEntry kScenes[] = {
      [](Shell& s) { app::draw_qdot_panel(s, s.ui(), *s.qd()); }},
     {"billiard2d", "2D quantum billiard",
      make_director<ses_shell::Billiard2DDirector>,
-     [](Shell& s) { app::draw_billiard_panel(s, s.ui(), *s.bd()); }},
+     [](Shell& s) { app::draw_billiard_panel(s, *s.bd()); }},
     {"anderson1d", "1D Anderson localization",
      make_director<ses_shell::Anderson1DDirector>,
      [](Shell& s) { app::draw_anderson_panel(s, s.ui(), *s.an()); }},

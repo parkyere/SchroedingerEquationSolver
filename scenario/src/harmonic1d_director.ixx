@@ -20,8 +20,8 @@ constexpr double kHo1dOmega = 0.25;
 constexpr double kHo1dOmegaMin = 0.05;
 // Nyquist would only bind near w ~ k_max/x_max ~ 10, past this stop.
 constexpr double kHo1dOmegaMax = 4.0;
-// x_n = sqrt((2n+1)/w) turning point must fit the box; 65536 pts keep
-// k_max well above Nyquist.
+// Turning points x_n = sqrt((2n+1)/w) fit the box, p_n = sqrt((2n+1) w)
+// << k_max = pi/h.
 constexpr double kHo1dBox = 100.0;    // Bohr half-extent
 constexpr int kHo1dPoints = 65536;
 constexpr double kHo1dDt = 0.04;
@@ -36,10 +36,9 @@ constexpr int kHo1dRandomTop = 5;
 // cat lobe offset x0 (coherent alpha = x0 sqrt(w/2)); photon-loss rate.
 constexpr double kHo1dCatX0 = 8.0;
 constexpr double kHo1dKappa = 0.05;
-// ladder_fock gates: in-band residual acceptance vs annihilated-norm refusal.
+// ladder_fock gate: in-band residual acceptance.
 constexpr double kHo1dFockResidualTol = 1e-2;
 constexpr double kHo1dFockResidualNote = 1e-6;  // dropped weight worth naming
-constexpr double kHo1dNorm2ZeroTol = 1e-6;
 
 class Harmonic1DDirector final : public Line1DDirector, public Ladder1dApi {
 public:
@@ -80,6 +79,7 @@ public:
             }
         }
         const ses::Rung rung = up ? ses::Rung::Raise : ses::Rung::Lower;
+        const double vanish = vanish_tol();
         double norm2 = 0.0;
         double dropped = 0.0;
         if (eigen) {
@@ -88,7 +88,8 @@ public:
             ses::Field1D trial = psi_;
             const ses::LadderBand band =
                 ses::ladder_fock(trial, omega_, rung,
-                                 up ? fock_top() : cap_level_);
+                                 up ? fock_top() : cap_level_, vanish,
+                                 kHo1dFockResidualTol);
             // No raw-operator fallback: its d/dx gains k_max/sqrt(2w) ~ 3e3 on
             // round-off per rung and the box edge breaks [a, adag] = 1.
             if (band.residual >= kHo1dFockResidualTol) {
@@ -99,11 +100,11 @@ public:
             }
             norm2 = band.norm2;
             dropped = band.residual;
-            if (norm2 >= kHo1dNorm2ZeroTol) {
+            if (norm2 >= vanish) {
                 psi_ = std::move(trial);
             }
         }
-        if (norm2 < kHo1dNorm2ZeroTol) {
+        if (norm2 < vanish) {
             note_ = "a|0> = 0: refused";
             title_dirty_ = true;
             return false;
@@ -118,12 +119,21 @@ public:
     }
 
     void set_omega(double w) override {
+        if (!std::isfinite(w)) {
+            return;
+        }
+        const double before = omega_;
         omega_ = std::clamp(w, kHo1dOmegaMin, kHo1dOmegaMax);
         // Sudden quench: well swapped under the LIVE (kept) psi.
         set_potential(ses::harmonic_potential(grid1d_, omega_));
         set_reset_target(ground());
         remeasure_caps();
         note_ = "quench: psi kept";
+        // Only a softer well lowers the lip V(xmax) under psi.
+        const double past = omega_ < before ? weight_past_box() : 0.0;
+        if (past > kHo1dFockResidualNote) {
+            note_ += strf(", {:.0e} of it past the box", past);
+        }
         classify();
     }
 
@@ -269,19 +279,18 @@ private:
             return;
         }
         spec_dirty_ = false;
-        spec_ = ses::ho1d_spectrum(psi_, omega_, 200.0 / kHaToEv);
+        spec_ =
+            ses::ho1d_spectrum(psi_, omega_, kStateSpectrumMaxEv / kHaToEv);
     }
 
     // no-jump damping ITP depends on omega & kappa; rebuild on change
     // (quench-safe: potential_ always matches omega_).
     void ensure_damp() {
-        if (damp_ && damp_w_ == omega_ && damp_k_ == kappa_) {
+        if (damp_ && damp_->omega() == omega_ && damp_->kappa() == kappa_) {
             return;
         }
         damp_ = std::make_unique<ses::PhotonLossDamper>(
             grid1d_, potential_, omega_, kappa_, dt_);
-        damp_w_ = omega_;
-        damp_k_ = kappa_;
     }
 
     // Var(H) < tol names the Fock level n, else superposition (-1). Every
@@ -304,8 +313,20 @@ private:
                 return;
             }
         }
-        cap_level_ = ses::ho_level_cap(grid1d_, omega_);
+        cap_level_ = ses::ho_level_cap(grid1d_, omega_, kHo1dVarEigenTol);
         cap_memo_.emplace_back(omega_, cap_level_);
+    }
+    // The Strang step squeezes a kept |0>: ||a psi||^2 up to (w^2 dt^2 / 8)^2.
+    double vanish_tol() const {
+        const double r = omega_ * omega_ * dt_ * dt_ / 8.0;
+        return std::max(ses::kLadderVanishEps, 2.0 * r * r);
+    }
+    // Weight above the last level the box holds: it wraps through the seam.
+    double weight_past_box() const {
+        ses::Field1D probe = psi_;
+        return ses::ladder_fock(probe, omega_, ses::Rung::Lower, cap_level_,
+                                ses::kLadderVanishEps, 0.0)
+            .residual;
     }
     // Fock band top (cap - 1) so an up-rung to fock_top()+1 stays in band.
     int fock_top() const { return cap_level_ - 1; }
@@ -320,8 +341,6 @@ private:
     bool spec_dirty_ = true;
     double kappa_ = 0.0;
     std::unique_ptr<ses::PhotonLossDamper> damp_;
-    double damp_w_ = -1.0;
-    double damp_k_ = -1.0;
     long long jumps_ = 0;
 };
 

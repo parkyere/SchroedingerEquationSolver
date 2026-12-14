@@ -368,6 +368,16 @@ inline std::vector<double> quadratic_cap_mask(const Grid3D& g, double width,
     return m;
 }
 
+// Absorbing scatterers: exp(-w0 (v / v_peak) dt), v their own potential.
+inline std::vector<double> fence_absorber_mask(const std::vector<double>& v,
+                                               double v_peak, double w0, double dt) {
+    std::vector<double> m(v.size());
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        m[i] = std::exp(-w0 * (v[i] / v_peak) * dt);
+    }
+    return m;
+}
+
 namespace potential_detail {
 
 inline std::vector<double> separable_mask(const Grid3D& g, const std::vector<double>& mx,

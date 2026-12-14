@@ -136,25 +136,8 @@ public:
     // P(|r| < radius) on the CPU truth.
     double containment(double radius) override {
         return probe_psi([radius](const ses::Field3D& psi) {
-            const ses::Grid3D& g = psi.grid();
-            const double r2 = radius * radius;
-            double inside = 0.0;
-            double total = 0.0;
-            for (int k = 0; k < g.z.n; ++k) {
-                const double z = g.z.coord(k);
-                for (int j = 0; j < g.y.n; ++j) {
-                    const double y = g.y.coord(j);
-                    for (int i = 0; i < g.x.n; ++i) {
-                        const double x = g.x.coord(i);
-                        const double w = std::norm(psi(i, j, k));
-                        total += w;
-                        if (x * x + y * y + z * z < r2) {
-                            inside += w;
-                        }
-                    }
-                }
-            }
-            return total > 0.0 ? inside / total : 0.0;
+            const std::array<ses::Vec3d, 1> origin{};
+            return ses::probability_near(psi, origin, radius);
         });
     }
     int state_count() const override { return exposed_states(); }
@@ -253,33 +236,14 @@ public:
         }
         return acc;
     }
-    int geometry() const override { return geom_; }
-    double parameter() const override { return param_; }
-    void set_geometry(int variant) override {
-        geom_ = variant;
-        param_ = geometry_parameter(variant);
-        apply_geometry();
-    }
-    void set_parameter(double p) override {
-        // ImGui fires every drag frame; an unchanged snapped geometry must not
-        // rebuild the 256^3 sim and drop the relax chain.
-        const double snapped = clamp_parameter(p);
-        if (geom_ == -1 && snapped == param_) {
-            return;
-        }
-        geom_ = -1;  // custom knob value
-        param_ = snapped;
-        apply_geometry();
-    }
 
     bool handle_key(char key) override {
         if (key == 'S' || key == 's') {
             seed_random();
             return true;
         }
-        // Digits 2..9 pick states 0..7; later: panel or benzene E/D. ('2' + k
-        // ran on past '9' into ':'..'I' with H2+'s 24 orbitals, swallowing
-        // global hotkeys such as F = flow -- the scene sees keys first.)
+        // States 0..7 only: the scene sees keys first, and '2' + k past '9'
+        // would swallow global hotkeys. Later states: panel or benzene E/D.
         if (key >= '2' && key <= '9' && key - '2' < state_count()) {
             prepare(key - '2');
             return true;
@@ -329,14 +293,8 @@ protected:
     virtual std::vector<double> charges() const {
         return std::vector<double>(centers().size(), 1.0);
     }
-    // Deflation-chain seed for state k (H2+ overrides prepare() instead).
-    virtual ses::Field3D excited_seed(int /*k*/) const { return ground_seed(); }
-    virtual ses::Field3D state_seed(int k) const {
-        return k == 0 ? ground_seed() : excited_seed(k);
-    }
-    virtual double geometry_parameter(int variant) const = 0;
-    virtual double clamp_parameter(double p) const = 0;
-    virtual void geometry_changed() {}
+    // Deflation-chain seed for state k.
+    virtual ses::Field3D state_seed(int /*k*/) const { return ground_seed(); }
     virtual ses::KrylovPlan krylov_plan() const {
         ses::KrylovPlan plan;
         plan.step = relax_dtau();
@@ -344,8 +302,6 @@ protected:
     }
     // Track of rung k: walk, chain order and deflation stay on it.
     virtual LadderTrack rung_track(int /*k*/) const { return {0, kStates}; }
-    // z parity rung k's relax keeps (-1 odd, +1 even); 0 = none.
-    virtual int rung_z_parity(int /*k*/) const { return 0; }
     // Known D2h mirror sector of rung k (nullopt = full-track deflation).
     virtual std::optional<ses::MirrorSector> rung_sector(int /*k*/) const {
         return std::nullopt;
@@ -382,43 +338,15 @@ protected:
         return out;
     }
 
-    // New geometry, fresh electron: rebuild potential, drop state caches,
-    // restart the ground relax.
-    void apply_geometry() {
-        if (gpu_ok_) {
-            engine_.wait_async();
-        }
-        sim_ = remake_simulation();
-        free_state_buffers();
-        cpu_is_truth_ = true;
-        gpu_time_ = 0.0;
-        pending_gpu_steps_ = 0;
-        stepping_ = BaseStepping::RealTime;
-        if (gpu_ok_) {
-            engine_.release_relax_tables();  // tables bake the OLD potential
-            upload_potential_tables();
-        }
-        geometry_changed();
-        title_dirty_ = true;
-        if (gpu_ok_) {
-            prepare(0);
-        } else {
-            stage_active_view();
-        }
-    }
-
-    // Gaussian seed is not an eigenstate; relax into the ground state on boot.
-    void on_gpu_ready() override { prepare(0); }
-
-    // A cached eigenstate goes straight back into psi (advance_chain alone
-    // returned at once, so a computed state could not be shown again without
-    // Reset); a relax still running for a later state is cancelled, as in
-    // seed_random -- psi is no longer its seed.
+    // A cached eigenstate goes straight back into psi; a relax still running
+    // for another state is cancelled (psi is no longer its seed).
     void show_cached(int k) {
+        if (!engine_.copy_into_psi(buf_[k])) {
+            return;
+        }
         release_krylov();
         engine_.release_relax_tables();
         stepping_ = BaseStepping::RealTime;
-        engine_.copy_into_psi(buf_[k]);
         cursor_.cached_shown(k);
         show_device_psi();
         title_dirty_ = true;
@@ -495,10 +423,8 @@ protected:
 
     // One frame's share of the restarted-Lanczos relax: the sequencer says
     // what to do, the engine does it. Only Steps spend the step budget.
-    // Steps, norm reductions, captures and uploads that did not run are
-    // reported (NaN / fail()): the run ends failed. NOT covered: the engine's
-    // axpy / scale / copy / inner product report nothing unless the device
-    // latches lost (REVIEW_BACKLOG).
+    // A command that did not run is reported (NaN / fail()) and ends the run
+    // failed; only copy_into_psi is void and tells nothing.
     void run_relax_batch() override {
         int budget = pending_gpu_steps_;
         while (krylov_ && !krylov_->done() && budget > 0) {
@@ -537,7 +463,7 @@ protected:
                     }
                     break;
                 case ses::KrylovAction::Purify:
-                    krylov_->purified(purify_psi());
+                    krylov_->fail();  // rung_sector fixes the sector instead
                     break;
                 case ses::KrylovAction::Done:
                     break;
@@ -581,11 +507,15 @@ protected:
 
     // psi -= sum <q|psi> q over `states` (coefficients' real parts to c when
     // given), then renormalize. Returns the norm left before that; NaN when
-    // the reduction did not run.
+    // any of it did not run.
     double project_out(std::span<const int> states, double* c) {
         for (std::size_t i = 0; i < states.size(); ++i) {
-            const std::complex<double> ov = engine_.inner_with_psi(states[i]);
-            engine_.add_state_into_psi(states[i], -ov.real(), -ov.imag());
+            std::complex<double> ov{};
+            if (!engine_.inner_with_psi(states[i], ov) ||
+                !engine_.add_state_into_psi(states[i], -ov.real(),
+                                            -ov.imag())) {
+                return std::numeric_limits<double>::quiet_NaN();
+            }
             if (c != nullptr) {
                 c[i] = ov.real();
             }
@@ -595,28 +525,21 @@ protected:
             return std::numeric_limits<double>::quiet_NaN();
         }
         const double norm = std::sqrt(std::max(np.sum, 0.0));
-        if (norm > kKrylovTinyNorm) {
-            engine_.scale(static_cast<float>(1.0 / norm));
+        if (norm > kKrylovTinyNorm &&
+            !engine_.scale(static_cast<float>(1.0 / norm))) {
+            return std::numeric_limits<double>::quiet_NaN();
         }
         return norm;
     }
 
-    // Deflate command. When a rung's full D2h mirror sector is known, project
-    // onto that sector first so fp32 noise in deeper states of the other seven
-    // sectors cannot regrow inside a block; otherwise project fixed z parity if
-    // requested. Then deflate lower cached states in the active subspace.
+    // Deflate command: the rung's own D2h mirror sector first (fp32 noise in
+    // deeper states of the other seven would regrow inside a block), then the
+    // lower cached states.
     double deflate_work() {
         if (const std::optional<ses::MirrorSector> sec =
                 rung_sector(cursor_.target);
-            sec.has_value()) {
-            if (!keep_mirror_sector(*sec)) {
-                return std::numeric_limits<double>::quiet_NaN();
-            }
-        } else {
-            const int parity = rung_z_parity(cursor_.target);
-            if (parity != 0 && !keep_z_parity(parity)) {
-                return std::numeric_limits<double>::quiet_NaN();
-            }
+            sec.has_value() && !keep_mirror_sector(*sec)) {
+            return std::numeric_limits<double>::quiet_NaN();
         }
         return project_out(deflate_, nullptr);
     }
@@ -633,83 +556,34 @@ protected:
         return engine_.upload_state(f.data());
     }
 
-    // psi <- its even (+1) or odd (-1) part under z -> -z, not renormalized.
-    // false = the projection or fallback readback/upload did not run.
-    bool keep_z_parity(int sign) {
-        if (engine_.mirror_project_ready()) {
-            return engine_.project_mirror(0, 0, sign);
-        }
-        if (!engine_.readback(readback_buf_)) {
-            return false;
-        }
-        ses::Field3D f = field_from_readback();
-        ses::project_mirror_parity(f, 2, sign);
-        return engine_.upload_state(f.data());
-    }
-
-    // psi -> a new resident state (CPU round trip; no psi->state GPU copy).
-    // `out` receives the normalized CPU field when given. -1 = failure.
-    int capture_psi(ses::Field3D* out) {
+    // psi -> a resident state and, normalized, the CPU field `out` (<H> needs
+    // the double field). -1 = failure.
+    int capture_psi(ses::Field3D& out) {
         if (!engine_.readback(readback_buf_)) {
             return -1;
         }
-        ses::Field3D f = field_from_readback();
-        ses::normalize(f);
-        const int handle = engine_.create_state_buffer(f.data());
-        if (out != nullptr) {
-            *out = std::move(f);
-        }
-        return handle;
-    }
-
-    // psi <- one mirror-parity sector of it, renormalized (CPU round trip:
-    // the lattice Hamiltonian commutes with the three mirrors): the sector
-    // whose component has the lowest <H> among those above kSectorFloor.
-    // Returns the share of the norm that sector held; NaN when the
-    // projection did not run.
-    double purify_psi() {
-        if (!engine_.readback(readback_buf_)) {
-            return std::numeric_limits<double>::quiet_NaN();
-        }
-        ses::Field3D f = field_from_readback();
-        ses::MirrorSector pick;
-        if (const std::optional<ses::MirrorSector> known =
-                rung_sector(cursor_.target);
-            known.has_value()) {
-            const std::array<ses::MirrorSector, 8> all = ses::mirror_sectors(f);
-            pick = *known;
-            pick.weight = 0.0;
-            for (const ses::MirrorSector& s : all) {
-                if (s.sx == known->sx && s.sy == known->sy &&
-                    s.sz == known->sz) {
-                    pick.weight = s.weight;
-                    break;
-                }
-            }
-        } else {
-            pick = ses::lowest_mirror_sector(f, sim_.potential(), kSectorFloor);
-        }
-        ses::project_mirror_sector(f, pick);
-        ses::normalize(f);
-        if (!engine_.upload_state(f.data())) {
-            return std::numeric_limits<double>::quiet_NaN();
-        }
-        return pick.weight;
+        out = field_from_readback();
+        ses::normalize(out);
+        return engine_.create_state_buffer(out.data());
     }
 
     // psi <- sum y_j q_j, renormalized; basis buffers stay allocated for
     // in-place reuse by the next cycle (release_krylov frees them when done).
     bool combine_basis(const std::vector<double>& y) {
-        engine_.copy_into_psi(basis_[0]);
-        engine_.scale(static_cast<float>(y[0]));
-        for (std::size_t j = 1; j < y.size(); ++j) {
-            engine_.add_state_into_psi(basis_[j], y[j], 0.0);
-        }
-        const ses_vk::Engine::NormPeak np = engine_.norm_and_peak();
-        if (!np.ok || !(np.sum > 0.0)) {
+        if (!engine_.copy_into_psi(basis_[0]) ||
+            !engine_.scale(static_cast<float>(y[0]))) {
             return false;
         }
-        engine_.scale(static_cast<float>(1.0 / std::sqrt(np.sum)));
+        for (std::size_t j = 1; j < y.size(); ++j) {
+            if (!engine_.add_state_into_psi(basis_[j], y[j], 0.0)) {
+                return false;
+            }
+        }
+        const ses_vk::Engine::NormPeak np = engine_.norm_and_peak();
+        if (!np.ok || !(np.sum > 0.0) ||
+            !engine_.scale(static_cast<float>(1.0 / std::sqrt(np.sum)))) {
+            return false;
+        }
         peak_ = np.peak / np.sum;
         return true;
     }
@@ -724,7 +598,7 @@ protected:
         stepping_ = BaseStepping::RealTime;
         ses::Field3D f{sim_.grid()};
         release_handle(buf_[at]);
-        buf_[at] = capture_psi(&f);
+        buf_[at] = capture_psi(f);
         title_dirty_ = true;
         if (buf_[at] < 0) {
             std::fprintf(stderr, "molecule: capture of relaxed state %d "
@@ -785,10 +659,8 @@ protected:
         if (!krylov_) {
             return;
         }
-        const bool restore = krylov_->orthogonalized() && basis_[0] >= 0;
-        if (restore) {
-            engine_.copy_into_psi(basis_[0]);
-        }
+        const bool restore = krylov_->orthogonalized() && basis_[0] >= 0 &&
+                             engine_.copy_into_psi(basis_[0]);
         release_krylov();
         cursor_.relax_stopped();
         engine_.release_relax_tables();
@@ -860,11 +732,7 @@ protected:
     }
 
     std::vector<SceneMarker> balls_;
-    int geom_ = 0;
-    double param_ = 0.0;
     static constexpr double kKrylovTinyNorm = 1e-12;  // nothing left to scale
-    // Share of the norm a mirror sector needs to count as a level (purify).
-    static constexpr double kSectorFloor = 0.05;
     std::array<int, kStates> buf_{};  // fill(-1) in the ctor
     std::array<double, kStates> e_{};
     std::array<bool, kStates> prepared_{};
@@ -887,10 +755,8 @@ protected:
 constexpr double kH2pBox = 40.0;
 constexpr int kH2pPoints = 256;
 constexpr double kH2pDt = 0.04;
-constexpr double kH2pRDefault = 2.0;  // snaps to 1.875, the baked atlas R
+constexpr double kH2pR = 1.875;  // bohr: the baked atlas R (gen_h2plus_atlas)
 constexpr double kH2pREquilibrium = 1.997;  // bohr, for the title only
-constexpr double kH2pRMin = 1.0;
-constexpr double kH2pRMax = 8.0;
 // Ehrenfest rigid rotor (the ion rotates IN this scene): real proton mass,
 // kicks in hbar, capped at the bound-well limit from the exact E(R).
 constexpr double kH2pProtonMassAu = 1836.15267343;  // CODATA m_p / m_e
@@ -928,12 +794,11 @@ double h2p_rotor_period(const ses::RigidRotor& r) {
 
 class H2PlusDirector final : public MoleculeDirectorBase, public RotorApi {
 public:
-    H2PlusDirector() : MoleculeDirectorBase(make(kH2pRDefault)) {
-        param_ = snap_r(kH2pRDefault);
+    H2PlusDirector() : MoleculeDirectorBase(make()) {
         reset_rotor();
         rebuild_markers();
-        // ~10 s of spheroidal solves off the main thread; stop-aware so a
-        // scene switch never waits on it.
+        // Off the main thread; a stop waits for at most the orbital in hand
+        // of each worker.
         jmax_thread_ = std::jthread([this](std::stop_token st) {
             jmax_.store(mol_detail::compute_h2p_j_max(
                 st, kH2pScanRMin, kH2pScanRStep, kH2pScanSamples, kH2pMu));
@@ -947,9 +812,7 @@ public:
         if (!use_gpu_path() || stepping_ != BaseStepping::RealTime) {
             return false;
         }
-        // The bound-well cap is still computing off-thread (~10 s after entry,
-        // the panel says so): refuse instead of join()ing the scan on the UI
-        // thread, which froze the whole app until it finished.
+        // Cap still computing: refuse, never join() on the UI thread.
         const int jm = jmax_.load();
         if (jm <= 0) {
             return false;
@@ -974,8 +837,7 @@ public:
     double j() const override { return ses::length(rotor_.L); }
     double omega() const override { return ses::length(ses::rotor_omega(rotor_)); }
     double period() const override { return h2p_rotor_period(rotor_); }
-    // h2p_coriolis_gap of the orbital on show; NaN = no single orbital is.
-    double coriolis_gap() const {
+    double coriolis_gap() const override {
         const int k = shown();
         return k >= 0 ? atlas_[static_cast<std::size_t>(k)].coriolis_gap
                       : std::numeric_limits<double>::quiet_NaN();
@@ -1024,10 +886,6 @@ public:
     double default_camera_elevation() const override { return 0.28; }
     double default_camera_distance() const override { return 95.0; }
 
-    // R is fixed (rigid BO): no knob -- a slider would imply R is free.
-    void set_geometry(int /*variant*/) override {}
-    void set_parameter(double /*p*/) override {}
-
     int shown() const override {
         ensure_atlas();
         return (!showing_random_ && cur_ >= 0 &&
@@ -1044,13 +902,14 @@ public:
 
 protected:
     const char* scene_name() const override { return "H2+ molecular ion"; }
+    const char* relax_label() const override { return "flushing"; }
 
     ses::WavepacketSimulation remake_simulation() const override {
-        return make(param_ > 0.0 ? param_ : kH2pRDefault);
+        return make();
     }
 
     std::vector<ses::Vec3d> centers() const override {
-        const double d = 0.5 * snap_r(param_);
+        const double d = 0.5 * kH2pR;
         return {(-d) * rotor_.n, d * rotor_.n};
     }
 
@@ -1127,18 +986,6 @@ protected:
         prepare(0);
     }
 
-    double geometry_parameter(int variant) const override {
-        return variant == 1 ? 6.0 : kH2pRDefault;  // 1 = stretched
-    }
-    double clamp_parameter(double p) const override {
-        return snap_r(std::clamp(p, kH2pRMin, kH2pRMax));
-    }
-    void geometry_changed() override {
-        atlas_.clear();
-        atlas_R_ = -1.0;
-        rebuild_markers();
-    }
-
     // Ehrenfest: after every real-time GPU batch, torque from the electron
     // -> rotor advance over the batch's dt -> potential rebuilt for the new
     // axis (half_mul reads it live on the next batch); e1 rides along by
@@ -1162,7 +1009,7 @@ protected:
             ses::rotor_step(pred, ses::Vec3d{}, sim_.dt());
             axes.push_back(pred.n);
         }
-        scheduled_ = engine_.set_two_center_schedule(snap_r(param_), axes);
+        scheduled_ = engine_.set_two_center_schedule(kH2pR, axes);
         pred_n_ = pred.n;
     }
 
@@ -1187,20 +1034,18 @@ protected:
             return;
         }
         const RotorBatch b = *std::exchange(batch_, std::nullopt);
-        const double R = snap_r(param_);
         v_axis_ = b.n_end;
-        // psi evolved up to V(n_end): forces AND lever arm live on that axis.
-        // Mixing axes (lever n_0, forces at n_N) turns the bond force 2a n_N
-        // into a spurious torque 2a (R/2) sin(omega dt_batch) ~3e-3 au that
-        // bled 1.3% of J per quarter turn (--selftest-rotor).
+        // psi evolved up to V(n_end): forces AND lever arm on that axis. Mixed
+        // axes = spurious torque 2a (R/2) sin(omega dt_batch) from the bond
+        // force 2a (--selftest-rotor).
         const ses_vk::Engine::NuclearForces f =
-            engine_.two_center_forces(R, b.n_end);
+            engine_.two_center_forces(kH2pR, b.n_end);
         if (!f.ok) {
             lose_rotor("nuclear force read");
             return;
         }
         ses::rotor_step(rotor_,
-                        ses::rotor_torque_from_forces(R, b.n_end, f.f1, f.f2),
+                        ses::rotor_torque_from_forces(kH2pR, b.n_end, f.f1, f.f2),
                         b.dt);
         const ses::Vec3d e = e1_ - ses::dot(e1_, rotor_.n) * rotor_.n;
         e1_ = (1.0 / ses::length(e)) * e;
@@ -1213,7 +1058,7 @@ protected:
 
     // Device V <- the current axis; false = refused, the scene is on the CPU.
     bool place_potential() {
-        if (!engine_.set_two_center_potential(snap_r(param_), rotor_.n)) {
+        if (!engine_.set_two_center_potential(kH2pR, rotor_.n)) {
             lose_rotor("potential rebuild");
             return false;
         }
@@ -1261,12 +1106,11 @@ protected:
         batch_.reset();
         reset_rotor();
         rebuild_markers();
-        // Reset rebuilt only the CPU potential: the device V still holds the
-        // last rotated axis, so the first batch would run on it. Rebuild it
-        // for the boot axis now (the mean force reads the same buffer).
-        // Then show what boot shows (on_gpu_ready -> prepare(0)): the title
-        // claimed "showing <orbital>" over make()'s Gaussian seed.
+        // Reset rebuilt only the CPU potential: put the device V back on the
+        // boot axis too (the mean force reads the same buffer), then show what
+        // boot shows.
         cur_ = -1;  // the seed is showing, not an atlas orbital
+        showing_random_ = false;
         if (use_gpu_path() && place_potential()) {
             prepare(0);
         }
@@ -1275,7 +1119,7 @@ protected:
     std::string title_suffix() override {
         const double rep = nuclear_repulsion();
         std::string s = strf("  R = {:.3f} Bohr (rigid; R_e = {:.3f})",
-                             snap_r(param_), kH2pREquilibrium);
+                             kH2pR, kH2pREquilibrium);
         if (!atlas_.empty()) {
             s += strf("  E_total({}) = {:.2f} eV", atlas_[0].label.c_str(),
                       (atlas_[0].orb.energy + rep) * kHaToEv);
@@ -1312,29 +1156,19 @@ protected:
     }
 
 private:
-    static ses::WavepacketSimulation make(double r) {
+    static ses::WavepacketSimulation make() {
         const ses::Grid1D axis{-kH2pBox, kH2pBox, kH2pPoints};
         const ses::Grid3D grid{axis, axis, axis};
-        const double d = 0.5 * snap_r(r);
+        const double d = 0.5 * kH2pR;
         return ses::WavepacketSimulation{ses::WavepacketSimulation::Config{
-            grid,
-            ses::regularized_coulomb_potential(
+            .grid = grid,
+            .potential = ses::regularized_coulomb_potential(
                 grid, 1.0, {{0.0, 0.0, -d}, {0.0, 0.0, d}}),
-            ses::Vec3d{},
-            ses::Vec3d{1.8, 1.8, 1.8},
-            ses::Vec3d{},
-            kH2pDt,
+            .r0 = {},
+            .sigma = {1.8, 1.8, 1.8},
+            .k0 = {},
+            .dt = kH2pDt,
         }};
-    }
-
-    // R in multiples of 2h. The band-limited Coulomb does not need it; the
-    // baked atlas does (kH2pRDefault -> 1.875, gen_h2plus_atlas kFixedR).
-    static double snap_r(double r) {
-        const double h = 2.0 * kH2pBox / kH2pPoints;
-        const double m =
-            std::max(1.0, std::round(std::clamp(r, kH2pRMin, kH2pRMax) /
-                                     (2.0 * h)));
-        return 2.0 * h * m;
     }
 
     void rebuild_markers() {
@@ -1405,7 +1239,7 @@ private:
         flush_left_ = ses::kH2plusAtlasFlushSteps;
         flush_ = Flush::Running;
         stepping_ = BaseStepping::Relaxing;
-        relax_energy_display_ = std::numeric_limits<double>::quiet_NaN();
+        relax_energy_display_ = energy(k);  // atlas, until a batch measures
     }
 
     // Clamp the final solver batch so every flush runs exactly
@@ -1479,7 +1313,7 @@ private:
 
     // Representable if Lambda(xi) has decayed well inside the box
     // (physical r ~ (R/2) xi).
-    bool representable(const ses::H2plusOrbital& o, double R) const {
+    static bool representable(const ses::H2plusOrbital& o) {
         double peak = 0.0;
         for (double v : o.lambda) {
             peak = std::max(peak, v * v);
@@ -1494,7 +1328,7 @@ private:
                 break;
             }
         }
-        return 0.5 * R * xi_dec < 0.85 * kH2pBox;
+        return 0.5 * kH2pR * xi_dec < 0.85 * kH2pBox;
     }
 
     // United-atom name "3d sigma_g": n = n_xi + n_eta + m + 1, l = n_eta + m.
@@ -1520,19 +1354,16 @@ private:
     }
 
     void ensure_atlas() const {
-        const double R = snap_r(param_);
-        if (atlas_R_ == R && !atlas_.empty()) {
+        if (!atlas_.empty()) {
             return;
         }
-        atlas_.clear();
-        atlas_R_ = R;
         // Baked offline by sesolver_genatlas (ses.h2plus_atlas_data): exact
-        // prolate-spheroidal orbitals, zero runtime solve. Only the default
-        // R is baked; any other R yields an empty atlas (no MOs listed).
-        const std::vector<ses::H2plusOrbital> orbs = ses::h2plus_atlas_baked(R);
+        // prolate-spheroidal orbitals, zero runtime solve.
+        const std::vector<ses::H2plusOrbital> orbs =
+            ses::h2plus_atlas_baked(kH2pR);
         constexpr int kMaxExposed = 25;  // UI list scrolls; the box admits more
         for (const ses::H2plusOrbital& o : orbs) {
-            if (!representable(o, R)) {
+            if (!representable(o)) {
                 continue;
             }
             const int partners = o.m > 0 ? 2 : 1;
@@ -1546,12 +1377,11 @@ private:
         }
     }
 
-    // lazy const-built atlas cache (rebuilt on R change)
     // Boot frame: axis z, azimuth reference x (e2 = y).
     void reset_rotor() {
         rotor_.n = ses::Vec3d{0.0, 0.0, 1.0};
         rotor_.L = ses::Vec3d{};
-        rotor_.inertia = kH2pMu * snap_r(param_) * snap_r(param_);
+        rotor_.inertia = kH2pMu * kH2pR * kH2pR;
         e1_ = ses::Vec3d{1.0, 0.0, 0.0};
     }
 
@@ -1559,8 +1389,7 @@ private:
         return ses::regularized_coulomb_potential(sim_.grid(), 1.0, centers());
     }
 
-    mutable std::vector<Mo> atlas_;
-    mutable double atlas_R_ = -1.0;
+    mutable std::vector<Mo> atlas_;  // ensure_atlas()
     // Currently-shown atlas index (-1: none). None at boot: the GPU path
     // prepares 1sigma_g in on_gpu_ready, the CPU path shows make()'s seed.
     int cur_ = -1;
@@ -1601,11 +1430,12 @@ constexpr int kBzPoints = 256;
 // half-step phase V*dt/2 must stay under ~1 rad or the Trotter product heats
 // the state. 0.004 -> 0.26 rad; core-band |E|*dt ~ 0.11 rad rides along.
 constexpr double kBzDt = 0.004;
-constexpr double kBzRingR = 2.63;   // C-C 1.39 A in bohr
-constexpr double kBzCH = 2.06;      // C-H 1.09 A in bohr
-// bare charges, nothing to calibrate
-constexpr double kBzZC = 6.0;
-constexpr double kBzZH = 1.0;
+constexpr double kBzRingR = ses::kBenzeneRingR;
+constexpr double kBzCH = ses::kBenzeneCH;
+constexpr double kBzZC = ses::kBenzeneZC;
+constexpr double kBzZH = ses::kBenzeneZH;
+// Residual of U = e^{-H tau} per unit tau: levels closer than ~2x this mix.
+constexpr double kBzResidualPerTau = 2e-3;  // Ha
 
 // "(a + i b)": the sign is the phase that gives <L_z> the sign of `chirality`,
 // so it flips with the pair's coupling ell.
@@ -1622,10 +1452,6 @@ public:
         rebuild_markers();
     }
 
-    // Real X-ray geometry only: no counterfactual knobs.
-    void set_geometry(int /*variant*/) override {}
-    void set_parameter(double /*p*/) override {}
-
     // Boot shows the diffuse seed in real time: the ground state is a
     // sub-Bohr carbon core (E ~ -27 Ha), a speck next to the seed. States
     // relax on request (E / D walk the ladder, digits pick 0..7).
@@ -1641,17 +1467,12 @@ public:
     int exposed_states() const override { return kBzStates; }
     int pi_count() const override { return kBzPiStates; }
 
-    // Each orbital relaxes directly from its 1st-order symmetry-adapted LCAO
-    // seed inside its exact D2h mirror sector: deflate_work enforces the sector
-    // at every block (and FinalDeflate), so no extra FFT purify scan is needed.
-    // Shorter tau_block = 0.2 au (100 steps) with proportional tol = 4e-4 keeps
-    // tol/tau = 2e-3 Ha while tightening the eigenstate contamination bound.
+    // deflate_work keeps the rung's mirror sector at every block: no purify.
     ses::KrylovPlan krylov_plan() const override {
         ses::KrylovPlan plan = MoleculeDirectorBase::krylov_plan();
-        plan.purify = false;
         plan.block_steps = 100;
         plan.deflate_every = plan.block_steps;
-        plan.tolerance = 4e-4;
+        plan.tolerance = kBzResidualPerTau * (plan.block_steps * plan.step);
         plan.max_cycles = 10;
         return plan;
     }
@@ -1772,8 +1593,10 @@ public:
         if (!gpu_ok_ || k < 0 || buf_[static_cast<std::size_t>(k)] < 0) {
             return 0.0;
         }
-        const std::complex<double> c =
-            engine_.inner_with_psi(buf_[static_cast<std::size_t>(k)]);
+        std::complex<double> c{};
+        if (!engine_.inner_with_psi(buf_[static_cast<std::size_t>(k)], c)) {
+            return 0.0;
+        }
         const ses_vk::Engine::NormPeak np = engine_.norm_and_peak();
         return np.sum > 0.0 ? std::norm(c) / np.sum : 0.0;
     }
@@ -1850,8 +1673,8 @@ protected:
     // D6h regular hexagon (no lattice snapping) so degenerate ring pairs keep
     // quasi-exact degeneracy for chiral ring-current superpositions.
     std::vector<ses::Vec3d> centers() const override {
-        std::vector<ses::Vec3d> c = hexagon_ring(kBzRingR);
-        const std::vector<ses::Vec3d> h = hexagon_ring(kBzRingR + kBzCH);
+        std::vector<ses::Vec3d> c = carbon_ring();
+        const std::vector<ses::Vec3d> h = hydrogen_ring();
         c.insert(c.end(), h.begin(), h.end());
         return c;
     }
@@ -1881,8 +1704,7 @@ protected:
     LadderTrack rung_track(int k) const override {
         return ladder_track(k, kBzStates, kBzPiStates);
     }
-    // The pi chain stays z-odd: no sigma rung is deflated under it.
-    int rung_z_parity(int k) const override { return k >= kBzStates ? -1 : 0; }
+    // pi rungs: sector sz = -1 (ses.lcao).
     std::optional<ses::MirrorSector> rung_sector(int k) const override {
         if (k < 0 || k >= ses::kBenzeneOrbitals) {
             return std::nullopt;
@@ -1896,12 +1718,9 @@ protected:
         if (k < 0 || k >= ses::kBenzeneOrbitals) {
             return ground_seed();
         }
-        return ses::synthesize_benzene_lcao(
-            sim_.grid(), hexagon_ring(kBzRingR), kBzZC, k);
+        return ses::synthesize_benzene_lcao(sim_.grid(), carbon_ring(), kBzZC,
+                                            k);
     }
-    double geometry_parameter(int /*variant*/) const override { return 0.0; }
-    double clamp_parameter(double /*p*/) const override { return 0.0; }
-    void geometry_changed() override { rebuild_markers(); }
 
     void on_relax_cancelled() override { clear_chiral(false); }
 
@@ -1935,9 +1754,10 @@ protected:
                 const double ell =
                     pair_lz_[static_cast<std::size_t>(pair.index)];
                 const ses_vk::Engine::NormPeak np = engine_.norm_and_peak();
-                if (h1 >= 0 && h2 >= 0 && np.ok && np.sum > 0.0) {
-                    const std::complex<double> c1 = engine_.inner_with_psi(h1);
-                    const std::complex<double> c2 = engine_.inner_with_psi(h2);
+                std::complex<double> c1{};
+                std::complex<double> c2{};
+                if (np.ok && np.sum > 0.0 && engine_.inner_with_psi(h1, c1) &&
+                    engine_.inner_with_psi(h2, c2)) {
                     lz_display_ = ses::two_state_mean_lz(ell, c1, c2, np.sum);
                 } else {
                     lz_display_ = std::numeric_limits<double>::quiet_NaN();
@@ -2035,37 +1855,30 @@ protected:
     }
 
 private:
-    // Bitwise mirror-symmetric D6h regular hexagon (avoids sin(pi) != 0).
-    static std::vector<ses::Vec3d> hexagon_ring(double radius) {
-        const double half = 0.5 * radius;
-        const double s3 = 0.5 * std::sqrt(3.0) * radius;
-        return {
-            {radius, 0.0, 0.0},
-            {half, s3, 0.0},
-            {-half, s3, 0.0},
-            {-radius, 0.0, 0.0},
-            {-half, -s3, 0.0},
-            {half, -s3, 0.0},
-        };
+    static std::vector<ses::Vec3d> carbon_ring() {
+        return ses::hexagon_ring(kBzRingR);
+    }
+    static std::vector<ses::Vec3d> hydrogen_ring() {
+        return ses::hexagon_ring(kBzRingR + kBzCH);
     }
 
     static ses::WavepacketSimulation make() {
         const ses::Grid1D axis{-kBzBox, kBzBox, kBzPoints};
         const ses::Grid3D grid{axis, axis, axis};
         std::vector<double> v = ses::regularized_coulomb_potential(
-            grid, kBzZC, hexagon_ring(kBzRingR));
+            grid, kBzZC, carbon_ring());
         const std::vector<double> vh = ses::regularized_coulomb_potential(
-            grid, kBzZH, hexagon_ring(kBzRingR + kBzCH));
+            grid, kBzZH, hydrogen_ring());
         for (std::size_t i = 0; i < v.size(); ++i) {
             v[i] += vh[i];
         }
         return ses::WavepacketSimulation{ses::WavepacketSimulation::Config{
-            grid,
-            std::move(v),
-            ses::Vec3d{},
-            ses::Vec3d{1.8, 1.8, 1.2},
-            ses::Vec3d{},
-            kBzDt,
+            .grid = grid,
+            .potential = std::move(v),
+            .r0 = {},
+            .sigma = {1.8, 1.8, 1.2},
+            .k0 = {},
+            .dt = kBzDt,
         }};
     }
 
@@ -2092,17 +1905,15 @@ private:
 
         double ell = 0.0;
         bool read_ok = false;
-        if (buf_[io] >= 0) {
-            engine_.copy_into_psi(buf_[io]);
-            if (engine_.readback(readback_buf_)) {
-                const ses::Field3D f_other = field_from_readback();
-                const ses::Field3D& f_first =
-                    (landed_k == pair.first) ? f_landed : f_other;
-                const ses::Field3D& f_second =
-                    (landed_k == pair.second) ? f_landed : f_other;
-                ell = ses::chiral_coupling(f_first, f_second).ell;
-                read_ok = true;
-            }
+        if (buf_[io] >= 0 && engine_.copy_into_psi(buf_[io]) &&
+            engine_.readback(readback_buf_)) {
+            const ses::Field3D f_other = field_from_readback();
+            const ses::Field3D& f_first =
+                (landed_k == pair.first) ? f_landed : f_other;
+            const ses::Field3D& f_second =
+                (landed_k == pair.second) ? f_landed : f_other;
+            ell = ses::chiral_coupling(f_first, f_second).ell;
+            read_ok = true;
         }
 
         if (e_[i1] > e_[i2]) {
@@ -2118,11 +1929,12 @@ private:
             pair_lz_ready_[static_cast<std::size_t>(pair.index)] = true;
         }
 
-        if (buf_[ik] >= 0) {
-            engine_.copy_into_psi(buf_[ik]);
-            show_device_psi();
-            relax_energy_display_ = e_[ik];
+        if (!engine_.copy_into_psi(buf_[ik])) {
+            cursor_.psi_replaced();  // psi is still the partner
+            return;
         }
+        show_device_psi();
+        relax_energy_display_ = e_[ik];
     }
 
     bool activate_chiral(const DegeneratePair& pair, int sign) {
@@ -2133,24 +1945,21 @@ private:
             return false;
         }
         const auto restore_prev_psi = [this]() {
-            if (cursor_.shown >= 0 &&
-                cursor_.shown < kStates &&
-                buf_[static_cast<std::size_t>(cursor_.shown)] >= 0) {
-                engine_.copy_into_psi(
-                    buf_[static_cast<std::size_t>(cursor_.shown)]);
-            } else {
+            const int k = cursor_.shown;
+            if (k < 0 || k >= kStates || buf_[static_cast<std::size_t>(k)] < 0 ||
+                !engine_.copy_into_psi(buf_[static_cast<std::size_t>(k)])) {
                 cpu_is_truth_ = true;
             }
         };
         if (!pair_lz_ready_[ip]) {
-            engine_.copy_into_psi(buf_[i1]);
-            if (!engine_.readback(readback_buf_)) {
+            if (!engine_.copy_into_psi(buf_[i1]) ||
+                !engine_.readback(readback_buf_)) {
                 restore_prev_psi();
                 return false;
             }
             const ses::Field3D f1 = field_from_readback();
-            engine_.copy_into_psi(buf_[i2]);
-            if (!engine_.readback(readback_buf_)) {
+            if (!engine_.copy_into_psi(buf_[i2]) ||
+                !engine_.readback(readback_buf_)) {
                 restore_prev_psi();
                 return false;
             }
@@ -2161,15 +1970,20 @@ private:
         const ses::ChiralCoupling coup{pair_lz_[ip], std::abs(pair_lz_[ip])};
         const double s = coup.phase_sign_for(sign);
         const double inv_sqrt2 = 1.0 / std::sqrt(2.0);
-        engine_.copy_into_psi(buf_[i1]);
-        engine_.scale(static_cast<float>(inv_sqrt2));
-        engine_.add_state_into_psi(buf_[i2], 0.0, s * inv_sqrt2);
-        const ses_vk::Engine::NormPeak np = engine_.norm_and_peak();
-        if (!np.ok || !(np.sum > 0.0)) {
+        const auto combine = [&] {
+            if (!engine_.copy_into_psi(buf_[i1]) ||
+                !engine_.scale(static_cast<float>(inv_sqrt2)) ||
+                !engine_.add_state_into_psi(buf_[i2], 0.0, s * inv_sqrt2)) {
+                return false;
+            }
+            const ses_vk::Engine::NormPeak np = engine_.norm_and_peak();
+            return np.ok && np.sum > 0.0 &&
+                   engine_.scale(static_cast<float>(1.0 / std::sqrt(np.sum)));
+        };
+        if (!combine()) {
             restore_prev_psi();
             return false;
         }
-        engine_.scale(static_cast<float>(1.0 / std::sqrt(np.sum)));
         stepping_ = BaseStepping::RealTime;
         cursor_.psi_replaced();
         active_chiral_pair_ = pair.first;
@@ -2183,8 +1997,8 @@ private:
     // Full skeleton in one overlay curve: hexagon with a C->H spoke drawn and
     // retraced at each vertex.
     void rebuild_markers() {
-        const std::vector<ses::Vec3d> c = hexagon_ring(kBzRingR);
-        const std::vector<ses::Vec3d> h = hexagon_ring(kBzRingR + kBzCH);
+        const std::vector<ses::Vec3d> c = carbon_ring();
+        const std::vector<ses::Vec3d> h = hydrogen_ring();
         ring_marker_.clear();
         auto put = [&](const ses::Vec3d& p) {
             ring_marker_.push_back(static_cast<float>(p.x));

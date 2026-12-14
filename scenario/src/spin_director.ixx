@@ -19,7 +19,8 @@ import ses.vec;
 // One electron spin at origin: H = (1/2) B.sigma via exact SU(2) rotations
 // (ses.spin -- no grid, no Trotter). E gives no torque on a pinned spin ->
 // RED flux only.
-// CONTRACT: tests/spin_test.cpp + --selftest-spin.
+// CONTRACT: tests/spin_director_test.cpp, tests/spin_test.cpp (core) +
+// --selftest-spin.
 // volk.h textually first: VK_* macros never cross module boundaries.
 
 
@@ -33,9 +34,9 @@ constexpr double kSpRfB1 = 0.05;      // Omega_R
 constexpr int kSpEcho = 64;           // echo ensemble size
 constexpr double kSpEchoDet = 0.25;   // fractional detuning spread
 constexpr double kSpEchoTau = 30.0;   // pulse spacing (au)
-// 8 fixed curves + 2 fields x kSpFlux streaks must fit the renderer's 64
-// overlay-curve cap, or the last streaks silently vanish.
-constexpr int kSpFlux = 28;           // tracer count per field
+// streaks per field; the renderer cuts curves past kMaxOverlayCurves
+// (gate: spin_director_test).
+constexpr int kSpFlux = 28;
 constexpr double kSpFluxR = 16.0;     // tracer shell radius
 constexpr double kSpFluxSpeed = 0.12; // Bohr per frame
 
@@ -104,7 +105,7 @@ public:
             det_[static_cast<std::size_t>(i)] = 1.0 + d(rng_);
         }
         pulse(Pulse::Half);
-        echo_stage_ = 1;
+        echo_stage_ = EchoStage::Dephasing;
         echo_left_ = static_cast<int>(kSpEchoTau / kSpDt + 0.5);
         echo_peak_ = 0.0;
         note_ = "echo: dephasing...";
@@ -170,7 +171,7 @@ public:
         outcome_ = 2 * plus - static_cast<int>(ens_.size());
         note_ = strf("measured: {} of {} aligned with B", plus,
                      static_cast<int>(ens_.size()));
-        echo_stage_ = 0;
+        echo_stage_ = EchoStage::Idle;
         state_changed();
     }
     void toggle_view_mode() override {}
@@ -187,10 +188,6 @@ public:
 
     bool solving() const override { return false; }
     bool scene_ready() const override { return true; }
-    void set_time_scale(int scale) override {
-        time_scale_ = clamp_time_scale(scale);
-    }
-    int time_scale() const override { return time_scale_; }
     double sim_time() const override { return sim_time_; }
     double sim_dt() const override { return kSpDt; }
     int steps_per_tick_x1() const override { return kSpStepsPerTick; }
@@ -245,43 +242,52 @@ public:
 
     // SEPARATE curves: a line strip draws bridges between points, so chaining
     // rings would smear chords across the sphere.
+    enum Curve {
+        kCircle0,            // 3 great circles
+        kAxis0 = 3,          // 3 axis lines
+        kFan = 6,
+        kArrow,
+        kFlux0,              // E streaks, then B streaks
+    };
     int overlay_curve_count() const override {
-        return 8 + static_cast<int>(e_flux_.size() / 6) +
+        return kFlux0 + static_cast<int>(e_flux_.size() / 6) +
                static_cast<int>(b_flux_.size() / 6);
     }
     OverlayCurve overlay_curve(int i) const override {
-        if (i < 3) {
-            return {&circle_[static_cast<std::size_t>(i)][0],
-                    static_cast<int>(circle_[static_cast<std::size_t>(i)]
-                                         .size() /
-                                     3),
-                    0.75f, 0.80f, 0.95f, 0.30f};
+        if (i < kAxis0) {
+            const std::vector<float>& c =
+                circle_[static_cast<std::size_t>(i - kCircle0)];
+            return {.xyz = c.data(), .count = static_cast<int>(c.size() / 3),
+                    .r = 0.75f, .g = 0.80f, .b = 0.95f, .a = 0.30f};
         }
-        if (i < 6) {
-            const int a = i - 3;
+        if (i < kFan) {
+            const int a = i - kAxis0;
             static constexpr float kAxisRgb[3][3] = {
                 {0.95f, 0.40f, 0.40f},
                 {0.40f, 0.95f, 0.40f},
                 {0.45f, 0.60f, 1.00f}};
-            return {&axis_[static_cast<std::size_t>(a)][0], 2,
-                    kAxisRgb[a][0], kAxisRgb[a][1], kAxisRgb[a][2], 0.6f};
+            return {.xyz = axis_[static_cast<std::size_t>(a)].data(),
+                    .count = 2, .r = kAxisRgb[a][0], .g = kAxisRgb[a][1],
+                    .b = kAxisRgb[a][2], .a = 0.6f};
         }
-        if (i == 6) {
-            return {fan_.data(), static_cast<int>(fan_.size() / 3),
-                    0.75f, 0.95f, 0.85f, 0.22f};
+        if (i == kFan) {
+            return {.xyz = fan_.data(),
+                    .count = static_cast<int>(fan_.size() / 3),
+                    .r = 0.75f, .g = 0.95f, .b = 0.85f, .a = 0.22f};
         }
-        if (i == 7) {
-            return {arrow_.data(), static_cast<int>(arrow_.size() / 3),
-                    1.0f, 0.75f, 0.20f, 1.0f};
+        if (i == kArrow) {
+            return {.xyz = arrow_.data(),
+                    .count = static_cast<int>(arrow_.size() / 3),
+                    .r = 1.0f, .g = 0.75f, .b = 0.20f};
         }
-        const int k = i - 8;
+        const int k = i - kFlux0;
         const int ne = static_cast<int>(e_flux_.size() / 6);
         if (k < ne) {
-            return {&e_flux_[static_cast<std::size_t>(6 * k)], 2,
-                    1.0f, 0.25f, 0.20f, 0.8f};
+            return {.xyz = &e_flux_[static_cast<std::size_t>(6 * k)],
+                    .count = 2, .r = 1.0f, .g = 0.25f, .b = 0.20f, .a = 0.8f};
         }
-        return {&b_flux_[static_cast<std::size_t>(6 * (k - ne))], 2,
-                0.25f, 1.0f, 0.35f, 0.8f};
+        return {.xyz = &b_flux_[static_cast<std::size_t>(6 * (k - ne))],
+                .count = 2, .r = 0.25f, .g = 1.0f, .b = 0.35f, .a = 0.8f};
     }
 
     double default_camera_azimuth() const override { return 0.6; }
@@ -290,6 +296,8 @@ public:
 
 private:
     static constexpr double kPi = std::numbers::pi;
+
+    enum class EchoStage { Idle, Dephasing, Refocusing };
 
     double bmag() const {
         return std::sqrt(b_[0] * b_[0] + b_[1] * b_[1] + b_[2] * b_[2]);
@@ -320,10 +328,11 @@ private:
         // Boot on +x: the precession is visible immediately.
         ses::spin_rotate(ens_[0], 0.0, 1.0, 0.0, 0.5 * kPi);
         det_.assign(1, 1.0);
-        echo_stage_ = 0;
+        echo_stage_ = EchoStage::Idle;
         echo_peak_ = 0.0;
         outcome_ = 0;
         sim_time_ = 0.0;
+        rf_t0_ = 0.0;
         pending_steps_ = 0;
         note_.clear();
         state_changed();
@@ -356,10 +365,10 @@ private:
                 const double d = det_[i];
                 ses::spin_step(ens_[i], bx * d, by * d, bz * d, kSpDt);
             }
-            if (echo_stage_ != 0 && --echo_left_ <= 0) {
-                if (echo_stage_ == 1) {
-                    pulse(Pulse::Pi);  // the refocusing pi
-                    echo_stage_ = 2;
+            if (echo_stage_ != EchoStage::Idle && --echo_left_ <= 0) {
+                if (echo_stage_ == EchoStage::Dephasing) {
+                    pulse(Pulse::Pi);
+                    echo_stage_ = EchoStage::Refocusing;
                     echo_left_ =
                         static_cast<int>(kSpEchoTau / kSpDt + 0.5);
                     note_ = "echo: refocusing...";
@@ -368,7 +377,7 @@ private:
                     const ses::Vec3d bh = ses::unit_or_z({b_[0], b_[1], b_[2]});
                     const ses::Vec3d m{mean_[0], mean_[1], mean_[2]};
                     echo_peak_ = ses::length(m - ses::dot(m, bh) * bh);
-                    echo_stage_ = 0;
+                    echo_stage_ = EchoStage::Idle;
                     note_ = strf("ECHO |m_perp| = {:.2f}", echo_peak_);
                 }
                 title_dirty_ = true;
@@ -536,13 +545,12 @@ private:
     double rf_w_ = kSpB0;
     double rf_t0_ = 0.0;
     Transverse rf_frame_;  // drive plane, fixed at switch-on
-    int echo_stage_ = 0;
+    EchoStage echo_stage_ = EchoStage::Idle;
     int echo_left_ = 0;
     double echo_peak_ = 0.0;
     int outcome_ = 0;
     double sim_time_ = 0.0;
     int pending_steps_ = 0;
-    int time_scale_ = 1;
     std::uint64_t frames_ = 0;
     bool flux_dirty_ = true;
     bool arrows_dirty_ = true;

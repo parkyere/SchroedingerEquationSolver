@@ -1,13 +1,15 @@
 module;
+#include <algorithm>
 #include <array>
 #include <complex>
 #include <cstddef>
 #include <iterator>
+#include <numeric>
+#include <span>
+#include <string_view>
+#include <vector>
 export module ses.scenario.manifold_spec;
 import ses.measurement;
-
-
-// n = 6 box-critical on the +-80 Bohr grid; first five indices frozen (selftests).
 
 
 export namespace ses_shell {
@@ -22,13 +24,16 @@ enum StateIndex : int {
 };
 inline constexpr int kNumStates = 91;
 
+// By l; spectroscopy skips j.
+inline constexpr std::string_view kOrbitalLetters = "spdfghiklm";
+
 // l, radial nodes k; n = l + k + 1.
 struct RadialLevelSpec {
     int l;
     int k;
 };
 inline constexpr int kNumLevels = 21;
-inline constexpr RadialLevelSpec kLevelSpec[kNumLevels] = {
+inline constexpr RadialLevelSpec kLevelSpec[] = {
     {0, 0}, {0, 1}, {1, 0}, {0, 2}, {1, 1}, {2, 0},
     {0, 3}, {1, 2}, {2, 1}, {3, 0},
     {0, 4}, {1, 3}, {2, 2}, {3, 1}, {4, 0},
@@ -82,6 +87,32 @@ inline constexpr StateSpec kStateSpec[] = {
     {20, 5, 4, "6h_+4"}, {20, 5, 5, "6h_+5"},
 };
 
+// Every level holds each m = -l..l exactly once.
+constexpr bool spec_consistent(std::span<const StateSpec> states,
+                               std::span<const RadialLevelSpec> levels) {
+    std::size_t capacity = 0;
+    for (const RadialLevelSpec& lev : levels) {
+        capacity += static_cast<std::size_t>(2 * lev.l + 1);
+    }
+    if (states.size() != capacity) {
+        return false;
+    }
+    for (std::size_t i = 0; i < states.size(); ++i) {
+        const StateSpec& s = states[i];
+        if (s.level < 0 || static_cast<std::size_t>(s.level) >= levels.size() ||
+            s.l != levels[static_cast<std::size_t>(s.level)].l ||
+            s.m < -s.l || s.m > s.l) {
+            return false;
+        }
+        for (std::size_t j = 0; j < i; ++j) {
+            if (states[j].level == s.level && states[j].m == s.m) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 inline constexpr int state_n(int idx) {
     return kLevelSpec[kStateSpec[idx].level].l +
            kLevelSpec[kStateSpec[idx].level].k + 1;
@@ -132,26 +163,89 @@ inline ManifoldAmplitudes from_signed_m(const ManifoldAmplitudes& a) {
     return c;
 }
 
-// Size derived, then pinned: a short table would silently zero-fill (name
-// nullptr). Sparse enum anchors: a reorder/insert must fail HERE, not at runtime.
-static_assert(std::size(kStateSpec) == kNumStates);
-// Compile time proves the table m-complete (m_partner would run off it).
-static_assert([] {
-    for (int i = 0; i < kNumStates; ++i) {
-        if (m_partner(m_partner(i)) != i) {
-            return false;
-        }
+// Projection-index l cap.
+inline constexpr int manifold_l_max() {
+    int m = 0;
+    for (const RadialLevelSpec& lev : kLevelSpec) {
+        m = lev.l > m ? lev.l : m;
     }
-    return true;
-}());
-static_assert(state_n(k4S) == 4 && kStateSpec[k4S].l == 0 &&
-              kStateSpec[k4S].m == 0);
-static_assert(state_n(k4F0) == 4 && kStateSpec[k4F0].l == 3 &&
-              kStateSpec[k4F0].m == 0);
-static_assert(state_n(k5S) == 5 && kStateSpec[k5S].l == 0 &&
-              kStateSpec[k5S].m == 0);
-static_assert(state_n(k6S) == 6 && kStateSpec[k6S].l == 0 &&
-              kStateSpec[k6S].m == 0);
+    return m;
+}
+inline constexpr int kProjLMax = manifold_l_max();
+
+// What a projective measurement resolves: |n, l, signed m>, or one of the three.
+enum class MeasuredBasis { State, NShell, LTotal, MZ };
+inline constexpr int kMOffset = kProjLMax;
+
+// Outcome key of slot s: its index, n - 1, l, or m + kMOffset.
+inline constexpr int outcome_key(MeasuredBasis b, int s) {
+    switch (b) {
+        case MeasuredBasis::State:
+            return s;
+        case MeasuredBasis::NShell:
+            return state_n(s) - 1;
+        case MeasuredBasis::LTotal:
+            return kStateSpec[s].l;
+        case MeasuredBasis::MZ:
+            return kStateSpec[s].m + kMOffset;
+    }
+    return -1;
+}
+
+// Population a projection cannot tell from rounding (fp32).
+inline constexpr double kPopNoiseFloor = 1e-4;
+// 1 - |<sampled|grid>|^2 of the 1s at h = 0.625 (cusp): 0.0049 flushed, 0.0055
+// relaxed. ~1/n^3 up the s states.
+inline constexpr double kCuspMiss = 0.006;
+
+// Born weight of every outcome, from SIGNED amplitudes; 1 - sum is the
+// continuum's. Neither rounding nor what the sampled s orbitals miss of the
+// grid's own is one.
+inline std::vector<double> born_weights(MeasuredBasis basis,
+                                        const ManifoldAmplitudes& amp) {
+    std::array<double, kNumStates> pop{};
+    std::array<double, kNumStates> miss{};
+    for (int s = 0; s < kNumStates; ++s) {
+        const std::size_t i = static_cast<std::size_t>(s);
+        const int n = state_n(s);
+        pop[i] = std::norm(amp[i]);
+        miss[i] = kStateSpec[s].l == 0 ? kCuspMiss / (n * n * n) * pop[i] : 0.0;
+    }
+    const double tracked = std::accumulate(pop.begin(), pop.end(), 0.0);
+    const double missable = std::accumulate(miss.begin(), miss.end(), 0.0);
+    const double missed = std::clamp(1.0 - tracked, 0.0, missable);
+    const double share = missable > 0.0 ? missed / missable : 0.0;
+    const double sum = tracked + missed;
+    const double scale =
+        sum > 0.0 && 1.0 - sum <= kPopNoiseFloor ? 1.0 / sum : 1.0;
+    std::vector<double> weight(kNumStates, 0.0);
+    for (int s = 0; s < kNumStates; ++s) {
+        const std::size_t i = static_cast<std::size_t>(s);
+        weight[static_cast<std::size_t>(outcome_key(basis, s))] +=
+            scale * (pop[i] + share * miss[i]);
+    }
+    return weight;
+}
+
+constexpr bool spec_is(int idx, int n, int l, int m) {
+    return state_n(idx) == n && kStateSpec[idx].l == l && kStateSpec[idx].m == m;
+}
+
+// Sizes derived, then pinned: a short table would silently zero-fill.
+static_assert(std::size(kLevelSpec) == kNumLevels);
+static_assert(std::size(kStateSpec) == kNumStates);
+// m_partner would run off an m-incomplete table.
+static_assert(spec_consistent(kStateSpec, kLevelSpec));
+// A reorder/insert under the named indices must fail HERE, not at runtime.
+static_assert(spec_is(kS1, 1, 0, 0) && spec_is(kS2, 2, 0, 0) &&
+              spec_is(k3S, 3, 0, 0) && spec_is(k4S, 4, 0, 0) &&
+              spec_is(k5S, 5, 0, 0) && spec_is(k6S, 6, 0, 0));
+static_assert(spec_is(kP2X, 2, 1, 1) && spec_is(kP2Y, 2, 1, -1) &&
+              spec_is(kP2Z, 2, 1, 0) && spec_is(k3PX, 3, 1, 1) &&
+              spec_is(k3PY, 3, 1, -1) && spec_is(k3PZ, 3, 1, 0));
+static_assert(spec_is(k3DXY, 3, 2, -2) && spec_is(k3DYZ, 3, 2, -1) &&
+              spec_is(k3DZ0, 3, 2, 0) && spec_is(k3DZX, 3, 2, 1) &&
+              spec_is(k3DX2Y2, 3, 2, 2) && spec_is(k4F0, 4, 3, 0));
 
 struct ShellChannel {
     int from;

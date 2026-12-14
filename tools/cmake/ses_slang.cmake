@@ -1,24 +1,24 @@
 # Slang AOT bake (solver/ + viz/): slangc = prebuilt FetchContent tool, no
 # runtime/vcpkg dep. Column-major matches host std140 mat4 upload contract.
 include(FetchContent)
-set(SES_SLANG_VERSION "2026.13.1")
+set(SES_SLANG_VERSION "2026.13.1")  # both URL hashes below follow it
 if(WIN32)
     set(_ses_slang_asset "slang-${SES_SLANG_VERSION}-windows-x86_64.zip")
+    set(_ses_slang_sha256 fa1c9bcab2cdcd3626f7a1e250dd35d606c1b84745b64627f1dd63fca3746a70)
 else()
     set(_ses_slang_asset "slang-${SES_SLANG_VERSION}-linux-x86_64.zip")
+    set(_ses_slang_sha256 be60aa1883faf47965b6b22b272dc82086f85f6c65a55ede553fc937021b97a0)
 endif()
 FetchContent_Declare(ses_slang
     URL "https://github.com/shader-slang/slang/releases/download/v${SES_SLANG_VERSION}/${_ses_slang_asset}"
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+    URL_HASH "SHA256=${_ses_slang_sha256}")
 FetchContent_MakeAvailable(ses_slang)
 find_program(SES_SLANGC slangc
     HINTS "${ses_slang_SOURCE_DIR}/bin"
     NO_DEFAULT_PATH REQUIRED)
 message(STATUS "Slang AOT compiler: ${SES_SLANGC}")
-# Version stamp, rewritten (new mtime) only when SES_SLANG_VERSION changes, so
-# a compiler bump rebakes every shader. DOWNLOAD_EXTRACT_TIMESTAMP TRUE stamps
-# extracted files with extraction time rather than archive mtimes; SES_SLANG_STAMP
-# still pins rebakes explicitly to SES_SLANG_VERSION bumps.
+# Rebake only when SES_SLANG_VERSION changes: the shaders depend on this stamp,
+# not on slangc's mtime.
 set(SES_SLANG_STAMP "${CMAKE_BINARY_DIR}/ses_slang_version.stamp")
 file(CONFIGURE OUTPUT "${SES_SLANG_STAMP}" CONTENT "${SES_SLANG_VERSION}\n")
 

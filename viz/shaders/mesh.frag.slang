@@ -1,4 +1,5 @@
-// Same UBO as the vertex stage; only eye used here.
+import mesh_ubo;
+
 struct FSIn {
     float4 pos : SV_Position;
     [[vk::location(0)]] float3 v_normal : TEXCOORD0;
@@ -6,11 +7,7 @@ struct FSIn {
     [[vk::location(2)]] float3 v_color : TEXCOORD2;
 };
 
-struct Ubo {
-    float4x4 mvp;
-    float4 eye;
-};
-[[vk::binding(0, 0)]] ConstantBuffer<Ubo, Std140DataLayout> ubo;
+[[vk::binding(0, 0)]] ConstantBuffer<MeshUbo, Std140DataLayout> ubo;
 
 [shader("fragment")]
 float4 main(FSIn input) : SV_Target {

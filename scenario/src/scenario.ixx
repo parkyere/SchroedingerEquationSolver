@@ -15,6 +15,7 @@ export import ses.vk.device;
 export import ses.grid;
 export import ses.marching_cubes;
 export import ses.colormap;
+import ses.decay;
 
 
 // One framework-neutral interface per demo; the shell owns one ScenarioDirector
@@ -28,10 +29,10 @@ export namespace ses_shell {
 // Laser pump polarization; toggle_laser cycles Off -> Z -> X -> Off.
 enum class LaserAxis { Off, Z, X };
 
-// Disjoint sentinels for HydrogenApi::last_partial_outcome() so continuum and
-// unset states never collide with valid quantum numbers (m in [-5, +5]).
+// HydrogenApi::last_partial_outcome() sentinels, below every n, l and m.
 inline constexpr int kPartialOutcomeNone = -99;
 inline constexpr int kPartialOutcomeContinuum = -98;
+static_assert(kPartialOutcomeNone < -5 && kPartialOutcomeContinuum < -5);
 
 // Capability seams: the shell never down-casts; a scene returning non-null from
 // the matching ScenarioDirector accessor exposes that control surface.
@@ -138,8 +139,8 @@ struct Ladder1dApi {
     virtual void toggle_loss() = 0;
     virtual bool loss_on() const = 0;
     virtual long long jump_count() const = 0;
-    // Linear-combination spectrum strip (0..200 eV). Weights change only on
-    // mutations (unitary evolution preserves |c_n|^2), so recompute is lazy.
+    // Linear-combination spectrum strip. Weights change only on mutations
+    // (unitary evolution preserves |c_n|^2), so recompute is lazy.
     virtual int spectrum_count() = 0;
     virtual double spectrum_ev(int i) = 0;
     virtual double spectrum_weight(int i) = 0;
@@ -174,10 +175,6 @@ struct MoleculeApi {
     virtual double energy(int k) const = 0;  // captured E_k (Ha); 0 = none
     virtual void prepare(int k) = 0;         // relax the chain up to k
     virtual double nuclear_repulsion() const = 0;  // sum_{i<j} Z_i Z_j / r_ij
-    virtual void set_geometry(int variant) = 0;    // no-op in both scenes
-    virtual int geometry() const = 0;
-    virtual void set_parameter(double p) = 0;  // no-op in both scenes
-    virtual double parameter() const = 0;
     // P(|r| < radius): containment probe (arc contract -- a bound state must
     // STAY on the nuclei). NaN = the readback failed.
     virtual double containment(double radius) = 0;
@@ -246,7 +243,10 @@ struct RotorApi {
     virtual ses::Vec3d axis() const = 0;         // unit molecular axis n
     virtual double j() const = 0;                // |L| (hbar)
     virtual double omega() const = 0;            // |L| / I (au)
-    virtual double period() const = 0;           // 2 pi I / |L| (au)
+    virtual double period() const = 0;           // 2 pi I / |L| (au); inf = at rest
+    // Ha to the nearest same-parity Lambda +- 1 orbital of the one on show;
+    // NaN = none.
+    virtual double coriolis_gap() const = 0;
     virtual int j_max() const = 0;               // bound-well cap
     // <H_el> now (Ha) on the CPU truth; NaN = the readback failed.
     virtual double electronic_energy() = 0;
@@ -297,9 +297,10 @@ struct LandauApi {
     // antipode and from the T = 2 pi / B start. -1 until reached.
     virtual double antipode_dist() const = 0;
     virtual double closure_dist() const = 0;
-    // Landau-level ladder (ses.lattice2d landau_ladder): a-dag / a jump one
-    // cyclotron quantum; false = refused (lowest level).
+    // Landau-level ladder: a-dag / a, renormalized. One quantum on a level; on
+    // a packet the change of <n> depends on the state. false = refused.
     virtual bool ladder(bool up) = 0;
+    bool ladder(Rung r) { return ladder(r == Rung::Up); }
 };
 
 // 1D periodic-lattice (Bloch) scene: V0 sin^2(kL x) + tilt force F.
@@ -349,12 +350,13 @@ struct QdotApi {
     // 2D-HO extensions: circular ladder (B = 0 only -- gauge), a random coherent
     // packet, and the pick-and-gather grab (time freezes while held).
     virtual bool ho_ladder(bool up) = 0;
+    bool ho_ladder(Rung r) { return ho_ladder(r == Rung::Up); }
     virtual void random_packet() = 0;
     virtual void begin_grab(double x, double y) = 0;
     virtual void update_grab(double strength) = 0;
     virtual void end_grab() = 0;
     virtual bool grabbing() const = 0;
-    // Fock-Darwin linear-combination spectrum (0..200 eV), lazy.
+    // Fock-Darwin linear-combination spectrum, lazy.
     virtual int spectrum_count() = 0;
     virtual double spectrum_ev(int i) = 0;
     virtual double spectrum_weight(int i) = 0;
@@ -419,7 +421,8 @@ struct QpcApi {
     virtual double gap() const = 0;
     virtual void fire() = 0;
     virtual double transmitted() const = 0;  // right-cap flux tally
-    virtual int open_channels() const = 0;   // floor(w k0 / pi)
+    // Even transverse modes below k0^2/2 (the y-even packet feeds no others).
+    virtual int open_channels() const = 0;
 };
 
 // Quantum carpet: free ring, temporal Talbot weave.
@@ -452,28 +455,37 @@ struct BilliardApi {
     virtual bool stadium() const = 0;
     virtual void toggle_avg_view() = 0;  // live |psi|^2 <-> time average
     virtual bool avg_view() const = 0;
-    virtual double avg_center_fraction() const = 0;  // caustic metric
+    // Caustic metric; -1 until a step was averaged.
+    virtual double avg_center_fraction() const = 0;
 };
 
 // Rutherford scattering: Gaussian packet fired head-on at a REPULSIVE Coulomb
-// center (3D Coulomb generator, flipped sign). Sliders set incident KE E and
+// center (3D Coulomb generator, flipped sign). Sliders set beam energy E and
 // target charge Z (defaults: gold Z=79 vs alpha charge 2 -> V = +2Z/r);
 // classical closest approach r_min = 2Z/E.
 struct RutherfordApi {
     virtual ~RutherfordApi() = default;
-    virtual void set_energy(double e) = 0;  // incident KE (Ha); refires
+    // Beam energy at infinity (Ha), clamped to [energy_min(), energy_max()];
+    // refires. energy_min() depends on z().
+    virtual void set_energy(double e) = 0;
     virtual double energy() const = 0;
+    virtual double energy_min() const = 0;
+    virtual double energy_max() const = 0;
     virtual void set_z(double z) = 0;  // target nuclear charge; refires
     virtual double z() const = 0;
     virtual void refire() = 0;
     virtual double turning_point() const = 0;      // classical r_min = 2Z/E
     virtual double closest_approach() const = 0;    // min <r> seen (arc)
     virtual double backscattered_fraction() const = 0;  // returned upstream
+    // False once the fired packet was measured: the two tallies above are void.
+    virtual bool tallies_live() const = 0;
 };
 
-// Atomic-unit display conversions (single source; per-director copies removed).
+// a.u. -> display units (CODATA).
 inline constexpr double kHaToEv = 27.211386;
-inline constexpr double kAuToFs = 2.4188843e-2;
+inline constexpr double kAuToFs = ses::kAuToSec * 1e15;
+// Top of the state-spectrum strip: the scenes cut their spectra here.
+inline constexpr double kStateSpectrumMaxEv = 200.0;
 
 // Director title/readout formatter: std::format with a compile-time checked
 // format string (no truncation, no varargs type holes).
@@ -577,7 +589,7 @@ struct DisplayFlags {
     }
 };
 
-// A 1D-scene overlay primitive: packed (x, y, z) world-space triples; LINE_STRIP,
+// Overlay primitive: packed (x, y, z) world-space triples; LINE_STRIP,
 // or with `fill` a TRIANGLE_STRIP sheet. `rgba` (premultiplied) REPLACES the
 // constant color. Both pointers stay valid until the next run_frame() or the
 // next mutating call (setters/handle_key may rebuild the curves).
@@ -657,8 +669,6 @@ public:
     virtual SpinsApi* spins() { return nullptr; }
     virtual RutherfordApi* rutherford() { return nullptr; }
 
-    // 1D-scene overlay polylines (phasor curve + potential profile); 3D scenes
-    // return 0.
     virtual int overlay_curve_count() const { return 0; }
     virtual OverlayCurve overlay_curve(int /*i*/) const { return {}; }
 
@@ -674,7 +684,7 @@ public:
     // scenes return 0) and a potential slab on x (nullopt = none).
     virtual int marker_count() const { return 1; }
     virtual SceneMarker marker(int /*i*/) const {
-        return {0.0f, 0.0f, 0.0f, 0.35f, 1.0f, 0.45f, 0.20f};
+        return {.radius = 0.35f, .r = 1.0f, .g = 0.45f, .b = 0.20f};
     }
     virtual std::optional<Slab> barrier_slab() const { return std::nullopt; }
 
@@ -690,19 +700,23 @@ public:
     virtual void release_gpu() = 0;
     virtual bool compute_attempted() const = 0;
     virtual bool gpu_ok() const = 0;
+    // Does the device step psi? The 2D scenes draw on the CPU (gpu_ok() false).
+    virtual bool steps_on_gpu() const { return gpu_ok(); }
 
     // ---- per-frame / per-tick ----
     virtual void run_frame() = 0;
     virtual void tick() = 0;
+    // 16 ms wall ticks since the previous run_frame, paused or not (a stall
+    // counts as one, as for tick()); the shell calls it right before run_frame.
+    virtual void set_display_ticks(int /*ticks*/) {}
 
     // ---- controls every scenario supports ----
     // Real time = x1: routing back must also clear the time scale, or a raised
-    // slider survives as a sticky speedup. NVI: scenes override do_set_real_time().
+    // slider survives as a sticky speedup.
     void set_real_time() {
         do_set_real_time();
         set_time_scale(1);
     }
-    virtual void do_set_real_time() = 0;
     virtual void reset_simulation() = 0;
     virtual void measure_now() = 0;
     virtual void toggle_view_mode() = 0;
@@ -713,14 +727,16 @@ public:
     virtual bool solving() const = 0;      // startup solve owns the GPU state
     virtual bool scene_ready() const = 0;  // demo fully armed (selftest gate)
 
-    // Camera start distance framing this scene's box (Bohr).
+    // Camera start distance (Bohr): 150 frames +-62 at kStageFovy (n <= 6 body).
     virtual double default_camera_distance() const { return 150.0; }
 
     // Visualized time scale: multiply the steps SUPPLIED per tick, not dt --
     // more steps per frame, never larger ones, so accuracy is preserved (GPU
     // saturation just lowers fps).
-    virtual void set_time_scale(int scale) { (void)scale; }
-    virtual int time_scale() const { return 1; }
+    virtual void set_time_scale(int scale) {
+        time_scale_ = clamp_time_scale(scale);
+    }
+    virtual int time_scale() const { return time_scale_; }
 
     // Total simulated time and integrator step (au); the perf readout derives
     // au/s from these.
@@ -752,6 +768,11 @@ public:
     virtual const ses::Mesh& mesh() const = 0;
     virtual const std::vector<ses::Rgb>& colors() const = 0;
     virtual std::string title_text() = 0;
+
+protected:
+    virtual void do_set_real_time() = 0;
+
+    int time_scale_ = 1;
 };
 
 }  // namespace ses_shell

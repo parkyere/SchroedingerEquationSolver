@@ -5,6 +5,7 @@ module;
 #include <vector>
 export module ses.scenario.field_control;
 import ses.grid;
+import ses.vec;
 
 // Static uniform E / B field controls (hydrogen scene): SIGNED magnitude +
 // coordinate axis for each. Sign is physical (E -> -E flips the potential
@@ -25,6 +26,17 @@ struct FieldControl {
     constexpr bool e_active() const noexcept { return field_active(e0); }
     constexpr bool b_active() const noexcept { return field_active(b); }
     constexpr bool any_active() const noexcept { return e_active() || b_active(); }
+
+    // The same V on the device: the axis of a field that is off is ignored.
+    constexpr bool same_potential(const FieldControl& o) const noexcept {
+        return e0 == o.e0 && b == o.b && (!e_active() || e_axis == o.e_axis) &&
+               (!b_active() || b_axis == o.b_axis);
+    }
+
+    constexpr ses::Vec3d b_vector() const noexcept {
+        return {b_axis == 0 ? b : 0.0, b_axis == 1 ? b : 0.0,
+                b_axis == 2 ? b : 0.0};
+    }
 
     // z -> x -> y -> z (matches the existing B-axis toggle order).
     void cycle_e_axis() noexcept { e_axis = (e_axis + 1) % 3; }
