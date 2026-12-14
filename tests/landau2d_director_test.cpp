@@ -23,9 +23,8 @@ double staged_peak(const std::vector<float>& s) {
     return pk;
 }
 
-// The central-difference ladder explodes near the lattice band top, so the
-// scene refuses an up-jump once <H> would exceed the band top 0.30/h^2 and a
-// down-jump that removes no clean quantum (see Landau2DDirector::ladder).
+// The central-difference ladder fails far below the 4/h^2 band top: the scene
+// refuses an up-jump past <H> = 0.30/h^2 and a down-jump that removes nothing.
 TEST(Landau2DDirector, LadderRefusesPastTheLatticeBand) {
     ses_shell::Landau2DDirector d;
     ses_shell::LandauApi* api = d.landau();
@@ -41,9 +40,8 @@ TEST(Landau2DDirector, LadderRefusesPastTheLatticeBand) {
     // the Landau index followed the rungs
     const double top_n = api->mean_n();
     EXPECT_GT(top_n, 0.6 * climbed);
-    // Descending is refused on these coherent-displaced states: a|alpha> ~
-    // alpha|alpha> removes no clean quantum, the energy drop is ~0, the floor
-    // guard strikes at once. Contract = TERMINATION + monotonicity, not unwinding.
+    // A climbed packet is no Landau level: how much a removes depends on the
+    // state. Contract = TERMINATION + monotonicity, not unwinding.
     int descended = 0;
     while (descended < 40 && api->ladder(false)) {
         ++descended;
@@ -72,6 +70,31 @@ TEST(Landau2DDirector, DisplayPeakFollowsALadderJump) {
     EXPECT_NEAR(d.peak(), now, 1e-5 * now);
 }
 
+// a on the launch packet: it is no exact coherent state, so the first jump
+// still takes a third of a quantum; the second finds nothing to remove.
+TEST(Landau2DDirector, LadderDownFromTheLaunchPacket) {
+    ses_shell::Landau2DDirector d;
+    ses_shell::LandauApi* api = d.landau();
+    ASSERT_NE(api, nullptr);
+    const double n0 = api->mean_n();
+    ASSERT_TRUE(api->ladder(false));
+    const double n1 = api->mean_n();
+    EXPECT_NEAR(n0 - n1, 0.33, 0.02);
+    EXPECT_FALSE(api->ladder(false));
+    EXPECT_EQ(api->mean_n(), n1);
+}
+
+// The measured trail must close on the predicted circle at every field.
+TEST(Landau2DDirector, TrailHoldsAWholeOrbitAtTheWeakestField) {
+    ses_shell::Landau2DDirector d;
+    d.tick();
+    d.run_frame();
+    const int pushed = d.overlay_curve(1).count - 1;  // after the launch point
+    ASSERT_GT(pushed, 0);
+    const double held = ses_shell::kLd2dTrailCap * d.sim_time() / pushed;
+    EXPECT_GE(held, 2.0 * std::numbers::pi / ses_shell::kLd2dBMin);
+}
+
 // The crossing records belong to the launched orbit: after a level jump the
 // clock runs on, and the next batch must not fill them from a late phase.
 TEST(Landau2DDirector, LadderLeavesTheCrossingRecordsEmptyUntilTheNextLaunch) {
@@ -79,7 +102,7 @@ TEST(Landau2DDirector, LadderLeavesTheCrossingRecordsEmptyUntilTheNextLaunch) {
     ses_shell::LandauApi* api = d.landau();
     ASSERT_NE(api, nullptr);
     api->set_field(1.2);
-    d.set_time_scale(16);
+    d.set_time_scale(2);  // 64-step frames: overshoots T/2 by at most 0.16 au
     const double half_period = std::numbers::pi / api->omega_c();
     const auto run_past_the_antipode = [&] {
         while (d.sim_time() < half_period) {
@@ -98,6 +121,23 @@ TEST(Landau2DDirector, LadderLeavesTheCrossingRecordsEmptyUntilTheNextLaunch) {
     EXPECT_GE(api->antipode_dist(), 0.0);
 }
 
+// The band-edge rule reads the kinetic momentum: what A_x = B y and the orbit's
+// phase do to the canonical one is no noise.
+TEST(Landau2DDirector, LadderClimbsAtEveryPhaseOfTheStrongestField) {
+    for (const int quarter : {0, 1, 2}) {
+        ses_shell::Landau2DDirector d;
+        ses_shell::LandauApi* api = d.landau();
+        ASSERT_NE(api, nullptr);
+        api->set_field(ses_shell::kLd2dBMax);
+        const double t_end = 0.5 * quarter * std::numbers::pi / api->omega_c();
+        while (d.sim_time() < t_end) {
+            d.tick();
+            d.run_frame();
+        }
+        EXPECT_TRUE(api->ladder(true)) << "quarter " << quarter;
+    }
+}
+
 // At a weak field the box, not the lattice band, bounds the ladder: a climbed
 // orbit must stay clear of the absorber frame.
 TEST(Landau2DDirector, LadderKeepsTheOrbitOffTheAbsorber) {
@@ -109,8 +149,16 @@ TEST(Landau2DDirector, LadderKeepsTheOrbitOffTheAbsorber) {
     for (const double b : {0.15, 0.20}) {
         api->set_field(b);
         int climbed = 0;
+        double n = api->mean_n();
+        double gain = 2.0;
         while (climbed < 40 && api->ladder(true)) {
             ++climbed;
+            // A rung's gain settles toward one quantum: growth = the stencil's
+            // band-edge noise has taken over.
+            const double up = api->mean_n() - n;
+            EXPECT_LT(up, gain + 0.1) << "B = " << b << ", rung " << climbed;
+            gain = up;
+            n = api->mean_n();
         }
         EXPECT_GE(climbed, 1) << "B = " << b;
         d.run_frame();

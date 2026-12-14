@@ -121,14 +121,16 @@ TEST(Corral2D, BlackDotFenceAbsorbsPartially) {
     const double w0 = 0.8;  // black-dot strength (peak of W)
     const double dt = 0.05;
     std::vector<double> v(static_cast<std::size_t>(g.size()), 0.0);
-    std::vector<double> damp(static_cast<std::size_t>(g.size()), 1.0);
     for (int i = 0; i < g.x.n; ++i) {
         const double x = g.x.coord(i);
-        const double bump = amp * std::exp(-x * x / (2.0 * sigma * sigma));
-        v[static_cast<std::size_t>(g.flat(i, 0, 0))] = bump;
-        damp[static_cast<std::size_t>(g.flat(i, 0, 0))] =
-            std::exp(-w0 * (bump / amp) * dt);
+        v[static_cast<std::size_t>(g.flat(i, 0, 0))] =
+            amp * std::exp(-x * x / (2.0 * sigma * sigma));
     }
+    const std::vector<double> damp = ses::fence_absorber_mask(v, amp, w0, dt);
+    // Full strength on the bump (x = 0 is a node), none away from it.
+    EXPECT_NEAR(damp[static_cast<std::size_t>(g.flat(g.x.n / 2, 0, 0))],
+                std::exp(-w0 * dt), 1e-15);
+    EXPECT_EQ(damp[0], 1.0);
     ses::Field3D psi = ses::gaussian_wavepacket(
         g, ses::Vec3d{-10.0, 0.0, 0.0}, ses::Vec3d{2.0, 0.5, 0.5},
         ses::Vec3d{2.5, 0.0, 0.0});  // E_k ~ 3.1 > barrier 1.5: mostly crosses

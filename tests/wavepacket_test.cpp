@@ -1,4 +1,4 @@
-// RED: Gaussian wavepacket factory + observables spec.
+// Gaussian wavepacket factory + observables spec.
 // Atomic units (docs/ARCHITECTURE.md):
 //     psi(x) = (2 pi s^2)^(-1/4) exp(-(x-x0)^2 / (4 s^2)) exp(i k0 x)
 

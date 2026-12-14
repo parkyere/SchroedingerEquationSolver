@@ -1,4 +1,4 @@
-// RED: exact prolate-spheroidal H2+ eigensolver (ses.spheroidal).
+// exact prolate-spheroidal H2+ eigensolver (ses.spheroidal).
 // Oracle E_elec (electronic, excludes 1/R) at R=2; Scott arXiv:physics/0607081,
 // Turbiner arXiv:1401.8009.
 
@@ -73,7 +73,7 @@ TEST(Spheroidal, UnbracketedRootReportsInvalid) {
     EXPECT_FALSE(ses::h2plus_orbital(0.5, 0, 1, 6).valid);
 }
 
-// RED: synthesize_h2plus along an ARBITRARY molecular axis n with azimuth
+// synthesize_h2plus along an ARBITRARY molecular axis n with azimuth
 // reference e1 (e2 = n x e1). The legacy call is axis = x-hat, e1 = y-hat
 // (phi = atan2(z, y)); the rotor scene needs the orbital along its live
 // axis. Oracle: for n = z-hat, e1 = y-hat the field is the x-axis field

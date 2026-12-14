@@ -46,7 +46,7 @@ Pick at boot with `--scene <name>` or live from the panel's scene combo.
 | `doublewell1d` | Double well: tunneling splitting oscillation, exponential in the barrier slider |
 | `ptwell1d` | Pöschl–Teller well (reflectionless family) |
 | `morse1d` | Morse potential: anharmonic ladder |
-| `h2plus` | H₂⁺ molecular ion: exact prolate-spheroidal orbital atlas at the fixed equilibrium bond length, plus random normalized superpositions |
+| `h2plus` | H₂⁺ molecular ion: exact prolate-spheroidal orbital atlas at a fixed bond length R = 1.875 bohr (R_e = 1.997), plus random normalized superpositions |
 | `benzene` | Stripped benzene (one electron over the bare C⁶⁺ / H⁺ exact D₆ₕ hexagonal frame): 1st-order symmetry-adapted LCAO initialization with D₂ₕ sector-scoped Lanczos relaxation across the carbon 1s core band (6), the σ ring band (6), and the z-odd π band (6), plus sign-locked chiral ring-current superpositions (`Chiral +` / `Chiral -`, `⟨L_z⟩ ≠ 0`) |
 | `doubleslit2d` | Real 2D double slit + **Aharonov–Bohm** solenoid: Peierls-lattice propagator, flux as exact link phases, accumulated screen histogram |
 | `landau2d` | Landau levels / cyclotron orbit in a uniform B (predicted circle vs measured trail) |
@@ -56,7 +56,7 @@ Pick at boot with `--scene <name>` or live from the panel's scene combo.
 | `billiard2d` | Quantum billiard: Bunimovich stadium (chaotic) vs circle (integrable), with a time-average scar lens |
 | `anderson1d` | Anderson localization in a 1D speckle-disordered wire |
 | `carpet1d` | Quantum carpet: Talbot revivals on a free ring (T_rev = L²/π) |
-| `qpc2d` | Quantum point contact: conductance channels open one at a time as the gap widens |
+| `qpc2d` | Quantum point contact: the packet is even in y, so the even transverse channels open one at a time as the gap widens |
 | `bouncer1d` | Quantum bouncer (GRANIT): gravity + mirror floor, Airy bound states |
 | `spin` | Electron spin on the Bloch sphere: Larmor precession, RF Rabi drive, spin echo, ensemble measurement |
 | `spins` | 16 interacting Heisenberg spins: exact 2¹⁶ state vector (GPU) vs mean-field, ferro / Néel orders |
@@ -145,11 +145,12 @@ Linux: the same flow with the `linux-release` preset (SDL3 wants the X11 /
 Wayland dev stacks). The routinely exercised configuration is Windows/MSVC.
 
 Lightweight core-only loop (no vcpkg, no GUI, no GPU): the core modules,
-the Vulkan-free scenario pieces and their tests. Ask for Release -- the
-default is Debug, and the 3D physics tests crawl unoptimized.
+the Vulkan-free scenario pieces and their tests. C++20 modules need the Ninja
+generator here too. Ask for Release -- the default is Debug, and the 3D
+physics tests crawl unoptimized.
 
 ```sh
-cmake -S . -B build -DSES_BUILD_GPU=OFF -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -G Ninja -DSES_BUILD_GPU=OFF -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build --output-on-failure
 ```
@@ -163,6 +164,9 @@ set SES_VK_VALIDATION=1
 set VK_ADD_LAYER_PATH=<build>\vcpkg_installed\x64-windows-static\bin
 set VK_LOADER_LAYERS_ENABLE=*validation*
 ```
+
+`sesolver_vkcheck` then fails (exit code 1) if the layer is not found. The
+loader ignores `VK_ADD_LAYER_PATH` in an elevated shell.
 
 ### Visual Studio
 
@@ -204,12 +208,12 @@ in their own panel and title bar):
   1s / 2p_z / 2s (deflated imaginary time, auto-completes on convergence) /
   **5** excite n=3/4 and watch the cascade 4f → 3d → 2p → 1s / **R** reset;
 - **M** soft Gaussian position measurement (POVM, back-action localizes
-  without routinely ionizing) / **E** projective energy measurement;
+  without routinely ionizing) / **E** projective (n, l, m) measurement;
 - **D** toggle decay — multi-channel quantum jumps competing as Poisson
   processes, one honestly-labeled display acceleration common to all
   channels / **L** resonant laser (Z-pol pumps 1s → 2p_z, X-pol 2p_x —
   dial the time scale up to watch the Rabi flop at demo speed);
-- **E-field (+z)** and **B-field (z/x/y)** sliders solve the proper field
+- signed **E-field (z/x/y)** and **B-field (z/x/y)** sliders solve the proper field
   Hamiltonian: Stark dipole term in the potential; paramagnetic (B/2)L
   rotation as an exact three-shear unitary plus the diamagnetic (B²/8)ρ⊥²
   term — a p_x cloud genuinely precesses, the cloud visibly squeezes toward
@@ -232,11 +236,12 @@ ACES tonemap.
 All solver shader math is transcribed from the unit-tested CPU double core.
 `sesolver_vkcheck` (windowless) drives the `ses_solver` kernels and engine
 paths against CPU oracles inside `ctest` (with the validation layer only when
-`SES_VK_VALIDATION=1` is set as above); `flow_velocity` and the `ses_viz`
-render kernels have no oracle yet. Every scene regresses headlessly through
+`SES_VK_VALIDATION=1` is set as above); the `ses_viz` render kernels have no
+oracle yet. Every scene regresses headlessly through
 `--selftest-*` arcs; `--dump-frame*` arcs exercise the render path end to end
 and write the frame for inspection (any image passes) — run
-`sesolver_app --help` for the full, current list.
+`sesolver_app --help 2>&1 | more` for the full, current list (the Windows
+Release build has no console of its own: redirect its output to read it).
 
 ## License
 

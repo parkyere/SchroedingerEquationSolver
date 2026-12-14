@@ -2,6 +2,8 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+
 import ses.scenario.doublewell1d_director;
 
 namespace {
@@ -24,6 +26,15 @@ TEST(DoubleWell1DDirector, PreparesTheLeftWellForEveryBarrier) {
         dw->set_barrier(vb);
         EXPECT_GT(dw->p_left(), 0.9) << "Vb = " << vb;
     }
+}
+
+TEST(DoubleWell1DDirector, NotANumberIsNoBarrier) {
+    ses_shell::DoubleWell1DDirector d;
+    ses_shell::DoubleWellApi* dw = d.doublewell();
+    const double de = dw->splitting();
+    dw->set_barrier(std::numeric_limits<double>::quiet_NaN());
+    EXPECT_EQ(dw->barrier(), ses_shell::kDw1dBarrier);
+    EXPECT_EQ(dw->splitting(), de);
 }
 
 }  // namespace

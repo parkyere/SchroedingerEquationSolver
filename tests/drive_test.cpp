@@ -1,4 +1,4 @@
-// RED: time-dependent dipole drive V(r, t) = amplitude * (axis . r) * cos(omega t),
+// time-dependent dipole drive V(r, t) = amplitude * (axis . r) * cos(omega t),
 // inserted as scalar half-kicks around the static Strang step; the kicks are
 // diagonal, so amplitude 0 leaves the static tables bitwise-identical.
 

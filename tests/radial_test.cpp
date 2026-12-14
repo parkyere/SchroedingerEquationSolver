@@ -1,4 +1,4 @@
-// RED: radial engine -- E1 lifetimes for bound orbitals up to n.
+// radial engine -- E1 lifetimes for bound orbitals up to n.
 // 3D grid can't hold Rydberg states (n=10 ~ 400 Bohr); spherical V reduces the
 // eigenproblem exactly to 1D per l.
 

@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <string>
 
 import ses.scenario.qdot2d_director;
 
@@ -107,6 +108,74 @@ TEST(Qdot2DDirector, LadderDownFromTheRelaxedGroundIsRefused) {
     EXPECT_NEAR(q->energy_meas() - ground, 1.0, 0.05);
     EXPECT_TRUE(q->ho_ladder(false));
     EXPECT_NEAR(q->energy_meas(), ground, 0.05);
+}
+
+// A full-strength gather leaves the analytic packet at rest at (x, 0).
+void put_packet(ses_shell::QdotApi& q, double x) {
+    q.begin_grab(x, 0.0);
+    q.update_grab(1.0);
+    q.end_grab();
+}
+
+// Central-difference a-dag amplifies band-edge round-off every rung: the climb
+// must stop while a rung is still one quantum, not show the noise it ends in.
+TEST(Qdot2DDirector, LadderUpStopsWhileARungIsStillOneQuantum) {
+    ses_shell::Qdot2DDirector d;
+    ses_shell::QdotApi* q = d.qdot();
+    ASSERT_NE(q, nullptr);
+    q->set_field(0.0);
+    put_packet(*q, 0.0);  // the ground
+    const double w0 = q->omega0();
+    double e = q->energy_meas();
+    ASSERT_NEAR(e, w0, 0.01 * w0);
+    int climbed = 0;
+    while (climbed < 40 && q->ho_ladder(true)) {
+        ++climbed;
+        const double next = q->energy_meas();
+        EXPECT_NEAR(next - e, w0, 0.05 * w0) << "rung " << climbed;
+        e = next;
+    }
+    EXPECT_GE(climbed, 15);
+    EXPECT_LT(climbed, 40);
+    EXPECT_NE(d.title_text().find("refused"), std::string::npos)
+        << d.title_text();
+}
+
+// Same ceilings as the Landau ladder: the energy ceiling (0.30/h^2 = 49 Ha) for
+// a stiff dot, the box for a soft one.
+TEST(Qdot2DDirector, LadderUpRefusesPastTheBandAndTheBox) {
+    ses_shell::Qdot2DDirector d;
+    ses_shell::QdotApi* q = d.qdot();
+    ASSERT_NE(q, nullptr);
+    q->set_field(0.0);
+    struct Case {
+        double w0, x;
+    };
+    for (const Case& c : {Case{1.0, 10.0}, Case{0.2, 16.0}}) {
+        q->set_omega0(c.w0);
+        put_packet(*q, c.x);
+        const double e = q->energy_meas();
+        EXPECT_FALSE(q->ho_ladder(true)) << "w0 = " << c.w0;
+        EXPECT_EQ(q->energy_meas(), e) << "a refusal keeps the state";
+    }
+}
+
+// F launches the displaced GROUND, whatever is on stage: repeated presses used
+// to push the current state out of the box (psi = 0 after 11).
+TEST(Qdot2DDirector, DisplaceLaunchesTheSameCoherentStateEveryTime) {
+    ses_shell::Qdot2DDirector d;
+    ses_shell::QdotApi* q = d.qdot();
+    ASSERT_NE(q, nullptr);
+    ASSERT_TRUE(d.handle_key('F'));  // the boot relax has not converged
+    EXPECT_FALSE(q->relaxing());
+    const double w0 = q->omega0();
+    const double x0 = ses_shell::kQd2dDisplace;
+    const double first = q->energy_meas();
+    EXPECT_NEAR(first, q->energy_pred() + 0.5 * w0 * w0 * x0 * x0, 0.05);
+    for (int k = 0; k < 11; ++k) {
+        ASSERT_TRUE(d.handle_key('F'));
+    }
+    EXPECT_NEAR(q->energy_meas(), first, 1e-12);
 }
 
 }  // namespace

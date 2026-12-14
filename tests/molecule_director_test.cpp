@@ -21,7 +21,8 @@ import ses.vk.device;
 
 namespace {
 
-// One director for the three label contracts: a 256^3 scene costs seconds.
+// One director for the label contracts and the panel's shown() / prepared()
+// queries behind them: a 256^3 scene costs seconds.
 //  - At boot the CPU path shows make()'s Gaussian seed: the title must not
 //    claim an atlas orbital (the GPU path prepares 1sigma_g in on_gpu_ready).
 //    The atlas is loaded first, as the panel does every frame through
@@ -38,29 +39,25 @@ TEST(H2PlusDirector, TheTitleNamesAnOrbitalOnlyWhileOneIsShown) {
     };
     ses_shell::MoleculeApi* ml = d.molecule();
     ASSERT_NE(ml, nullptr);
-    ASSERT_GT(ml->state_count(), 2);  // loads the atlas
+    constexpr int kOrbital = 2;
+    ASSERT_GT(ml->state_count(), kOrbital);  // loads the atlas
     EXPECT_FALSE(names_an_orbital()) << d.title_text();
+    EXPECT_EQ(ml->shown(), -1);
 
-    ml->prepare(2);
+    ml->prepare(kOrbital);
     EXPECT_TRUE(names_an_orbital()) << d.title_text();
+    EXPECT_EQ(ml->shown(), kOrbital);
+    EXPECT_TRUE(ml->prepared(kOrbital));
 
     d.measure_now();
     EXPECT_FALSE(names_an_orbital()) << d.title_text();
-}
-
-TEST(H2PlusDirector, ShownAndPreparedQueriesTrackPreparedOrbital) {
-    ses_shell::H2PlusDirector d;
-    ses_shell::MoleculeApi* ml = d.molecule();
-    ASSERT_NE(ml, nullptr);
-    ASSERT_GT(ml->state_count(), 2);
     EXPECT_EQ(ml->shown(), -1);
 
-    ml->prepare(2);
-    EXPECT_EQ(ml->shown(), 2);
-    EXPECT_TRUE(ml->prepared(2));
-
-    d.measure_now();
-    EXPECT_EQ(ml->shown(), -1);
+    // Reset shows make()'s Gaussian here: the superposition's name goes too.
+    ml->seed_random();
+    EXPECT_TRUE(names_an_orbital()) << d.title_text();
+    d.reset_simulation();
+    EXPECT_FALSE(names_an_orbital()) << d.title_text();
 }
 
 // Every exposed row names ONE orbital: united-atom n AND l (3d and 3s sigma_g
@@ -158,7 +155,7 @@ bool title_has(ses_shell::ScenarioDirector& d, const char* what) {
     return d.title_text().find(what) != std::string::npos;
 }
 
-// The J cap is scanned on a background thread (~10 s).
+// The J cap is scanned on a background thread.
 bool wait_for_cap(const ses_shell::RotorApi& ro) {
     for (int i = 0; i < 1200 && ro.j_max() <= 0; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -202,6 +199,9 @@ TEST(MoleculeDirectorGpu, H2plusFlushFailureRestAndFreeRotation) {
     ses_shell::MoleculeApi* ml = d.molecule();
 
     ASSERT_EQ(ml->pending(), 0);
+    // Any member is flushed, not only the ground, and its energy is known.
+    EXPECT_TRUE(title_has(d, ", flushing, ")) << d.title_text();
+    EXPECT_FALSE(title_has(d, "nan")) << d.title_text();
     frame(d);  // seed upload + first flush batch
     ASSERT_EQ(ml->pending(), 0);
     ctx.fault.begin = true;
@@ -271,8 +271,8 @@ TEST(MoleculeDirectorGpu, H2plusFlushFailureRestAndFreeRotation) {
 }
 
 // The device V must follow the nuclei or the scene leaves the GPU path: a
-// refused rebuild (or force read) used to be dropped, the ion turning over a
-// potential that stayed behind.
+// refused rebuild (or force read) would leave the ion turning over a potential
+// that stayed behind.
 TEST(MoleculeDirectorGpu, H2plusLeavesTheGpuWhenItsPotentialCannotFollow) {
     ses_vk::DeviceContext ctx;
     SES_REQUIRE_DEVICE(ctx);
@@ -319,8 +319,6 @@ protected:
     const char* scene_name() const override { return "chain probe"; }
     int exposed_states() const override { return 1; }
     std::vector<ses::Vec3d> centers() const override { return {ses::Vec3d{}}; }
-    double geometry_parameter(int) const override { return 0.0; }
-    double clamp_parameter(double) const override { return 0.0; }
     ses::WavepacketSimulation remake_simulation() const override {
         return make();
     }
@@ -341,9 +339,10 @@ private:
     }
 };
 
-// However a relax dies -- in the propagator, in the capture readback, in the
-// state upload -- on_relax_cancelled() is told, so a request a scene parked
-// on it (benzene's chiral pair) is dropped with it.
+// However a relax dies -- in the propagator, in a scale or axpy, in the
+// capture readback, in the state upload -- on_relax_cancelled() is told, so a
+// request a scene parked on it (benzene's chiral pair) is dropped with it.
+// Of the last ten submissions only the picture may fail unseen.
 TEST(MoleculeDirectorGpu, EveryRelaxThatDoesNotLandIsReportedCancelled) {
     ses_vk::DeviceContext ctx;
     SES_REQUIRE_DEVICE(ctx);
@@ -372,7 +371,30 @@ TEST(MoleculeDirectorGpu, EveryRelaxThatDoesNotLandIsReportedCancelled) {
             EXPECT_GT(d.cancelled, 0) << "begin " << back << " from the end";
         }
     }
-    EXPECT_GT(not_landed, 1);
+    EXPECT_GE(not_landed, 9);
+    d.release_gpu();
+}
+
+// A cached state is on show once it IS in psi.
+TEST(MoleculeDirectorGpu, ACachedStateThatCannotBeShownIsNotOnShow) {
+    ses_vk::DeviceContext ctx;
+    SES_REQUIRE_DEVICE(ctx);
+    ChainProbe d;
+    if (!boot(ctx, d)) {
+        GTEST_SKIP() << "GPU engine unavailable";
+    }
+    d.prepare(0);
+    finish_relax(d);
+    ASSERT_EQ(d.shown(), 0);
+    d.measure_now();  // psi <- a found packet
+    d.run_frame();
+    ASSERT_EQ(d.shown(), -1);
+    ctx.fault.begin = true;
+    d.prepare(0);
+    ASSERT_FALSE(ctx.fault.begin);
+    EXPECT_EQ(d.shown(), -1);
+    d.prepare(0);
+    EXPECT_EQ(d.shown(), 0);
     d.release_gpu();
 }
 

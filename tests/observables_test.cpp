@@ -606,8 +606,8 @@ TEST(ChiralSuperposition, UnsnappedBenzeneRingPairsCarryUniformRingDensityAndLz)
     // ring bonds near the production 256^3 scene spacing (h = 0.09375 bohr).
     const ses::Grid1D ax{-8.0, 8.0, 128};
     const ses::Grid3D g{ax, ax, ax};
-    const double r = 2.63;
-    const double ch = 2.06;
+    const double r = ses::kBenzeneRingR;
+    const double ch = ses::kBenzeneCH;
     const double half = 0.5;
     const double s3 = 0.5 * std::sqrt(3.0);
     const ses::Vec3d unit_hex[6] = {

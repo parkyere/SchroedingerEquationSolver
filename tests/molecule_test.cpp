@@ -1,4 +1,4 @@
-// RED: one-electron molecule scenes, fixed nuclei (Born-Oppenheimer).
+// one-electron molecule scenes, fixed nuclei (Born-Oppenheimer).
 
 #include <gtest/gtest.h>
 

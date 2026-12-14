@@ -53,11 +53,12 @@
         {
             "name": "linux-clang22",
             "displayName": "Linux Release (LLVM clang 22)",
-            "description": "linux-release pinned to LLVM clang 22 by PATH name (clang++-22). Use where the default clang++ resolves to AOCC: its clang-17 base cannot constant-evaluate libstdc++ 15's C++20 constexpr std::complex arithmetic (complex_test fails), and this project pins portable AVX2 anyway, so AOCC's Zen tuning buys nothing here.",
+            "description": "linux-release pinned to LLVM clang 22 by PATH name (clang++-22). Use where the default clang++ resolves to AOCC: its clang-17 base cannot constant-evaluate libstdc++ 15's C++20 constexpr std::complex arithmetic (complex_test fails), and this project pins portable AVX2 anyway, so AOCC's Zen tuning buys nothing here. Carries -g: this is the binary .vscode/launch.json debugs.",
             "inherits": "linux-release",
             "cacheVariables": {
                 "CMAKE_C_COMPILER": "clang-22",
-                "CMAKE_CXX_COMPILER": "clang++-22"
+                "CMAKE_CXX_COMPILER": "clang++-22",
+                "CMAKE_CXX_FLAGS": "-g"
             }
         },
         {

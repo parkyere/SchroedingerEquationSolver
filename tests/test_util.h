@@ -80,8 +80,10 @@ inline ses::Field3D harmonic_state(const ses::Grid3D& g, double w0, HoState stat
 
 #ifdef SES_TEST_UTIL_RADIAL
 
-// Copy of ses_shell::kTrapBox / kTrapRadialSamples: a core-only test binary
-// cannot import the director module.
+// Copies of ses_shell::kTrapOmega / kTrapBox / kTrapRadialSamples: a core-only
+// test binary cannot import the director module (harmonic_director_test.cpp
+// asserts they agree).
+inline constexpr double kTrapOmega = 0.25;
 inline constexpr double kRadialBoxRMax = 20.0;
 inline constexpr int kRadialBoxSamples = 3999;
 

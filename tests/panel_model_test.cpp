@@ -5,9 +5,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
+#include <vector>
 
 import ses.scenario.panel_model;
 
@@ -135,6 +138,30 @@ TEST(StateStrip, FooterStatesTheWeightInsideTheWindow) {
 
 TEST(StateStrip, FooterOfAnUnsettledStateClaimsNoWeight) {
     EXPECT_EQ(ses_shell::strip_footer({}, 200.0), "0-200 eV  settling");
+}
+
+// Photon lines of the hydrogen strip: 0.01 eV buckets over (0, emax].
+TEST(PhotonStrip, RepeatsMergeAndUnshowableEnergiesAreDropped) {
+    const std::vector<double> ev{12.09, 10.2041, kNaN, 10.2039, -1.0, 0.0, 14.0};
+    const auto lines = ses_shell::bucket_lines(ev, 13.6);
+    ASSERT_EQ(lines.size(), 2u);
+    EXPECT_EQ(lines[0].cents, 1020);
+    EXPECT_EQ(lines[0].count, 2);
+    EXPECT_EQ(lines[1].cents, 1209);
+    EXPECT_EQ(lines[1].count, 1);
+}
+
+TEST(PhotonStrip, EveryDistinctLineIsKeptInAscendingOrder) {
+    std::vector<double> ev;
+    for (int k = 70; k >= 1; --k) {
+        ev.push_back(0.1 * k);
+    }
+    const auto lines = ses_shell::bucket_lines(ev, 13.6);
+    ASSERT_EQ(lines.size(), ev.size());
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        EXPECT_EQ(lines[i].cents, 10 * (static_cast<int>(i) + 1));
+        EXPECT_EQ(lines[i].count, 1);
+    }
 }
 
 // avg_center_fraction() returns -1 until a step was averaged.

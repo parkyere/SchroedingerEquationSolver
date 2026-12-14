@@ -89,6 +89,10 @@ TEST(DoubleSlit2DDirector, FireKeyKeepsTheAccumulatedScreen) {
     EXPECT_EQ(d.slit()->screen_at(0.0), seen);
     EXPECT_NE(d.title_text().find("shot 2"), std::string::npos)
         << d.title_text();
+    // A drag held in the clamped range sets the value it already has: no edit.
+    d.slit()->set_separation(d.slit()->separation());
+    d.slit()->set_width(d.slit()->width());
+    EXPECT_EQ(d.slit()->screen_at(0.0), seen);
     d.reset_simulation();
     EXPECT_EQ(d.slit()->screen_at(0.0), 0.0);
     EXPECT_NE(d.title_text().find("shot 1"), std::string::npos);
@@ -127,41 +131,47 @@ TEST(DoubleSlit2DDirector, BatchEndQuadratureMatchesThePerStepTally) {
         g, std::vector<double>(static_cast<std::size_t>(g.size()), 0.0),
         ses_shell::kDs2dDt};
     const double cut = ses_shell::kDs2dWallHi;
-    for (const int batch : {16, 256}) {
-        ses::Field3D psi{g};
+    ses::Field3D psi{g};
+    for (int j = 0; j < g.y.n; ++j) {
+        for (int i = 0; i < g.x.n; ++i) {
+            const double dx = g.x.coord(i) - 15.0;
+            const double y = g.y.coord(j);
+            psi(i, j, 0) = std::exp(-(dx * dx + y * y) / (4.0 * 5.0 * 5.0)) *
+                           std::polar(1.0, ses_shell::kDs2dK0 * dx);
+        }
+    }
+    ses::normalize(psi);
+    struct Tally {
+        int batch;
+        double sum;
+        double last;
+    };
+    Tally tallies[] = {{16, 0.0, 0.0}, {256, 0.0, 0.0}};
+    double exact = 0.0;
+    for (int s = 1; s <= 6144; ++s) {
+        prop.step(psi);
         for (int j = 0; j < g.y.n; ++j) {
             for (int i = 0; i < g.x.n; ++i) {
-                const double dx = g.x.coord(i) - 15.0;
-                const double y = g.y.coord(j);
-                psi(i, j, 0) = std::exp(-(dx * dx + y * y) / (4.0 * 5.0 * 5.0)) *
-                               std::polar(1.0, ses_shell::kDs2dK0 * dx);
-            }
-        }
-        ses::normalize(psi);
-        double exact = 0.0;
-        double quad = 0.0;
-        double f0 = 0.0;
-        for (int s = 1; s <= 6144; ++s) {
-            prop.step(psi);
-            for (int j = 0; j < g.y.n; ++j) {
-                for (int i = 0; i < g.x.n; ++i) {
-                    const double m =
-                        mask[static_cast<std::size_t>(g.flat(i, j, 0))];
-                    if (g.x.coord(i) > cut) {
-                        exact += std::norm(psi(i, j, 0)) * (1.0 - m * m) *
-                                 g.cell_volume();
-                    }
-                    psi(i, j, 0) *= m;
+                const double m =
+                    mask[static_cast<std::size_t>(g.flat(i, j, 0))];
+                if (g.x.coord(i) > cut) {
+                    exact += std::norm(psi(i, j, 0)) * (1.0 - m * m) *
+                             g.cell_volume();
                 }
-            }
-            if (s % batch == 0) {
-                const double fn = ses_shell::cap_loss_right(psi, mask, cut);
-                quad += ses_shell::batch_sum(f0, fn, batch);
-                f0 = fn;
+                psi(i, j, 0) *= m;
             }
         }
-        EXPECT_GT(exact, 0.7) << "batch " << batch;
-        EXPECT_NEAR(quad, exact, 5e-4) << "batch " << batch;
+        for (Tally& t : tallies) {
+            if (s % t.batch == 0) {
+                const double fn = ses_shell::cap_loss_right(psi, mask, cut);
+                t.sum += ses_shell::batch_sum(t.last, fn, t.batch);
+                t.last = fn;
+            }
+        }
+    }
+    EXPECT_GT(exact, 0.7);
+    for (const Tally& t : tallies) {
+        EXPECT_NEAR(t.sum, exact, 5e-4) << "batch " << t.batch;
     }
 }
 

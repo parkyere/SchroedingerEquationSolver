@@ -1,4 +1,4 @@
-// RED: 3D FFT = per-axis 1D transform; e^{-} forward, 1/N on inverse.
+// 3D FFT = per-axis 1D transform; e^{-} forward, 1/N on inverse.
 // Distinct axis sizes so an axis/stride mix-up misplaces the spike.
 
 #include <complex>

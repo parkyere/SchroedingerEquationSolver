@@ -416,8 +416,7 @@ TEST(CompositeWithLayers, PastTheSaturationCutOnlyLayersStillAdd) {
     EXPECT_NEAR(out.a, 0.9995 + 0.5 * (1.0 - 0.9995), 1e-15);
 }
 
-// Glass shell of a marker ball (marker.frag mirror): premultiplied RGBA at a
-// surface point, facing = |n . view|; the ball's opacity scales all of it.
+// Contract for ses::glass_shell.
 TEST(GlassShell, AnOpaqueBallShowsRimAndGlint) {
     const Rgb c{0.2, 0.4, 0.8};
     const ses::Rgba rim = ses::glass_shell(0.0, c, 1.0);
@@ -465,9 +464,7 @@ TEST(GlassShell, OpacityZeroLeavesNothing) {
     }
 }
 
-// Render-contract metric over two RGBA8 frames: pixels with a colour channel
-// more than `tol` apart (alpha ignored); -1 = sizes differ or not whole RGBA8
-// pixels (two empty frames: 0).
+// Contract for ses::changed_pixels.
 TEST(ChangedPixels, CountsPixelsWithAColourChannelPastTheTolerance) {
     const std::vector<std::uint8_t> a = {10, 10, 10, 255, 10,  10, 10, 255,
                                          200, 0, 0,  255, 90,  90, 90, 255};

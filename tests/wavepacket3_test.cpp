@@ -1,4 +1,4 @@
-// RED: anisotropic on purpose -- axis mix-up surfaces as a wrong per-axis number.
+// anisotropic on purpose -- axis mix-up surfaces as a wrong per-axis number.
 
 
 #include <gtest/gtest.h>

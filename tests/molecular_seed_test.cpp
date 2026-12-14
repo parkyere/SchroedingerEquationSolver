@@ -1,4 +1,4 @@
-// RED: H2+ MO seeds (symmetry-resolved) + random seed.
+// H2+ MO seeds (symmetry-resolved), random seed, ring-ladder seeds.
 // Deflated relax: each irrep seed -> that irrep's LOWEST orbital (symmetry
 // separates sectors; deflation clears the same-irrep tower, hence su/pu
 // deflate against {sg} only).
@@ -18,6 +18,7 @@ import ses.scenario.molecular_seed;
 import ses.field;
 import ses.grid;
 import ses.imaginary_time;
+import ses.lcao;
 import ses.observables;
 import ses.potential;
 import ses.vec;
@@ -31,6 +32,8 @@ using ses::Vec3d;
 using ses_shell::molecular_orbital_seed;
 using ses_shell::MolOrbital;
 using ses_shell::random_molecular_seed;
+
+constexpr double kRingR = ses::kBenzeneRingR;
 
 // n=32: origin at index 16; mirror of i is 32-i (i=0 has none).
 Grid3D grid() {
@@ -208,34 +211,14 @@ TEST(MolecularSeed, SeedsRelaxToTheOrderedH2plusOrbitals) {
 }
 
 // Weight of `f` in the mirror-parity sector (sx, sy, sz), signs +-1.
-double sector_weight(const Field3D& f, int sx, int sy, int sz) {
-    const Grid3D& g = f.grid();
-    double w = 0.0;
-    for (int k = 0; k < g.z.n; ++k) {
-        const int mk = (g.z.n - k) % g.z.n;
-        for (int j = 0; j < g.y.n; ++j) {
-            const int mj = (g.y.n - j) % g.y.n;
-            for (int i = 0; i < g.x.n; ++i) {
-                const int mi = (g.x.n - i) % g.x.n;
-                std::complex<double> acc{};
-                for (int a = 0; a < 8; ++a) {
-                    const bool fx = (a & 1) != 0;
-                    const bool fy = (a & 2) != 0;
-                    const bool fz = (a & 4) != 0;
-                    const double sign = (fx ? sx : 1) * (fy ? sy : 1) *
-                                        (fz ? sz : 1);
-                    acc += sign * f(fx ? mi : i, fy ? mj : j, fz ? mk : k);
-                }
-                w += std::norm(acc / 8.0);
-            }
-        }
-    }
-    return w * g.cell_volume();
+double sector_weight(Field3D f, int sx, int sy, int sz) {
+    ses::project_mirror_sector(f, {sx, sy, sz});
+    return ses::norm_sq(f);
 }
 
 TEST(LadderSeed, IsRealAndNormalized) {
     const Grid3D g = grid();
-    const Field3D f = ses_shell::ladder_seed(g, 6, 2.63);
+    const Field3D f = ses_shell::ladder_seed(g, 6, kRingR);
     EXPECT_NEAR(ses::norm_sq(f), 1.0, 1e-12);
     for (const std::complex<double>& z : f.data()) {
         ASSERT_EQ(z.imag(), 0.0);
@@ -247,7 +230,7 @@ TEST(LadderSeed, PopulatesEveryMirrorParitySector) {
     // reachable by imaginary time, for every state index of the ladder.
     const Grid3D g = grid();
     for (int k = 0; k < 16; ++k) {
-        const Field3D f = ses_shell::ladder_seed(g, k, 2.63);
+        const Field3D f = ses_shell::ladder_seed(g, k, kRingR);
         double total = 0.0;
         for (int sx : {1, -1}) {
             for (int sy : {1, -1}) {
@@ -266,8 +249,8 @@ TEST(LadderSeed, PopulatesEveryMirrorParitySector) {
 TEST(LadderSeed, ConsecutiveStatesGetDifferentSeeds) {
     const Grid3D g = grid();
     for (int k = 0; k < 12; ++k) {
-        const Field3D a = ses_shell::ladder_seed(g, k, 2.63);
-        const Field3D b = ses_shell::ladder_seed(g, k + 1, 2.63);
+        const Field3D a = ses_shell::ladder_seed(g, k, kRingR);
+        const Field3D b = ses_shell::ladder_seed(g, k + 1, kRingR);
         EXPECT_LT(std::abs(ses::inner_product(a, b)), 0.9) << "k=" << k;
     }
 }
@@ -277,7 +260,7 @@ TEST(LadderSeed, ConsecutiveStatesGetDifferentSeeds) {
 TEST(PiSeed, IsRealZOddAndNormalized) {
     const Grid3D g = grid();
     for (int j = 0; j < 6; ++j) {
-        const Field3D f = ses_shell::pi_seed(g, j, 2.63);
+        const Field3D f = ses_shell::pi_seed(g, j, kRingR);
         EXPECT_NEAR(ses::norm_sq(f), 1.0, 1e-12) << j;
         EXPECT_NEAR(ses::mirror_parity(f, 2), -1.0, 1e-12) << j;
         for (const std::complex<double>& z : f.data()) {
@@ -289,15 +272,16 @@ TEST(PiSeed, IsRealZOddAndNormalized) {
 TEST(PiSeed, PopulatesEveryZOddSectorAndNoZEvenOne) {
     const Grid3D g = grid();
     for (int j = 0; j < 8; ++j) {
-        const Field3D f = ses_shell::pi_seed(g, j, 2.63);
+        const Field3D f = ses_shell::pi_seed(g, j, kRingR);
         double total = 0.0;
         for (int sx : {1, -1}) {
             for (int sy : {1, -1}) {
-                EXPECT_GT(sector_weight(f, sx, sy, -1), 5e-4)
+                const double odd = sector_weight(f, sx, sy, -1);
+                EXPECT_GT(odd, 5e-4)
                     << "j=" << j << " sector " << sx << sy << "-";
                 EXPECT_LT(sector_weight(f, sx, sy, 1), 1e-24)
                     << "j=" << j << " sector " << sx << sy << "+";
-                total += sector_weight(f, sx, sy, -1);
+                total += odd;
             }
         }
         EXPECT_NEAR(total, 1.0, 1e-9);
@@ -308,8 +292,8 @@ TEST(PiSeed, PopulatesEveryZOddSectorAndNoZEvenOne) {
 TEST(PiSeed, ConsecutiveRungsGetDifferentSeeds) {
     const Grid3D g = grid();
     for (int j = 0; j < 6; ++j) {
-        const Field3D a = ses_shell::pi_seed(g, j, 2.63);
-        const Field3D b = ses_shell::pi_seed(g, j + 1, 2.63);
+        const Field3D a = ses_shell::pi_seed(g, j, kRingR);
+        const Field3D b = ses_shell::pi_seed(g, j + 1, kRingR);
         EXPECT_LT(std::abs(ses::inner_product(a, b)), 0.75) << "j=" << j;
     }
 }

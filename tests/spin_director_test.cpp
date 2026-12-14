@@ -5,12 +5,17 @@
 
 #include <algorithm>
 #include <cmath>
+#include <complex>
+#include <cstddef>
 #include <numbers>
 #include <string>
+#include <vector>
 
+import ses.vk.render;
 import ses.scenario.spin_director;
 import ses.scenario.spins_director;
 import ses.vk.device;
+import ses.vk.spin_engine;
 
 namespace {
 
@@ -19,11 +24,16 @@ constexpr double kTickDt = ses_shell::kSpStepsPerTick * ses_shell::kSpDt;
 
 // The RF drive must co-rotate with the Larmor precession whatever way B
 // points (SpinApi: "B free to point anywhere", "co-rotating Rabi drive at
-// omega_L"). The boot spin (+x) precesses a quarter turn, so it is then
-// transverse to B AND to the drive's start axis; RF goes on and runs one
-// Rabi quarter period pi / (2 Omega_R). Returns the largest |<s>.B-hat| seen:
-// ~1 for a resonant drive, small for a counter-rotating one.
-double rabi_quarter_peak(double bx, double by, double bz) {
+// omega_L"). The boot spin (+x) precesses a quarter turn, so its transverse
+// part leaves the drive's start axis at right angles; RF goes on and runs one
+// Rabi quarter period pi / (2 Omega_R), which turns that part onto B-hat.
+struct RabiQuarter {
+    double along0 = 0.0;  // <s>.B-hat at switch-on: 0 only if B is normal to x
+    double peak = 0.0;    // largest |<s>.B-hat| seen
+    double along = 0.0;   // <s>.B-hat at the end
+};
+
+RabiQuarter rabi_quarter(double bx, double by, double bz) {
     ses_shell::SpinDirector d;
     ses_shell::SpinApi* s = d.spin();
     s->set_b(0, bx);
@@ -39,23 +49,49 @@ double rabi_quarter_peak(double bx, double by, double bz) {
     };
     run(0.5 * kPi / w);  // quarter Larmor turn
     s->toggle_rf();
-    double peak = 0.0;
+    const auto along_b = [&] {
+        return (s->bloch_x() * bx + s->bloch_y() * by + s->bloch_z() * bz) / w;
+    };
+    RabiQuarter q{.along0 = along_b()};
     const long ticks = std::lround(0.5 * kPi / ses_shell::kSpRfB1 / kTickDt);
     for (long k = 0; k < ticks; ++k) {
         d.tick();
         d.run_frame();
-        const double along =
-            (s->bloch_x() * bx + s->bloch_y() * by + s->bloch_z() * bz) / w;
-        peak = std::max(peak, std::abs(along));
+        q.along = along_b();
+        q.peak = std::max(q.peak, std::abs(q.along));
     }
-    return peak;
+    return q;
 }
 
 TEST(SpinDirector, RfDriveIsResonantForAnyFieldDirection) {
-    EXPECT_GT(rabi_quarter_peak(0.0, 0.0, 0.5), 0.95) << "B along +z";
-    EXPECT_GT(rabi_quarter_peak(0.0, 0.0, -0.5), 0.95) << "B along -z";
-    EXPECT_GT(rabi_quarter_peak(0.0, 0.5, 0.0), 0.95) << "B along +y";
-    EXPECT_GT(rabi_quarter_peak(0.3, -0.25, -0.3), 0.95) << "oblique B";
+    struct Case {
+        const char* label;
+        double bx, by, bz;
+    };
+    for (const Case& c : {
+             Case{"B along +z", 0.0, 0.0, 0.5},
+             Case{"B along -z", 0.0, 0.0, -0.5},
+             Case{"B along +y", 0.0, 0.5, 0.0},
+             Case{"oblique B", 0.3, -0.25, -0.3},
+         }) {
+        const RabiQuarter q = rabi_quarter(c.bx, c.by, c.bz);
+        EXPECT_GT(q.peak, 0.95) << c.label;
+        // The peak alone passes a 40 % drive on the oblique B.
+        EXPECT_NEAR(q.along, std::sqrt(1.0 - q.along0 * q.along0), 0.02)
+            << c.label;
+    }
+}
+
+// The renderer draws no curve past its cap: both fields on must still fit.
+TEST(SpinDirector, EveryFieldStreakFitsTheRendererCurveCap) {
+    ses_shell::SpinDirector d;
+    ses_shell::SpinApi* s = d.spin();
+    s->set_b(0, 0.5);
+    s->set_e(1, 0.5);
+    d.run_frame();
+    EXPECT_GT(d.overlay_curve_count(), 2 * ses_shell::kSpFlux);
+    EXPECT_LE(d.overlay_curve_count(),
+              ses_vk::SceneRenderer::kMaxOverlayCurves);
 }
 
 // The Bloch arrow and <s> follow every state change, not only time steps:
@@ -253,6 +289,197 @@ TEST(SpinsDirector, GpuLossDuringASeedUploadKeepsTheSeed) {
         EXPECT_NEAR(s->magnetization(), 1.0, 1e-9) << "exact " << exact;
         d.release_gpu();
     }
+}
+
+// The same refusal without a lost device (nothing latched, only the call's
+// false): the staging copy (0) or the Bloch reduction behind it (1).
+TEST(SpinsDirector, GpuRefusedSeedUploadKeepsTheSeed) {
+    for (const bool exact : {false, true}) {
+        for (const int refused : {0, 1}) {
+            ses_vk::DeviceContext ctx;
+            const ses_vk::Boot boot = ctx.create(false);
+            if (boot == ses_vk::Boot::no_driver) {
+                GTEST_SKIP() << "no Vulkan driver";
+            }
+            ASSERT_EQ(boot, ses_vk::Boot::ok);
+            ses_shell::SpinsDirector d;
+            ses_shell::SpinsApi* s = d.spins();
+            d.init_compute(ctx, true, 0);
+            s->set_exact(exact);
+            d.run_frame();
+            ASSERT_LT(s->magnetization(), 0.9) << "random boot seed";
+
+            ctx.fault.begin_fail_after = refused;
+            s->seed_ferro();
+            EXPECT_LT(ctx.fault.begin_fail_after, 0) << "fault not consumed";
+            ctx.fault.begin_fail_after = -1;
+            EXPECT_FALSE(ctx.device_lost);
+            d.run_frame();
+            EXPECT_NEAR(s->magnetization(), 1.0, 1e-9)
+                << "exact " << exact << ", refused begin " << refused;
+            d.release_gpu();
+        }
+    }
+}
+
+void one_frame(ses_shell::SpinsDirector& d) {
+    d.tick();
+    d.run_frame();
+}
+
+// Largest distance between the two scenes' arrow tips, in sphere radii.
+double arrow_gap(const ses_shell::SpinsDirector& a,
+                 const ses_shell::SpinsDirector& b) {
+    double gap = 0.0;
+    for (int site = 0; site < ses_shell::kSlN * ses_shell::kSlN; ++site) {
+        const float* p = a.overlay_curve(3 * site + 2).xyz + 3;
+        const float* q = b.overlay_curve(3 * site + 2).xyz + 3;
+        gap = std::max(gap, std::hypot(static_cast<double>(p[0] - q[0]),
+                                       static_cast<double>(p[1] - q[1]),
+                                       static_cast<double>(p[2] - q[2])));
+    }
+    return gap / ses_shell::kSlR;
+}
+
+// A refused step batch evolved nothing: the frame is carried by the CPU from
+// the last GPU state, so the clock never runs ahead of the spins. Exact mode
+// keeps its entanglement (the device still answers a download).
+TEST(SpinsDirector, GpuRefusedStepBatchIsCarriedByTheCpu) {
+    for (const bool exact : {false, true}) {
+        ses_vk::DeviceContext ctx;
+        const ses_vk::Boot boot = ctx.create(false);
+        if (boot == ses_vk::Boot::no_driver) {
+            GTEST_SKIP() << "no Vulkan driver";
+        }
+        ASSERT_EQ(boot, ses_vk::Boot::ok);
+        ses_shell::SpinsDirector gpu;
+        ses_shell::SpinsDirector cpu;  // reference: never sees a device
+        gpu.init_compute(ctx, true, 0);
+        for (ses_shell::SpinsDirector* d : {&gpu, &cpu}) {
+            d->set_exact(exact);
+            if (exact) {
+                d->seed_neel();
+            } else {
+                d->seed_ferro();
+            }
+            d->set_time_scale(16);
+            one_frame(*d);
+        }
+        const double before = cpu.arrow_mean();
+        ASSERT_LT(arrow_gap(gpu, cpu), 5e-3) << "healthy frame";
+
+        ctx.fault.begin_fail_after = 0;
+        one_frame(gpu);
+        EXPECT_LT(ctx.fault.begin_fail_after, 0) << "fault not consumed";
+        ctx.fault.begin_fail_after = -1;
+        EXPECT_FALSE(ctx.device_lost);
+        one_frame(cpu);
+        EXPECT_EQ(gpu.sim_time(), cpu.sim_time());
+        EXPECT_LT(arrow_gap(gpu, cpu), 5e-3) << "exact " << exact;
+        if (exact) {
+            EXPECT_LT(cpu.arrow_mean(), before - 0.01)
+                << "the reference must entangle in the refused frame";
+        }
+        gpu.release_gpu();
+    }
+}
+
+TEST(SpinsDirector, GpuRefusedMeanFieldMeasurementIsNotReportedAsMeasured) {
+    ses_vk::DeviceContext ctx;
+    const ses_vk::Boot boot = ctx.create(false);
+    if (boot == ses_vk::Boot::no_driver) {
+        GTEST_SKIP() << "no Vulkan driver";
+    }
+    ASSERT_EQ(boot, ses_vk::Boot::ok);
+    ses_shell::SpinsDirector d;
+    ses_shell::SpinsApi* s = d.spins();
+    d.init_compute(ctx, true, 0);
+    s->seed_ferro();  // +x, across the measured axis B = +z
+
+    ctx.fault.begin_fail_after = 0;
+    d.measure_now();
+    EXPECT_LT(ctx.fault.begin_fail_after, 0) << "fault not consumed";
+    ctx.fault.begin_fail_after = -1;
+    EXPECT_FALSE(ctx.device_lost);
+    EXPECT_EQ(d.title_text().find("measured:"), std::string::npos)
+        << d.title_text();
+    EXPECT_NEAR(s->magnetization(), 1.0, 1e-5);
+
+    d.measure_now();
+    EXPECT_NE(d.title_text().find("measured:"), std::string::npos)
+        << d.title_text();
+    d.release_gpu();
+}
+
+// alpha = R dt = 400: the order must follow the Bessel edge (alpha^(1/3) wide);
+// ceil(alpha) + 24 terms lose 2.4e-4. The Neel state has zero energy at J = 0,
+// so its amplitude stays 1.
+TEST(SpinEngine, LongChebyshevStepSumsTheWholeSeries) {
+    ses_vk::DeviceContext ctx;
+    const ses_vk::Boot boot = ctx.create(false);
+    if (boot == ses_vk::Boot::no_driver) {
+        GTEST_SKIP() << "no Vulkan driver";
+    }
+    ASSERT_EQ(boot, ses_vk::Boot::ok);
+    ses_vk::SpinEngine eng;
+    ASSERT_TRUE(eng.initialize(ctx));
+    std::size_t neel = 0;
+    for (int i = 0; i < ses::kExactSites; ++i) {
+        if (((i % ses::kExactSide + i / ses::kExactSide) & 1) != 0) {
+            neel |= std::size_t{1} << i;
+        }
+    }
+    std::vector<std::complex<double>> c(eng.dim());
+    c[neel] = 1.0;
+    const double dt = 50.0;  // R = 8 |B|
+    eng.set_params(0.0, 0.0, 1.0, 0.0, dt);
+    ASSERT_TRUE(eng.upload(c));
+    ASSERT_TRUE(eng.chebyshev_step(dt));
+    ASSERT_TRUE(eng.download_state());
+    EXPECT_NEAR(eng.state()[2 * neel], 1.0, 1e-5);
+    EXPECT_NEAR(eng.state()[2 * neel + 1], 0.0, 1e-5);
+}
+
+// Only a missing driver may skip the GPU harness: an instance a working
+// loader refuses is a broken setup.
+TEST(DeviceContext, RefusedInstanceIsAnErrorNotAMissingDriver) {
+    {
+        ses_vk::DeviceContext probe;
+        if (probe.create(false) == ses_vk::Boot::no_driver) {
+            GTEST_SKIP() << "no Vulkan driver";
+        }
+    }
+    ses_vk::DeviceContext ctx;
+    EXPECT_EQ(ctx.create_instance(false, {"VK_SES_no_such_extension"}),
+              ses_vk::Boot::error);
+}
+
+// Reset restarts the drive on e1 whenever RF was switched on: the same Reset
+// must not give a spin lock or a full Rabi flip by the moment L was pressed.
+TEST(SpinDirector, ResetRestartsTheRfPhase) {
+    const auto flip_after_reset = [](int ticks_before_rf) {
+        ses_shell::SpinDirector d;
+        ses_shell::SpinApi* s = d.spin();
+        const auto run = [&d, s](long ticks) {
+            double peak = 0.0;
+            for (long k = 0; k < ticks; ++k) {
+                d.tick();
+                d.run_frame();
+                peak = std::max(peak, std::abs(s->bloch_z()));
+            }
+            return peak;
+        };
+        run(ticks_before_rf);
+        s->toggle_rf();
+        d.reset_simulation();
+        EXPECT_TRUE(s->rf_on());
+        return run(std::lround(kPi / ses_shell::kSpRfB1 / kTickDt));
+    };
+    const double at_start = flip_after_reset(0);
+    EXPECT_LT(at_start, 0.05);  // boot spin +x on the e1 drive: spin lock
+    const int quarter_turn =
+        static_cast<int>(std::lround(0.5 * kPi / ses_shell::kSpB0 / kTickDt));
+    EXPECT_NEAR(flip_after_reset(quarter_turn), at_start, 1e-12);
 }
 
 }  // namespace

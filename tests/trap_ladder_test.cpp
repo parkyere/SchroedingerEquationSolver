@@ -20,7 +20,7 @@ namespace {
 using ses::RadialGrid;
 using ses::RadialState;
 
-constexpr double kOmega = 0.25;  // the trap scene's kTrapOmega
+using ses_test::kTrapOmega;
 
 const RadialGrid& rg() {
     // Same radial box the app solves on (harmonic vr below, not -1/r).
@@ -33,7 +33,7 @@ RadialState solve(int l, int k) {
     std::vector<double> vr(static_cast<std::size_t>(rg().n));
     for (int i = 0; i < rg().n; ++i) {
         const double r = rg().r(i);
-        vr[static_cast<std::size_t>(i)] = 0.5 * kOmega * kOmega * r * r;
+        vr[static_cast<std::size_t>(i)] = 0.5 * kTrapOmega * kTrapOmega * r * r;
     }
     return ses::radial_eigenstate(
         rg(), ses::radial_hamiltonian(rg(), vr, l), k);
@@ -45,7 +45,7 @@ TEST(TrapLadder, RadialSolverReproducesTheEquallySpacedSpectrum) {
     };
     const Level levels[] = {{0, 0}, {1, 0}, {0, 1}, {2, 0}, {1, 1}, {3, 0}};
     for (const Level& lv : levels) {
-        const double expect = (2 * lv.k + lv.l + 1.5) * kOmega;
+        const double expect = (2 * lv.k + lv.l + 1.5) * kTrapOmega;
         EXPECT_NEAR(solve(lv.l, lv.k).energy, expect, 1e-3)
             << "l=" << lv.l << " k=" << lv.k;
     }
@@ -59,7 +59,7 @@ TEST(TrapLadder, DipoleIsALadderOperatorAcrossN) {
     const RadialState p3 = solve(1, 1);   // N=3 (2k+l=3)
     const double r_allowed = ses::radial_dipole_integral(rg(), s0.u, p1.u);
     const double r_forbidden = ses::radial_dipole_integral(rg(), s0.u, p3.u);
-    EXPECT_NEAR(r_allowed * r_allowed, 3.0 / (2.0 * kOmega), 0.01);
+    EXPECT_NEAR(r_allowed * r_allowed, 3.0 / (2.0 * kTrapOmega), 0.01);
     EXPECT_LT(std::abs(r_forbidden), 1e-3 * std::abs(r_allowed));
 }
 
@@ -73,7 +73,7 @@ TEST(TrapLadder, FactorizedEinsteinAReproducesTheTextbookLadderRate) {
     const double a10 = ses::einstein_a(
         gap, r * r * ses::tesseral_e1_sq(0, 0, 1, 0));
     const double a3 = std::pow(ses::kFineStructureConstant, 3.0);
-    EXPECT_NEAR(a10, (2.0 / 3.0) * a3 * kOmega * kOmega, 2e-3 * a10);
+    EXPECT_NEAR(a10, (2.0 / 3.0) * a3 * kTrapOmega * kTrapOmega, 2e-3 * a10);
 }
 
 TEST(TrapLadder, WholeN2ShellDecaysAtTwiceTheLadderRate) {
@@ -83,7 +83,7 @@ TEST(TrapLadder, WholeN2ShellDecaysAtTwiceTheLadderRate) {
     const RadialState s2 = solve(0, 1);  // N=2, l=0
     const RadialState d2 = solve(2, 0);  // N=2, l=2
     const double a3 = std::pow(ses::kFineStructureConstant, 3.0);
-    const double a10 = (2.0 / 3.0) * a3 * kOmega * kOmega;
+    const double a10 = (2.0 / 3.0) * a3 * kTrapOmega * kTrapOmega;
 
     const double r_s2p = ses::radial_dipole_integral(rg(), p1.u, s2.u);
     const double gap_s2p = s2.energy - p1.energy;

@@ -1,4 +1,4 @@
-// RED: quantum bouncer. E_n = a_n (g^2/2)^{1/3}, Airy zeros a_n; relaxed
+// quantum bouncer. E_n = a_n (g^2/2)^{1/3}, Airy zeros a_n; relaxed
 // levels land on the Airy ladder.
 
 #include <gtest/gtest.h>
@@ -11,6 +11,7 @@
 #include <vector>
 
 import ses.scenario.bouncer1d_director;
+import ses.camera;
 import ses.field;
 import ses.grid;
 import ses.imaginary_time;
@@ -20,7 +21,7 @@ import ses.wavepacket;
 namespace {
 
 TEST(Bouncer1d, RelaxedStatesLandOnTheAiryLadder) {
-    const double grav = 2.0;
+    const double grav = ses_shell::kBo1dGrav;
     const double e1 =
         ses_shell::bouncer_energy(grav, ses_shell::kAiryZero1);
     const double e2 =
@@ -30,13 +31,16 @@ TEST(Bouncer1d, RelaxedStatesLandOnTheAiryLadder) {
     // wall V is bounded (corral anneal rule).
     const ses::Grid1D g{-2.0, 78.0, 2048};
     const std::vector<double> v =
-        ses_shell::bouncer_potential(g, grav, 400.0);
+        ses_shell::bouncer_potential(g, grav, ses_shell::kBo1dWall);
     ASSERT_GT(v[0], 100.0);
-    const ses::ImaginaryTimePropagator1D itp{g, v, 0.005};
-    const ses::ImaginaryTimePropagator1D fine{g, v, 0.0005};
+    const ses::ImaginaryTimePropagator1D itp{g, v,
+                                             ses_shell::kBo1dItpCoarseDtau};
+    const ses::ImaginaryTimePropagator1D fine{g, v,
+                                              ses_shell::kBo1dItpFineDtau};
+    const int iters = ses_shell::kBo1dItpIters;
     ses::Field1D psi = ses::gaussian_wavepacket(g, 3.0, 1.5, 0.0);
-    itp.relax(psi, 3000);
-    fine.relax(psi, 3000);
+    itp.relax(psi, iters);
+    fine.relax(psi, iters);
     const double e_ground = ses::mean_energy(psi, v);
     std::printf("bouncer: E1 %.4f (Airy %.4f), ", e_ground, e1);
     // Finite wall slope shifts every level by ~ -0.30 (soft-floor offset);
@@ -44,8 +48,8 @@ TEST(Bouncer1d, RelaxedStatesLandOnTheAiryLadder) {
     EXPECT_LT(e_ground, e1);
     EXPECT_GT(e_ground, e1 - 0.35);
     ses::Field1D excited = ses::gaussian_wavepacket(g, 6.0, 2.0, 0.0);
-    for (int s = 0; s < 6000; ++s) {
-        (s < 3000 ? itp : fine).relax(excited, 1);
+    for (int s = 0; s < 2 * iters; ++s) {
+        (s < iters ? itp : fine).relax(excited, 1);
         // Gram-Schmidt against the captured ground each step.
         const std::complex<double> ov = ses::inner_product(psi, excited);
         for (int i = 0; i < g.n; ++i) {
@@ -101,6 +105,21 @@ TEST(Bouncer1dDirector, EvolutionKeepsEnergyWithinTheTrotterWobble) {
     EXPECT_LT(worst_change(200), 5e-2) << "ground state, 8 au";
     bo->drop();
     EXPECT_LT(worst_change(200), 1e-2) << "dropped packet, 8 au (fall + bounce)";
+}
+
+// The boot state's phasor must fit the scene's default camera.
+TEST(Bouncer1dDirector, GroundStateFitsTheDefaultFrame) {
+    const ses_shell::Bouncer1DDirector d;
+    const ses_shell::OverlayCurve c = d.overlay_curve(3);
+    double r = 0.0;
+    for (int i = 0; i < c.count; ++i) {
+        r = std::max(r, std::hypot(static_cast<double>(c.xyz[3 * i + 1]),
+                                   static_cast<double>(c.xyz[3 * i + 2])));
+    }
+    const double half_frame =
+        d.default_camera_distance() * std::tan(0.5 * ses::kStageFovy);
+    EXPECT_LT(r, 0.9 * half_frame);
+    EXPECT_GT(r, 0.3 * half_frame);
 }
 
 }  // namespace

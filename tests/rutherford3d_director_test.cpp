@@ -9,7 +9,14 @@
 #include <string>
 #include <vector>
 
+import ses.field;
+import ses.grid;
+import ses.propagator;
+import ses.scenario.base_director;
 import ses.scenario.rutherford3d_director;
+import ses.wavepacket;
+
+#include "absorber_probe.h"
 
 namespace {
 
@@ -32,10 +39,13 @@ TEST(Rutherford3DDirector, CpuRestageIsReportedAndKeyTwoRefires) {
     EXPECT_DOUBLE_EQ(d.peak(), launch);
 }
 
-// Never instantiated: names the protected virtual through a derived class.
+// Never instantiated: names protected virtuals through a derived class.
 struct LayerProbe : ses_shell::BaseDirector {
     static double width(const ses_shell::BaseDirector& d) {
         return (d.*(&LayerProbe::absorber_width))();
+    }
+    static double charge(const ses_shell::BaseDirector& d) {
+        return (d.*(&LayerProbe::projectile_charge))();
     }
 };
 
@@ -110,6 +120,32 @@ TEST(Rutherford3DDirector, LaunchMatchesTheReadoutsAtEverySliderEnd) {
     }
 }
 
+// The beam leaves the box at any slider energy: < 1% of a free packet
+// survives its first encounter with the wall.
+TEST(Rutherford3DDirector, AbsorberSwallowsTheBeamOverTheWholeSlider) {
+    ses_shell::Rutherford3DDirector d;
+    const ses::Grid1D& ax = d.grid().x;
+    const std::vector<double> mask = ses_test::AbsorberProbe::x_mask(d);
+    const double path = ax.xmax - ses_shell::kRu3dLaunchX + 14.0;
+    for (const double e : {ses_shell::kRu3dEMin, 11.3,
+                           ses_shell::kRu3dEDefault, 36.0,
+                           ses_shell::kRu3dEMax}) {
+        const double k0 = std::sqrt(2.0 * e);
+        EXPECT_LT(ses_test::absorber_residue(
+                      mask, ax, d.sim_dt(),
+                      {ses_shell::kRu3dLaunchX, ses_shell::kRu3dSigma, k0},
+                      path / k0),
+                  0.01)
+            << "E = " << e;
+    }
+}
+
+// The alpha's dipole acceleration is 2 a: emit P carries Z^2 = 4.
+TEST(Rutherford3DDirector, RadiatesWithTheAlphaCharge) {
+    const ses_shell::Rutherford3DDirector d;
+    EXPECT_DOUBLE_EQ(LayerProbe::charge(d), 2.0);
+}
+
 bool contains(const std::string& s, const char* part) {
     return s.find(part) != std::string::npos;
 }
@@ -132,8 +168,10 @@ TEST(Rutherford3DDirector, TitleTalliesBelongToTheFiredPacket) {
     EXPECT_TRUE(contains(d.title_text(), "closest <r> = --"))
         << d.title_text();
     EXPECT_FALSE(contains(d.title_text(), "measured"));
+    EXPECT_TRUE(contains(d.title_text(), "2=fire")) << d.title_text();
     d.measure_now();
     EXPECT_TRUE(contains(d.title_text(), "measured")) << d.title_text();
+    EXPECT_TRUE(contains(d.title_text(), "2=fire")) << d.title_text();
     d.refire();
     EXPECT_FALSE(contains(d.title_text(), "measured")) << d.title_text();
 }

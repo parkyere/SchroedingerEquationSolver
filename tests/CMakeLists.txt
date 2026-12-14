@@ -81,6 +81,7 @@ set(SES_CORE_TESTS
     spin_test.cpp
     spinexact_test.cpp
     spinlattice_test.cpp
+    surface_pick_test.cpp
     trap_ladder_test.cpp
     view_state_test.cpp
     volume_test.cpp
@@ -113,14 +114,20 @@ set(SES_SCENARIO_TESTS
     doublewell1d_director_test.cpp
     harmonic1d_director_test.cpp
     harmonic_director_test.cpp
+    born_weights_test.cpp
+    hydrogen_absorber_test.cpp
     hydrogen_director_test.cpp
+    hydrogen_scene_test.cpp
     landau2d_director_test.cpp
     lattice2d_director_test.cpp
+    line1d_director_test.cpp
     molecule_director_test.cpp
+    planar_director_gpu_test.cpp
     ptwell1d_director_test.cpp
     qdot2d_director_test.cpp
     qpc2d_test.cpp
     rutherford3d_director_test.cpp
+    rutherford_api_test.cpp
     spin_director_test.cpp
     time_scale_realtime_test.cpp
     tunneling_director_test.cpp

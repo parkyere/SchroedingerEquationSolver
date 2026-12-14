@@ -1,4 +1,4 @@
-// RED: split-operator propagator + imaginary-time relaxation on Field3D.
+// split-operator propagator + imaginary-time relaxation on Field3D.
 // Distinct per-axis sigma0/k0 in the free-packet test catch axis transposition.
 
 

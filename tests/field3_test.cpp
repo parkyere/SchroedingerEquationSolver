@@ -1,4 +1,4 @@
-// RED spec: ||psi||^2 = sum_ijk |psi_ijk|^2 * hx hy hz
+// ||psi||^2 = sum_ijk |psi_ijk|^2 * hx hy hz
 
 #include <complex>
 

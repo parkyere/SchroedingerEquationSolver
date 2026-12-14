@@ -73,8 +73,6 @@ endif()
 
 # Linked PUBLIC by the core so module BMIs and every importing TU share codegen
 # -- a flag mismatch is an ODR trap.
-# -ffp-contract=off: -mavx2 -mfma may contract a+b*c into fma(), changing
-# rounding and breaking exact-value FP oracles (coord(50) == 0.0).
 add_library(ses_arch INTERFACE)
 if(NOT MSVC)
     # Disable C99 Annex G NaN/inf fixups on std::complex * and / -- keeps the
@@ -99,10 +97,8 @@ if(NOT MSVC)
         endif()
     endif()
 endif()
-# FMA contraction is off in EVERY configuration, not only the AVX2/native
-# branches: Clang contracts by default wherever the ISA has FMA (all of
-# AArch64), and the bitwise oracles (coord(50) == 0.0, the pinned tables)
-# hold only without it. MSVC: /fp:precise never contracts.
+# No FMA contraction in any configuration (Clang contracts by default wherever
+# the ISA has FMA): bitwise oracles. MSVC: /fp:precise never contracts.
 if(MSVC)
     target_compile_options(ses_arch INTERFACE /fp:precise)
 else()

@@ -1,4 +1,4 @@
-// RED: hand-written radix-2 FFT spec (split-operator propagator applies the kinetic factor in k-space with it).
+// hand-written radix-2 FFT spec (split-operator propagator applies the kinetic factor in k-space with it).
 // Convention (matches FFTW/NumPy):
 //     forward:  X_k = sum_n x_n e^{-2 pi i k n / N}   (unnormalized)
 //     inverse:  x_n = (1/N) sum_k X_k e^{+2 pi i k n / N}

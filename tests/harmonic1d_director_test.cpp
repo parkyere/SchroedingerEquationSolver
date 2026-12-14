@@ -2,6 +2,14 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+#include <string>
+
+import ses.field;
+import ses.grid;
+import ses.ladder;
+import ses.observables;
+import ses.potential;
 import ses.scenario.harmonic1d_director;
 
 namespace {
@@ -103,6 +111,69 @@ TEST(Harmonic1DDirector, LadderAfterAStiffQuenchStaysInsideTheFockBand) {
     // A refused climb is no dead end: every weight it left is a legal rung.
     EXPECT_TRUE(ld->ladder(ses_shell::Rung::Down)) << d.title_text();
     EXPECT_LE(ld->level_energy() / ld->omega() - 0.5, top);
+}
+
+// max_level() is a promise: |cap> is still the eigenstate the Var(H) gate calls
+// one, so n reads back and the next rung stays on the stable path.
+TEST(Harmonic1DDirector, TheCapLevelStillPassesTheEigenstateGate) {
+    ses_shell::Harmonic1DDirector d;
+    ses_shell::Ladder1dApi* ld = d.ladder1d();
+    ld->set_omega(ses_shell::kHo1dOmegaMin);
+    d.reset_simulation();
+    ASSERT_EQ(ld->level(), 0);
+    const ses::Grid1D& g = d.grid().x;
+    const ses::Field1D top =
+        ses::ho_eigenstate(g, ld->omega(), ld->max_level());
+    EXPECT_LT(ses::energy_variance(
+                  top, ses::harmonic_potential(g, ld->omega())),
+              ses_shell::kHo1dVarEigenTol)
+        << "cap " << ld->max_level();
+    EXPECT_EQ(ld->max_level(), 198);
+}
+
+TEST(Harmonic1DDirector, NotANumberIsNoWellStiffness) {
+    ses_shell::Harmonic1DDirector d;
+    ses_shell::Ladder1dApi* ld = d.ladder1d();
+    ld->set_omega(std::numeric_limits<double>::quiet_NaN());
+    EXPECT_EQ(ld->omega(), ses_shell::kHo1dOmega);
+    EXPECT_NEAR(ld->level_energy(), 0.5 * ses_shell::kHo1dOmega, 1e-6);
+}
+
+// w = 1 cat into w = 0.05: the lip V(100) = 12.5 Ha holds the lobes at rest
+// (<H> ~ 0.3 Ha), not at the crossing a quarter period later (p = 8, 32 Ha).
+TEST(Harmonic1DDirector, AQuenchThatThrowsPsiPastTheBoxSaysSo) {
+    for (const bool crossing : {false, true}) {
+        ses_shell::Harmonic1DDirector d;
+        ses_shell::Ladder1dApi* ld = d.ladder1d();
+        ld->set_omega(1.0);
+        ld->cat();
+        for (int k = 0; crossing && k < 39; ++k) {
+            d.tick();
+            d.run_frame();
+        }
+        ld->set_omega(ses_shell::kHo1dOmegaMin);
+        const std::string title = d.title_text();
+        EXPECT_NE(title.find("quench: psi kept"), std::string::npos) << title;
+        EXPECT_EQ(title.find("past the box") != std::string::npos, crossing)
+            << title;
+    }
+}
+
+// Strang steps at w = 4 squeeze |0>: Var(H) ~ 3e-4 names it a superposition and
+// ||a psi||^2 ~ 1e-5 is integrator error, no quantum to take out.
+TEST(Harmonic1DDirector, LadderDownRefusesASqueezedGroundState) {
+    ses_shell::Harmonic1DDirector d;
+    ses_shell::Ladder1dApi* ld = d.ladder1d();
+    ld->set_omega(ses_shell::kHo1dOmegaMax);
+    d.reset_simulation();
+    for (int k = 0; k < 10; ++k) {
+        d.tick();
+        d.run_frame();
+    }
+    ld->set_omega(ses_shell::kHo1dOmegaMax);  // reclassifies
+    ASSERT_EQ(ld->level(), -1);
+    EXPECT_FALSE(ld->ladder(ses_shell::Rung::Down)) << d.title_text();
+    EXPECT_NEAR(ld->level_energy(), 2.0, 0.01);
 }
 
 }  // namespace

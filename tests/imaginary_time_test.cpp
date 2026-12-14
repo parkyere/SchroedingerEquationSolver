@@ -1,4 +1,4 @@
-// RED: imaginary-time relaxation to the ground state.
+// imaginary-time relaxation to the ground state.
 
 
 #include <gtest/gtest.h>

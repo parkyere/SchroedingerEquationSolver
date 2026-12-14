@@ -1,6 +1,6 @@
-// BenzeneDirector contracts on the CPU path (no engine is initialized here;
-// needs the GPU-layer library ses_scenario): the ladder the panel walks, the
-// state names, the keys and the nucleus balls.
+// BenzeneDirector contracts: ladder, names, keys, balls and geometry on the CPU
+// path; relaxation, chiral pairs and failure handling on the device (skipped
+// without one).
 
 #include <gtest/gtest.h>
 
@@ -28,6 +28,32 @@ namespace {
 float luma(const ses_shell::SceneMarker& m) {
     return 0.2126f * m.r + 0.7152f * m.g + 0.0722f * m.b;
 }
+
+// BenzeneDirector on its 256^3 engine; gives the device side back on any exit.
+struct GpuBenzene {
+    ses_vk::DeviceContext ctx;
+    std::optional<ses_shell::BenzeneDirector> d;
+
+    ~GpuBenzene() {
+        if (d) {
+            d->release_gpu();
+        }
+    }
+    // nullptr = up, else why the test cannot run here.
+    const char* boot() {
+        const ses_vk::Boot up = ctx.create(false);
+        if (up == ses_vk::Boot::no_driver) {
+            return "no Vulkan driver";
+        }
+        EXPECT_EQ(up, ses_vk::Boot::ok);
+        if (up != ses_vk::Boot::ok) {
+            return "device creation failed";
+        }
+        d.emplace();
+        d->init_compute(ctx, true, 0);
+        return d->gpu_ok() ? nullptr : "256^3 GPU engine unavailable";
+    }
+};
 
 // One director for every contract: a 256^3 scene costs seconds.
 //  - The ladder is the six carbon 1s cores and the six valence states above
@@ -113,8 +139,7 @@ TEST(BenzeneDirector, PiChainOnTheCpuPath) {
 }
 
 // Every rung of stripped benzene is wired to its exact D2h mirror sector and
-// seeds relaxation with its normalized 1st-order LCAO molecular orbital (not a
-// lopsided single-quadrant Gaussian blob).
+// seeds relaxation with its normalized 1st-order LCAO molecular orbital.
 TEST(BenzeneDirector, EveryRungSeedsWithSectorPureFirstOrderLcaoOrbital) {
     ses_shell::BenzeneDirector d;
     ses_shell::MoleculeApi* ml = d.molecule();
@@ -164,8 +189,8 @@ TEST(BenzeneDirector, EveryRungSeedsWithSectorPureFirstOrderLcaoOrbital) {
     }
 }
 
-// Restored exact D6h nuclear hexagon (no lattice snapping) and CPU-path
-// contracts for <Lz> and chiral ring-current superpositions.
+// Exact D6h nuclear hexagon, and the CPU-path contracts for <Lz> and chiral
+// ring-current superpositions.
 TEST(BenzeneDirector, ExactD6hHexagonGeometryAndChiralControlsOnTheCpuPath) {
     ses_shell::BenzeneDirector d;
     ses_shell::MoleculeApi* ml = d.molecule();
@@ -194,9 +219,7 @@ TEST(BenzeneDirector, ExactD6hHexagonGeometryAndChiralControlsOnTheCpuPath) {
         exact_q[6 + i] = 1.0;
     }
 
-    // All 6 carbons sit at exact radius 2.63 bohr with uniform 2.63 bohr C-C
-    // bonds; all 6 hydrogens sit at exact radius 4.69 bohr with 2.06 bohr C-H
-    // bonds (lattice snapping previously distorted radii to 2.6048 / 4.6631).
+    // |C| = C-C = kRc, |H| = kRh, C-H = kCh.
     for (int i = 0; i < 6; ++i) {
         const ses_shell::SceneMarker cm = d.marker(i);
         const ses_shell::SceneMarker cm_next = d.marker((i + 1) % 6);
@@ -229,8 +252,7 @@ TEST(BenzeneDirector, ExactD6hHexagonGeometryAndChiralControlsOnTheCpuPath) {
     EXPECT_EQ(ml->chiral_sign(), 0);
     EXPECT_EQ(ml->pending_chiral_sign(), 0);
 
-    // Singlets, zero chirality, and CPU-only chiral requests are refused;
-    // hotkeys C and V are claimed by the benzene director.
+    // The CPU path refuses every chiral request; C and V are still its keys.
     EXPECT_FALSE(ml->prepare_chiral(6, +1));
     EXPECT_FALSE(ml->prepare_chiral(12, -1));
     EXPECT_FALSE(ml->prepare_chiral(13, 0));
@@ -248,6 +270,7 @@ TEST(BenzeneDirector, ExactD6hHexagonGeometryAndChiralControlsOnTheCpuPath) {
 
     d.measure_now();
     EXPECT_TRUE(std::isfinite(ml->live_lz()));
+    EXPECT_NEAR(ml->live_lz(), ml->mean_lz(), 1e-12);
     d.tick();
     EXPECT_TRUE(std::isnan(ml->live_lz()));
 }
@@ -259,21 +282,14 @@ TEST(BenzeneDirector, ExactD6hHexagonGeometryAndChiralControlsOnTheCpuPath) {
 //  4. Readback failure during measure_now aborts before touching the active
 //     chiral pair or its live_lz readout.
 TEST(BenzeneDirector, GpuLiveLzLifecycleAndMeasureReadbackFailureKeepsChiral) {
-    ses_vk::DeviceContext ctx;
-    const ses_vk::Boot boot = ctx.create(false);
-    if (boot == ses_vk::Boot::no_driver) {
-        GTEST_SKIP() << "no Vulkan driver";
+    GpuBenzene gpu;
+    if (const char* why = gpu.boot()) {
+        GTEST_SKIP() << why;
     }
-    ASSERT_EQ(boot, ses_vk::Boot::ok);
-
-    ses_shell::BenzeneDirector d;
+    ses_vk::DeviceContext& ctx = gpu.ctx;
+    ses_shell::BenzeneDirector& d = *gpu.d;
     ses_shell::MoleculeApi* ml = d.molecule();
     ASSERT_NE(ml, nullptr);
-    d.init_compute(ctx, true, 0);
-    if (!d.gpu_ok()) {
-        d.release_gpu();
-        GTEST_SKIP() << "256^3 GPU engine unavailable";
-    }
 
     // Boot seed: numeric before stepping, NaN after one real-time batch.
     d.run_frame();
@@ -282,16 +298,24 @@ TEST(BenzeneDirector, GpuLiveLzLifecycleAndMeasureReadbackFailureKeepsChiral) {
     d.run_frame();
     EXPECT_TRUE(std::isnan(ml->live_lz()));
 
-    // Random seed: numeric right after seed, NaN after one real-time batch.
+    // A singlet and zero chirality are refused with the engine up, too.
+    EXPECT_FALSE(ml->prepare_chiral(12, +1));
+    EXPECT_FALSE(ml->prepare_chiral(13, 0));
+    EXPECT_EQ(ml->pending(), -1);
+    EXPECT_EQ(ml->pending_chiral_sign(), 0);
+
+    // Random seed: its own <Lz> right after seed, NaN after one real-time batch.
     ml->seed_random();
     EXPECT_TRUE(std::isfinite(ml->live_lz()));
+    EXPECT_NEAR(ml->live_lz(), ml->mean_lz(), 1e-12);
     d.tick();
     d.run_frame();
     EXPECT_TRUE(std::isnan(ml->live_lz()));
 
-    // Position measurement: numeric right after collapse, NaN after stepping.
+    // Position measurement: the packet's <Lz> after collapse, NaN after stepping.
     d.measure_now();
     EXPECT_TRUE(std::isfinite(ml->live_lz()));
+    EXPECT_NEAR(ml->live_lz(), ml->mean_lz(), 1e-12);
     d.tick();
     d.run_frame();
     EXPECT_TRUE(std::isnan(ml->live_lz()));
@@ -307,6 +331,7 @@ TEST(BenzeneDirector, GpuLiveLzLifecycleAndMeasureReadbackFailureKeepsChiral) {
     ASSERT_EQ(ml->chiral_pair_base(), 13);
     EXPECT_TRUE(std::isfinite(ml->live_lz()));
     EXPECT_GT(ml->live_lz(), 0.35);
+    EXPECT_LT(ml->live_lz(), 0.60);
 
     // Chiral pair stays numeric across real-time evolution (including title
     // cadence every 10 ticks).
@@ -315,6 +340,7 @@ TEST(BenzeneDirector, GpuLiveLzLifecycleAndMeasureReadbackFailureKeepsChiral) {
         d.run_frame();
         EXPECT_TRUE(std::isfinite(ml->live_lz())) << "frame " << frame;
         EXPECT_GT(ml->live_lz(), 0.35) << "frame " << frame;
+        EXPECT_LT(ml->live_lz(), 0.60) << "frame " << frame;
     }
 
     // Readback failure during measure_now must abort cleanly and keep the
@@ -358,8 +384,6 @@ TEST(BenzeneDirector, GpuLiveLzLifecycleAndMeasureReadbackFailureKeepsChiral) {
     EXPECT_TRUE(std::isnan(ml->live_lz()));
     const std::string title = d.title_text();
     EXPECT_NE(title.find("<Lz> = n/a"), std::string::npos) << title;
-
-    d.release_gpu();
 }
 
 // Slow 256^3 app-constant audit (run via --gtest_also_run_disabled_tests):
@@ -525,21 +549,13 @@ TEST(BenzeneDirector, DISABLED_AppGridAllSectorsHaveWellConditionedLcaoOverlap) 
 // multi-step solver batches per frame so a 600-step orbital solve completes in
 // tens of frames rather than 600+ single-step frames.
 TEST(BenzeneDirector, GpuRelaxationPacingIsDecoupledFromUnitRealTimeScale) {
-    ses_vk::DeviceContext ctx;
-    const ses_vk::Boot boot = ctx.create(false);
-    if (boot == ses_vk::Boot::no_driver) {
-        GTEST_SKIP() << "no Vulkan driver";
+    GpuBenzene gpu;
+    if (const char* why = gpu.boot()) {
+        GTEST_SKIP() << why;
     }
-    ASSERT_EQ(boot, ses_vk::Boot::ok);
-
-    ses_shell::BenzeneDirector d;
+    ses_shell::BenzeneDirector& d = *gpu.d;
     ses_shell::MoleculeApi* ml = d.molecule();
     ASSERT_NE(ml, nullptr);
-    d.init_compute(ctx, true, 0);
-    if (!d.gpu_ok()) {
-        d.release_gpu();
-        GTEST_SKIP() << "256^3 GPU engine unavailable";
-    }
 
     ASSERT_EQ(d.time_scale(), 1);
     d.run_frame();  // upload boot seed
@@ -570,32 +586,29 @@ TEST(BenzeneDirector, GpuRelaxationPacingIsDecoupledFromUnitRealTimeScale) {
     d.tick();
     d.run_frame();
     EXPECT_NEAR(d.sim_time() - t1, d.sim_dt(), 1e-12);
-    // Once live_lz has transitioned to fail-closed NaN, subsequent non-title
-    // real-time frames must not re-dirty the window title every frame.
+    // Once live_lz is NaN, only the title tick (one frame in ten) dirties the
+    // window title.
     (void)d.take_title_dirty();
-    d.tick();
-    d.run_frame();
-    EXPECT_FALSE(d.take_title_dirty());
-
-    d.release_gpu();
+    int dirty = 0;
+    for (int f = 0; f < 10; ++f) {
+        d.tick();
+        d.run_frame();
+        const bool due = d.take_title_dirty();
+        EXPECT_FALSE(f == 0 && due);
+        dirty += due ? 1 : 0;
+    }
+    EXPECT_LE(dirty, 1);
 }
 
 TEST(BenzeneDirector, FailedChiralActivationMidRelaxCancelsRelaxCleanly) {
-    ses_vk::DeviceContext ctx;
-    const ses_vk::Boot boot = ctx.create(false);
-    if (boot == ses_vk::Boot::no_driver) {
-        GTEST_SKIP() << "no Vulkan driver";
+    GpuBenzene gpu;
+    if (const char* why = gpu.boot()) {
+        GTEST_SKIP() << why;
     }
-    ASSERT_EQ(boot, ses_vk::Boot::ok);
-
-    ses_shell::BenzeneDirector d;
+    ses_vk::DeviceContext& ctx = gpu.ctx;
+    ses_shell::BenzeneDirector& d = *gpu.d;
     ses_shell::MoleculeApi* ml = d.molecule();
     ASSERT_NE(ml, nullptr);
-    d.init_compute(ctx, true, 0);
-    if (!d.gpu_ok()) {
-        d.release_gpu();
-        GTEST_SKIP() << "256^3 GPU engine unavailable";
-    }
 
     for (const int rung : {13, 14}) {
         ml->prepare(rung);
@@ -606,26 +619,38 @@ TEST(BenzeneDirector, FailedChiralActivationMidRelaxCancelsRelaxCleanly) {
         ASSERT_TRUE(ml->prepared(rung));
     }
 
-    // Start relaxing rung 12 so krylov_ and cursor_.pending() are live, then
-    // trigger a readback failure inside prepare_chiral(13, +1)'s first
-    // coupling readback (copy_into_psi consumes 1 begin; readback hits the
-    // injected failure).
-    ml->prepare(12);
+    ml->prepare(12);  // a relax in flight
     ASSERT_EQ(ml->pending(), 12);
     d.tick();
     d.run_frame();
     ASSERT_EQ(ml->pending(), 12);
 
-    // activate_chiral runs copy_into_psi (#0), scale (#1), add_state_into_psi
-    // (#2), then norm_and_peak (#3): failing #3 forces activate_chiral to
-    // abort and return false.
-    ctx.fault.begin_fail_after = 3;
+    // Submissions of activate_chiral with the pair's coupling cached.
+    enum ActivateBegin { kCopy, kScale, kAxpy, kNormAndPeak };
+    ctx.fault.begin_fail_after = kNormAndPeak;
     EXPECT_FALSE(ml->prepare_chiral(13, +1));
     ctx.fault.begin_fail_after = -1;
     EXPECT_EQ(ml->pending(), -1);
     EXPECT_EQ(d.title_text().find("relaxing"), std::string::npos);
 
-    d.release_gpu();
+    // norm_and_peak cannot tell that the scale or the axpy before it did not
+    // run: the superposition would be a wrong mixture.
+    for (const int nth : {kScale, kAxpy}) {
+        ctx.fault.begin_fail_after = nth;
+        EXPECT_FALSE(ml->prepare_chiral(13, +1)) << "begin " << nth;
+        ctx.fault.begin_fail_after = -1;
+        EXPECT_EQ(ml->chiral_sign(), 0) << "begin " << nth;
+    }
+
+    // An amplitude read that did not run leaves <Lz> unknown, not 0.
+    ASSERT_TRUE(ml->prepare_chiral(13, +1));
+    for (int f = 0; f < 10; ++f) {     // one of ten is the title frame
+        ctx.fault.begin_fail_after = 1;  // its norm_and_peak, then <a|psi>
+        d.tick();
+        d.run_frame();
+    }
+    ctx.fault.begin_fail_after = -1;
+    EXPECT_TRUE(std::isnan(ml->live_lz())) << ml->live_lz();
 }
 
 // The title writes the combination psi really is: (a + i s b)/sqrt(2) with
@@ -645,21 +670,14 @@ TEST(BenzeneDirector, TheChiralCombinationCarriesThePhaseNotTheChirality) {
 //     not show an energy nobody measured yet (0, or the previous rung's).
 //  3. Leaving the GPU path under a random state keeps that state's <Lz>.
 TEST(BenzeneDirector, RefusedAndStartedRequestsAreReportedWhilePaused) {
-    ses_vk::DeviceContext ctx;
-    const ses_vk::Boot boot = ctx.create(false);
-    if (boot == ses_vk::Boot::no_driver) {
-        GTEST_SKIP() << "no Vulkan driver";
+    GpuBenzene gpu;
+    if (const char* why = gpu.boot()) {
+        GTEST_SKIP() << why;
     }
-    ASSERT_EQ(boot, ses_vk::Boot::ok);
-
-    ses_shell::BenzeneDirector d;
+    ses_vk::DeviceContext& ctx = gpu.ctx;
+    ses_shell::BenzeneDirector& d = *gpu.d;
     ses_shell::MoleculeApi* ml = d.molecule();
     ASSERT_NE(ml, nullptr);
-    d.init_compute(ctx, true, 0);
-    if (!d.gpu_ok()) {
-        d.release_gpu();
-        GTEST_SKIP() << "256^3 GPU engine unavailable";
-    }
     d.run_frame();
 
     ctx.fault.begin = true;
@@ -687,8 +705,6 @@ TEST(BenzeneDirector, RefusedAndStartedRequestsAreReportedWhilePaused) {
     ASSERT_FALSE(d.gpu_ok());
     EXPECT_DOUBLE_EQ(ml->live_lz(), lz);
     EXPECT_DOUBLE_EQ(ml->live_lz(), ml->mean_lz());
-
-    d.release_gpu();
 }
 
 }  // namespace

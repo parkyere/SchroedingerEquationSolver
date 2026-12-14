@@ -1,10 +1,4 @@
-// Static uniform E / B field controls behind the hydrogen panel sliders and
-// the director's field gates. The user must be able to point either field
-// in EITHER direction ALONG ANY AXIS: a negative value is a real, active field
-// (E -> -E flips the potential tilt, B -> -B reverses the Larmor sense), so
-// "field is on" means != 0, never > 0; and both fields carry a coordinate
-// axis (0=x,1=y,2=z), not a hardwired +z. Contract for
-// scenario/src/field_control.ixx.
+// Contract for scenario/src/field_control.ixx.
 
 #include <gtest/gtest.h>
 
@@ -99,6 +93,44 @@ TEST(FieldControl, ETiltIsOddInE) {
                      -FieldControl::e_tilt(0.05, 3.0));
     EXPECT_DOUBLE_EQ(FieldControl::e_tilt(0.05, 3.0), 0.15);
     EXPECT_DOUBLE_EQ(FieldControl::e_tilt(0.05, -3.0), -0.15);
+}
+
+// The vector the flow read-out takes (v = j / rho + b x r / 2).
+TEST(FieldControl, BVectorIsTheSignedFieldAlongItsAxis) {
+    FieldControl f{};
+    for (const int axis : {0, 1, 2}) {
+        f.b_axis = axis;
+        for (const double b : {0.0, 0.08, -0.2}) {
+            f.b = b;
+            const ses::Vec3d v = f.b_vector();
+            EXPECT_EQ(v.x, axis == 0 ? b : 0.0) << axis;
+            EXPECT_EQ(v.y, axis == 1 ? b : 0.0) << axis;
+            EXPECT_EQ(v.z, axis == 2 ? b : 0.0) << axis;
+        }
+    }
+}
+
+// The upload memo: the axis of a field that is off does not enter V.
+TEST(FieldControl, SamePotentialIgnoresTheAxisOfAnAbsentField) {
+    FieldControl x{};
+    FieldControl y{};
+    x.cycle_e_axis();
+    x.cycle_b_axis();
+    EXPECT_TRUE(x.same_potential(y));
+    x.e0 = y.e0 = 0.05;
+    EXPECT_FALSE(x.same_potential(y));
+    y.e_axis = x.e_axis;
+    EXPECT_TRUE(x.same_potential(y));
+    y.e0 = -0.05;
+    EXPECT_FALSE(x.same_potential(y));
+    y.e0 = x.e0;
+    x.b = y.b = -0.2;
+    EXPECT_FALSE(x.same_potential(y));
+    y.b_axis = x.b_axis;
+    EXPECT_TRUE(x.same_potential(y));
+    y.b = 0.0;
+    EXPECT_FALSE(x.same_potential(y));
+    EXPECT_FALSE(y.same_potential(x));
 }
 
 // ---- imaginary time under a static E ----

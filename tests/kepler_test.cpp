@@ -1,4 +1,4 @@
-// RED: Kepler circular-pair seed. Under E_n=-1/(2n^2) the angular coherence
+// Kepler circular-pair seed. Under E_n=-1/(2n^2) the angular coherence
 // <e^{i phi}> is localized and orbits CCW at the Kepler rate ~1/n_bar^3.
 
 #include <gtest/gtest.h>
@@ -8,6 +8,7 @@
 #include <complex>
 #include <cstddef>
 #include <numbers>
+#include <span>
 
 import ses.scenario.kepler_seed;
 import ses.measurement;
@@ -107,6 +108,28 @@ TEST(KeplerSeed, PacketOrbitsCcwAtTheKeplerRate) {
     // generous 0.7-1.8 window: low-n tail skews the weighted mean fast of n_bar^-3
     EXPECT_GT(dphi, 0.7 * w_kepler * t_probe);
     EXPECT_LT(dphi, 1.8 * w_kepler * t_probe);
+}
+
+// ---- the predicate that pins the manifold tables at compile time ----
+
+TEST(ManifoldSpec, ConsistentIsEveryLevelFilledOncePerM) {
+    using States = std::array<StateSpec, 4>;
+    const std::array<ses_shell::RadialLevelSpec, 2> levels{{{0, 0}, {1, 0}}};
+    const States good{{{0, 0, 0, "s"}, {1, 1, 1, "px"}, {1, 1, -1, "py"},
+                       {1, 1, 0, "pz"}}};
+    EXPECT_TRUE(ses_shell::spec_consistent(good, levels));
+    const auto with_row = [&](std::size_t row, const StateSpec& s) {
+        States t = good;
+        t[row] = s;
+        return ses_shell::spec_consistent(t, levels);
+    };
+    EXPECT_FALSE(with_row(0, {0, 1, 0, "l is not the level's"}));
+    EXPECT_FALSE(with_row(3, {1, 1, 1, "m twice"}));
+    EXPECT_FALSE(with_row(3, {1, 1, 2, "|m| > l"}));
+    EXPECT_FALSE(with_row(3, {2, 1, 0, "no such level"}));
+    EXPECT_FALSE(with_row(3, {0, 0, 0, nullptr}));  // a zero-filled row
+    EXPECT_FALSE(ses_shell::spec_consistent(
+        std::span<const StateSpec>(good).first(3), levels));
 }
 
 // ---- the manifold in signed m (slot i = |n, l, m = kStateSpec[i].m>) ----

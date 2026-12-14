@@ -3,13 +3,27 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cmath>
+#include <complex>
+#include <cstddef>
+#include <limits>
 #include <string>
+#include <vector>
 
+import ses.radial;
 import ses.scenario;
 import ses.scenario.harmonic_director;
 import ses.vk.device;
 
+#define SES_TEST_UTIL_RADIAL
+#include "test_util.h"
+
 namespace {
+
+static_assert(ses_shell::kTrapOmega == ses_test::kTrapOmega &&
+              ses_shell::kTrapBox == ses_test::kRadialBoxRMax &&
+              ses_shell::kTrapRadialSamples == ses_test::kRadialBoxSamples);
 
 void frame(ses_shell::HarmonicDirector& d, int ticks) {
     for (int t = 0; t < ticks; ++t) {
@@ -22,11 +36,32 @@ bool title_has(ses_shell::HarmonicDirector& d, const char* what) {
     return d.title_text().find(what) != std::string::npos;
 }
 
+// The title's "emit P"; NaN = not shown.
+double emitted_power(ses_shell::HarmonicDirector& d) {
+    const std::string key = "emit P = ";
+    const std::string title = d.title_text();
+    const std::size_t at = title.find(key);
+    return at == std::string::npos ? std::numeric_limits<double>::quiet_NaN()
+                                   : std::stod(title.substr(at + key.size()));
+}
+
+// The boot coherent state cooled to <N> = 8 e^{-2 w 5.6} ~ 0.5, at x16.
+void cool_onto_the_ladder(ses_shell::HarmonicDirector& d) {
+    d.reset_simulation();
+    ASSERT_TRUE(d.handle_key('2'));
+    for (int f = 0; f < 7; ++f) {
+        frame(d, 1);
+    }
+    d.set_real_time();
+    d.set_time_scale(16);
+}
+
 // Flushes run up to (and with) the next photon; -1 = none came.
-long long flushes_to_next_photon(ses_shell::HarmonicDirector& d) {
+long long flushes_to_next_photon(ses_shell::HarmonicDirector& d,
+                                 int max_frames = 600) {
     const long long photons = d.photon_count();
     const long long flushes = d.projection_audit().flushes;
-    for (int f = 0; f < 600; ++f) {
+    for (int f = 0; f < max_frames; ++f) {
         frame(d, 10);
         if (d.photon_count() > photons) {
             return d.projection_audit().flushes - flushes;
@@ -84,17 +119,37 @@ TEST(HarmonicDirector, DecayAndMeasurementRespectTheTrackedLadder) {
         EXPECT_EQ(flushes_to_next_photon(d), 1);
     }
 
-    // Cooled to <N> ~ 0.5 the coherent state is on the ladder; a jump leaves
-    // it on several rungs, and e^{-H tau} there would move population down
-    // without a photon.
-    d.reset_simulation();
-    ASSERT_TRUE(d.handle_key('2'));
-    for (int f = 0; f < 7; ++f) {
-        frame(d, 1);
+    // No photon lowers <N> too (H_eff): <a> falls as e^{-gamma t/2}, so half a
+    // period (20 x 0.64 au ~ pi/w) after launch the Larmor power is at
+    // e^{-0.0694 x 12.8} = 41% of the launch value, undamped at 99.7%.
+    cool_onto_the_ladder(d);
+    frame(d, 10);  // read before its steps
+    const long long photons = d.photon_count();
+    const double launch = emitted_power(d);
+    ASSERT_GT(launch, 0.0);
+    for (int f = 0; f < 20; ++f) {
+        frame(d, 10);
     }
-    d.set_real_time();
-    d.set_time_scale(16);
-    EXPECT_EQ(flushes_to_next_photon(d), 0);
+    ASSERT_EQ(d.photon_count(), photons);
+    EXPECT_LT(emitted_power(d), 0.6 * launch);
+
+    // On several rungs a jump must not be flushed: e^{-H tau} there would move
+    // population down without a photon. A preparation emits with probability
+    // 1 - e^{-<N>} ~ 0.4, so several are tried.
+    long long flushes = -1;
+    for (int prep = 0; prep < 12 && flushes < 0; ++prep) {
+        cool_onto_the_ladder(d);
+        flushes = flushes_to_next_photon(d, 40);
+    }
+    EXPECT_EQ(flushes, 0);
+
+    // Key 5 whose synthesis failed prepared nothing: the old psi stays, and no
+    // imaginary time runs on it.
+    const long long flushed = d.projection_audit().flushes;
+    ctx.fault.begin_fail_after = 0;
+    ASSERT_TRUE(d.handle_key('5'));
+    ASSERT_EQ(ctx.fault.begin_fail_after, -1);
+    EXPECT_EQ(d.projection_audit().flushes, flushed);
     d.release_gpu();
 }
 
