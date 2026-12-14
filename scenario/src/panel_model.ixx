@@ -54,6 +54,67 @@ struct SliderHold {
     }
 };
 
+// Height of the Controls window: that of its content, down to the edge of the
+// screen. A height the user drags shorter stays until dragged to the end.
+struct PanelHeight {
+    // Drift of a hand that sets the width by the corner grip, px.
+    static constexpr float kDrift = 20.0f;
+
+    struct Hold {
+        float height;
+        std::optional<float> dragged;
+    };
+
+    float content = 0.0f;
+    float longest = 0.0f;  // a content that gets shorter trims no held window
+    float given = 0.0f;    // for the next frame
+    bool scrolls = false;
+    std::optional<float> dragged;
+    std::optional<Hold> hold;  // as it was when the user took hold of an edge
+
+    // After a frame drawn at `drawn`, with `room` from the window's top to the
+    // edge: the height of the next one. ImGui places an edge the user holds.
+    void settle(float drawn, float content_now, float room,
+                bool held) noexcept {
+        if (held) {
+            if (!hold) {
+                hold = Hold{given, dragged};
+            }
+            // What grew in this frame was out of the hand's reach. Nor may the
+            // scrollbar, which makes the text longer, decide on itself.
+            content = std::min(content, content_now);
+            dragged = let_go(drawn, room);
+        } else {
+            hold.reset();
+        }
+        content = content_now;
+        longest = held ? std::max(longest, content) : content;
+        const float end = std::min(content, room);
+        const float height = std::min(end, dragged.value_or(end));
+        scrolls = content > height;
+        given = held ? drawn : height;
+    }
+
+private:
+    // The user's height if they let go at `at`.
+    std::optional<float> let_go(float at, float room) const noexcept {
+        if (at < std::min(content, hold->height) - kDrift) {
+            return at;
+        }
+        const std::optional<float>& before = hold->dragged;
+        if (!before || *before > std::max(at, hold->height)) {
+            return before;  // not in hand: the text or the screen ends there
+        }
+        // Made clearly longer, nearly to the end will do.
+        const float end = std::min(content, room);
+        const bool longer = at > hold->height + kDrift;
+        if (longer ? at >= end - kDrift : *before < end && at >= end) {
+            return std::nullopt;
+        }
+        return at;
+    }
+};
+
 // {E (eV), |c_n|^2} per basis level.
 using StripLevels = std::vector<std::pair<double, double>>;
 

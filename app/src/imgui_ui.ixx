@@ -194,13 +194,53 @@ void draw_time_scale(ShellT& shell) {
     }
 }
 
+constexpr float kPanelMargin = 8.0f;
+
+// The one Controls window: PanelHeight sets its height, the user its width.
+inline void open_controls(const ses_shell::PanelHeight& height) {
+    ImGui::SetNextWindowPos(ImVec2(kPanelMargin, kPanelMargin),
+                            ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(430, 0), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0),
+                                        ImVec2(FLT_MAX, height.longest));
+    // ImGui compares the content with the LAST frame's size: without the flag
+    // a scrollbar flashes whenever the content grows.
+    ImGui::Begin("Controls", nullptr,
+                 ImGuiWindowFlags_NoCollapse |
+                     (height.scrolls ? ImGuiWindowFlags_None
+                                     : ImGuiWindowFlags_NoScrollbar));
+}
+
+// Whether the user has hold of the upper or lower edge: with the mouse, for
+// which ImGui shapes the cursor, or with Shift + arrows after Ctrl+Tab, for
+// which any Ctrl + Shift is taken.
+inline bool height_held() {
+    const ImGuiIO& io = ImGui::GetIO();
+    const ImGuiMouseCursor cursor = ImGui::GetMouseCursor();
+    const bool resizes = cursor == ImGuiMouseCursor_ResizeNS ||
+                         cursor == ImGuiMouseCursor_ResizeNESW ||
+                         cursor == ImGuiMouseCursor_ResizeNWSE;
+    return (resizes && ImGui::IsMouseDown(ImGuiMouseButton_Left)) ||
+           (io.KeyCtrl && io.KeyShift);
+}
+
+inline void close_controls(ses_shell::PanelHeight& height) {
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const ImGuiViewport* screen = ImGui::GetMainViewport();
+    const float content =
+        ImGui::GetCursorPosY() - style.ItemSpacing.y + style.WindowPadding.y;
+    const float room = screen->WorkPos.y + screen->WorkSize.y - kPanelMargin -
+                       ImGui::GetWindowPos().y;
+    height.settle(ImGui::GetWindowHeight(), content, room, height_held());
+    ImGui::SetWindowSize(ImVec2(ImGui::GetWindowWidth(), height.given));
+    ImGui::End();
+}
+
 // Shared panel chrome: picker + perf on top, time scale + wrapped status at
 // the bottom (hydrogen keeps a custom tail and only uses begin_panel).
 template <typename ShellT>
 void begin_panel(ShellT& shell) {
-    ImGui::SetNextWindowPos(ImVec2(8, 8), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(430, 0), ImGuiCond_FirstUseEver);
-    ImGui::Begin("Controls", nullptr, ImGuiWindowFlags_NoCollapse);
+    open_controls(shell.panel_height());
     draw_scene_picker(shell);
     draw_perf_readout(shell);
 }
@@ -212,19 +252,17 @@ void end_panel(ShellT& shell) {
     ImGui::PushTextWrapPos(0.0f);
     ImGui::TextUnformatted(shell.status_text().c_str());
     ImGui::PopTextWrapPos();
-    ImGui::End();
+    close_controls(shell.panel_height());
 }
 
 // Replaces the scene's panel once the GPU is lost: the notice alone.
 template <typename ShellT>
 void draw_halt_panel(ShellT& shell) {
-    ImGui::SetNextWindowPos(ImVec2(8, 8), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(430, 0), ImGuiCond_FirstUseEver);
-    ImGui::Begin("Controls", nullptr, ImGuiWindowFlags_NoCollapse);
+    open_controls(shell.panel_height());
     ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 110, 90, 255));
     ImGui::TextWrapped("%s", shell.status_text().c_str());
     ImGui::PopStyleColor();
-    ImGui::End();
+    close_controls(shell.panel_height());
 }
 
 // Shell-wide view controls mirroring the global hotkeys F and [ ].
@@ -490,7 +528,7 @@ void draw_hydrogen_panel(ShellT& shell, UiState& ui, ses_shell::HydrogenApi& hy)
     ImGui::PushTextWrapPos(0.0f);
     ImGui::TextUnformatted(shell.status_text().c_str());
     ImGui::PopTextWrapPos();
-    ImGui::End();
+    close_controls(shell.panel_height());
     draw_spectrometer(hy);
 }
 

@@ -60,6 +60,7 @@ import ses.scenario.molecule_director;
 import ses.scenario.morse1d_director;
 import ses.scenario.ptwell1d_director;
 import ses.scenario.tunneling1d_director;
+import ses.scenario.panel_model;
 import ses.scenario.selftest_arcs;
 import ses.camera;
 import ses.surface_pick;
@@ -485,6 +486,7 @@ public:
     }
     // Panel thunks (scene table rows) reach the slider state through this.
     app::UiState& ui() { return ui_; }
+    ses_shell::PanelHeight& panel_height() { return panel_height_; }
     // Cross-section slider range; grids are symmetric (+-L on every axis).
     double box_half_extent() const { return director_->grid().x.xmax; }
     // Arcs hop by NAME; kScenes stays the single source of the order.
@@ -1012,6 +1014,7 @@ private:
     std::vector<std::string> args_;
     ses_shell::Scheduler sched_;
     app::UiState ui_;
+    ses_shell::PanelHeight panel_height_;  // outlives a scene, like the window
     std::string status_text_;
     double perf_sim_rate_ = 0.0;     // achieved au/s, ~1 s rolling window
     double perf_last_sim_t_ = 0.0;
