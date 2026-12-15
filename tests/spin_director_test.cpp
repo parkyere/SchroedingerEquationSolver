@@ -94,6 +94,30 @@ TEST(SpinDirector, EveryFieldStreakFitsTheRendererCurveCap) {
               ses_vk::SceneRenderer::kMaxOverlayCurves);
 }
 
+// A tracer leaving the shell |p|^2 > 1.4 R^2 respawns inside it: one landing
+// outside respawns again next frame, a one-frame flicker.
+TEST(SpinDirector, EveryDrawnTracerIsInsideTheShell) {
+    ses_shell::SpinDirector d;
+    ses_shell::SpinApi* s = d.spin();
+    s->set_b(0, 1.0);
+    s->set_e(1, 1.0);
+    const double shell2 = 1.4 * ses_shell::kSpFluxR * ses_shell::kSpFluxR;
+    int outside = 0;
+    for (int frame = 0; frame < 400; ++frame) {  // 48 Bohr > any chord
+        d.tick();
+        d.run_frame();
+        const int n = d.overlay_curve_count();
+        for (int i = n - 2 * ses_shell::kSpFlux; i < n; ++i) {
+            const float* head = d.overlay_curve(i).xyz;
+            const double r2 = double{head[0]} * head[0] +
+                              double{head[1]} * head[1] +
+                              double{head[2]} * head[2];
+            outside += r2 > shell2 * (1.0 + 1e-6);  // float heads
+        }
+    }
+    EXPECT_EQ(outside, 0);
+}
+
 // The Bloch arrow and <s> follow every state change, not only time steps:
 // a Measure, a pulse or a Reset made while paused must show at once.
 TEST(SpinDirector, BlochReadoutFollowsInstantOperations) {
