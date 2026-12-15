@@ -339,7 +339,6 @@ E(방사 판독은 핵의 해석 힘)도 추천대로 확정(2026-12-14).
   `accum.comp`의 fp16 누적 평균은 `kAccumCap = 512`보다 훨씬 일찍 갱신을 못 담아 수렴
   early-out이 수 초 늦게 걸림(전력·GPU 시간); R32/R32G32 LINEAR 샘플링이 선택 기능
   `FILTER_LINEAR`를 확인하지 않음.
-- **[solver]** `SpinEngine`: 장(field)이 있을 때 `step(0)`이 짝 없는 반 스윕을 적용.
 - **[scenario]** Anderson 스페클이 6 bohr CAP 경사와 발사 패킷 아래까지 깔림; harmonic1d
   고유상태 상향 cap 판정이 측정 ⟨N⟩과 정수 cap을 비교(짝수 cap에서 cap+1 허용).
 
@@ -352,7 +351,6 @@ E(방사 판독은 핵의 해석 힘)도 추천대로 확정(2026-12-14).
 
 **정확성·견고성**
 - **[core/shader]** `marching_cubes.ixx` `mc_detail::gradient`와 `mc_emit.comp` `gradient_at`이 벽에서 인덱스만 clamp하고 2h로 나눔 — 벽 한 칸 띠의 법선 성분이 한쪽 차분의 절반(표시 전용) → `heightfield.ixx`처럼 clamp된 축은 h로 나누고 CPU·GPU 동시 수정(vkcheck가 CPU↔GPU 법선 비교).
-- **[scenario]** `spin_director.ixx` `advect_one`: 컬 반경 √1.4·`kSpFluxR`(≈18.9)인데 재생성 위치 `uni*0.8 − d·kSpFluxR`는 반경 최대 ~34라 재생성의 51-57 %가 구 밖에 놓여 다음 프레임에 다시 무작위 재배치돼 스트릭이 한 프레임 튐(표시 전용) → 재생성을 −d 쪽, d에 수직한 원판(구 안)에서 뽑기.
 
 **성능**
 - **[scenario]** `molecule_director.ixx` H2+ `prepare(k)`→`start_flush(k)`가 선택마다 하위 멤버 k개를 직렬 256³ `synth_member`로 다시 합성·업로드한다(k=23이면 ~3 GB 보유; 합성 자체는 2026-11-20에 병렬화, 불완전 세트는 플러시를 시작하지 않게 수정) → 같은 축의 멤버 버퍼를 캐시(VRAM 보유와의 절충은 결단 필요).

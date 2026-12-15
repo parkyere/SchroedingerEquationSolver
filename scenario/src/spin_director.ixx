@@ -476,7 +476,8 @@ private:
             x += dx * sp;
             y += dy * sp;
             z += dz * sp;
-            if (x * x + y * y + z * z > kSpFluxR * kSpFluxR * 1.4) {
+            // until inside: a respawn outside would flicker for one frame
+            while (x * x + y * y + z * z > kSpFluxR * kSpFluxR * 1.4) {
                 x = uni(fx_rng_) * 0.8 - dx * kSpFluxR;
                 y = uni(fx_rng_) * 0.8 - dy * kSpFluxR;
                 z = uni(fx_rng_) * 0.8 - dz * kSpFluxR;

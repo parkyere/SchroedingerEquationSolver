@@ -172,10 +172,9 @@ public:
         }
         sdl_ready_ = true;
         // 1920: FHD-standard width; the ImGui panel stays clear of the cloud.
-        window_ = SDL_CreateWindow(
-            "Electron wavepacket near a hydrogen nucleus", 1920, 768,
-            SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE |
-                SDL_WINDOW_HIGH_PIXEL_DENSITY);
+        window_ = SDL_CreateWindow(scene_table_label(scene_index_), 1920, 768,
+                                   SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE |
+                                       SDL_WINDOW_HIGH_PIXEL_DENSITY);
         if (window_ == nullptr) {
             fail_fatal("SDL window", SDL_GetError());
         }
@@ -596,9 +595,6 @@ private:
         halt_told_ = true;
         refresh_status();
         std::fprintf(stderr, "%s\n", status_text_.c_str());
-        if (window_ != nullptr) {
-            SDL_SetWindowTitle(window_, status_text_.c_str());
-        }
     }
 
     // Deferred scene switch: director owns live GPU work, so wait for compute
@@ -857,9 +853,17 @@ private:
         }
     }
 
+    // The status line is the OS window title too.
     void refresh_status() {
-        status_text_ = halted() ? ses_vk::loss_notice(vk_ctx_.loss_cause)
-                                : director_->title_text();
+        std::string now = halted() ? ses_vk::loss_notice(vk_ctx_.loss_cause)
+                                   : director_->title_text();
+        if (now == status_text_) {
+            return;
+        }
+        status_text_ = std::move(now);
+        if (window_ != nullptr) {
+            SDL_SetWindowTitle(window_, status_text_.c_str());
+        }
     }
 
     void set_distance(double bohr) {

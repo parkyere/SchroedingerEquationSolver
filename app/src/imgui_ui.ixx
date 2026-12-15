@@ -1086,10 +1086,10 @@ void draw_spin_panel(ShellT& shell, UiState& ui, ses_shell::SpinApi& sp) {
                                            "%.2f")) {
             sp.set_e(a, *v);
         }
-    }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("A pinned spin has no electric dipole: E only\n"
-                          "rides as the red flux (plus a global phase).");
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("A pinned spin has no electric dipole: E only\n"
+                              "rides as the red flux (plus a global phase).");
+        }
     }
     ImGui::Text("<s> = (%+.2f, %+.2f, %+.2f)   echo peak %.2f",
                 sp.bloch_x(), sp.bloch_y(), sp.bloch_z(), sp.echo_peak());

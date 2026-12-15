@@ -5148,8 +5148,8 @@ bool check_engine_flow_velocity_plane_wave(ses_vk::DeviceContext& ctx) {
                     const std::size_t o =
                         4 * static_cast<std::size_t>(rig.g.flat(i, j, k));
                     for (std::size_t c = 0; c < 3; ++c) {
-                        worst = std::max(
-                            worst, std::abs(f16_bits_to_f32(v[o + c]) - w[c]));
+                        worst = worst_of(
+                            worst, f16_bits_to_f32(v[o + c]) - w[c]);
                     }
                 }
             }
@@ -5194,11 +5194,10 @@ bool check_engine_flow_velocity_nodes(ses_vk::DeviceContext& ctx) {
         for (int i = 1; i < 7; ++i) {
             const std::size_t o =
                 4 * static_cast<std::size_t>(rig.g.flat(i, 4, 4));
-            worst = std::max({worst,
-                              std::abs(f16_bits_to_f32(v[o]) -
-                                       want(rig.g.x.coord(i))),
-                              std::abs(double{f16_bits_to_f32(v[o + 1])}),
-                              std::abs(double{f16_bits_to_f32(v[o + 2])})});
+            worst = worst_of(worst,
+                             f16_bits_to_f32(v[o]) - want(rig.g.x.coord(i)));
+            worst = worst_of(worst, f16_bits_to_f32(v[o + 1]));
+            worst = worst_of(worst, f16_bits_to_f32(v[o + 2]));
         }
         return worst;
     };
